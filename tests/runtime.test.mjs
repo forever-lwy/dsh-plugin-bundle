@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, chmodSync, utimesSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -15,6 +16,7 @@ import { classifyAgentNotice, toTokenUsage } from '../lib/conversation.js'
 import { EMPTY_INPUT_CONTINUATION, LOCKED_REPLAY_BUDGET_BYTES } from '../lib/history.js'
 import { assertSupportedAgyVersion, checkUnlock, prepareHome, resolveAgyBinary, resolvePythonArgv, syncOAuthToken } from '../lib/preflight.js'
 import { AntigravityRemote, INVOCATIONS } from '../lib/remote.js'
+import { McpBridge } from '../lib/mcp-bridge.js'
 import { answerPermission, recordReportedToolCall } from '../lib/tool-bridge.js'
 import {
   decodeGenMetadata, decodeStepMetadata,
@@ -1698,4 +1700,43 @@ test('multi-turn tool calls mint distinct session-wide ToolCallIds so PTC subCal
   }
   assert.equal(seenCallIds.size, 3)
   assert.equal(seenPtcSubCallIds.size, 3)
+})
+
+function sendRawHttpRequest(port, target) {
+  return new Promise((resolve, reject) => {
+    const socket = connect({ host: '127.0.0.1', port })
+    const chunks = []
+    socket.once('error', reject)
+    socket.on('data', (chunk) => chunks.push(chunk))
+    socket.once('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+    socket.once('connect', () => {
+      socket.end(`GET ${target} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`)
+    })
+  })
+}
+
+test('McpBridge answers 400 to malformed request targets without crashing and keeps serving', async () => {
+  const bridge = new McpBridge(
+    {
+      listTools: () => [],
+      callTool: async () => ({ content: [] }),
+      authorize: () => false,
+    },
+    { keepAliveMs: 1_000 },
+  )
+  await bridge.start()
+  const port = Number(new URL(bridge.url).port)
+  try {
+    for (const target of ['//[', '//', 'http://[::1']) {
+      const raw = await sendRawHttpRequest(port, target)
+      assert.match(raw, /^HTTP\/1\.1 400 Bad Request/, `expected 400 for ${target}, got:\n${raw}`)
+      assert.match(raw, /bad request target/)
+    }
+    const notFound = await sendRawHttpRequest(port, '/other')
+    assert.match(notFound, /^HTTP\/1\.1 404 Not Found/)
+    const unauth = await sendRawHttpRequest(port, '/mcp')
+    assert.match(unauth, /^HTTP\/1\.1 401 Unauthorized/)
+  } finally {
+    await bridge.close()
+  }
 })
