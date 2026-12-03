@@ -12,14 +12,14 @@
 import { homedir } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import { accountVisibleModels, cliEnv } from './accounts.ts'
+import { accountVisibleModels, cliEnv, pluginHome } from './accounts.ts'
 import { AntigravityAdapter } from './adapter.ts'
 import type { AcpSpawner } from './acp-process.ts'
 import { FALLBACK_MODELS } from './catalog.ts'
 import { Config, current, type AccountProfile } from './config.ts'
 import type { ImageResolver } from './history.ts'
 import { CONFIG_VERSION, migrateConfig, normalizeAccounts, storedEqual, type MigrationResult } from './migrate.ts'
-import type { CommandRunner } from './preflight.ts'
+import { reapOrphanAntigravityProcesses, type CommandRunner } from './preflight.ts'
 import { AntigravityRemote, registerRemote } from './remote.ts'
 import { AntigravityRuntime } from './runtime.ts'
 
@@ -153,7 +153,10 @@ export function apply(ctx: Context, config: Config): void {
     longDecodeContinuations: config.longDecodeContinuations,
     visibleModels: config.visibleModels,
     degradeAction: config.degradeAction,
+    fastDecodeWallTps: config.fastDecodeWallTps,
     engineMode: config.engineMode,
+    promptCloak: config.promptCloak,
+    quotaSource: config.quotaSource,
     displayName: config.displayName,
     modelDisplayNames: config.modelDisplayNames,
   }
@@ -206,6 +209,13 @@ export function apply(ctx: Context, config: Config): void {
     return { data: Buffer.from(image.data).toString('base64'), mimeType: image.mediaType }
   }
 
+  const reapRoots = [
+    pluginHome(runtimeConfig.home),
+    ...current(config.accounts).map(account => account.home).filter(h => h.length > 0),
+  ]
+  const reaped = reapOrphanAntigravityProcesses(reapRoots)
+  if (reaped > 0) ctx.logger.info(`antigravity-acp: reaped ${reaped} orphan Antigravity ACP process(es)`)
+
   const runtime = new AntigravityRuntime({
     config: runtimeConfig,
     spawnAcp,
@@ -217,23 +227,40 @@ export function apply(ctx: Context, config: Config): void {
       warn: message => ctx.logger.warn(message),
     },
     onModelsChanged: () => ctx.emit('llm/models-updated', config.provider),
+    isSubagentSession: (sessionId) => {
+      const sessions = ctx.get('sessions') as { get?(id: string): { header?: { origin?: string; parentSession?: string } } | undefined } | undefined
+      const header = sessions?.get?.(sessionId)?.header
+      return header?.origin === 'subagent' || header?.parentSession !== undefined
+    },
   })
 
   const fiberEntry = (ctx.fiber as { entry?: { options?: { id?: string } } }).entry
   const settingsNs = fiberEntry?.options?.id ?? name
   const adapter = new AntigravityAdapter(runtime, runtime.displayName(), () => attachments() !== undefined)
-  ctx.llm.registerConfigurableProviders([
-    {
-      provider: config.provider,
-      displayName: runtime.displayName(),
-      settingsNs,
-      settingsPath: [],
-      nativeAuth: { env: [], oauth: true },
-    },
-  ])
-  ctx.llm.registerAdapter([config.provider], adapter)
-  ctx.effect(() => () => {
-    void runtime.dispose()
+  let disposed = false
+  let warmupTask: Promise<void> | undefined
+
+  registerRemote(ctx)
+  ctx.effect(function* () {
+    yield async () => {
+      disposed = true
+      await runtime.dispose()
+      if (warmupTask !== undefined) await warmupTask
+    }
+    const remoteFiber = ctx.plugin(AntigravityRemote, { runtime, settingsNs })
+    if (typeof remoteFiber?.dispose === 'function') yield remoteFiber.dispose
+    const offConfigurable = ctx.llm.registerConfigurableProviders([
+      {
+        provider: config.provider,
+        displayName: runtime.displayName(),
+        settingsNs,
+        settingsPath: [],
+        nativeAuth: { env: [], oauth: true },
+      },
+    ])
+    if (typeof offConfigurable === 'function') yield offConfigurable
+    const offAdapter = ctx.llm.registerAdapter([config.provider], adapter)
+    if (typeof offAdapter === 'function') yield offAdapter
   }, 'antigravity-acp: runtime')
 
   ctx.inject(['settings'], (settingsCtx) => {
@@ -253,12 +280,11 @@ export function apply(ctx: Context, config: Config): void {
     })
   })
 
-  registerRemote(ctx)
-  ctx.plugin(AntigravityRemote, { runtime, settingsNs })
-
   if (config.warmup) {
-    void runtime.warmup().catch((error: unknown) => {
-      ctx.logger.warn(`antigravity-acp: warmup failed: ${error instanceof Error ? error.message : String(error)}`)
+    warmupTask = runtime.warmup().catch((error: unknown) => {
+      if (!disposed) {
+        ctx.logger.warn(`antigravity-acp: warmup failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
     })
   }
 }

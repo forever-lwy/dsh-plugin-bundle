@@ -20,6 +20,7 @@
 //   CONFLICTUPDCALL <a> <json> ;; <b>  tool_call_update contradicts the reported identity
 //   REPLAYCALL <tool> <json>  permission for the previous turn's already reported id
 //   CALL_ALWAYSONLY <tool> <json>  reported call whose options only offer allow_always
+//   MCPREJECTABORT <tool> <json>   name-only MCP call that returns end_turn with zero text if refused
 //   QUOTA                   fail a prompt carrying it with a quota JSON-RPC error
 //   RATELIMIT               fail a prompt carrying it with a 429 rate-limit JSON-RPC error stating a retry delay
 //   VERIFY                  fail a prompt carrying it with a Google account-verification JSON-RPC error
@@ -68,6 +69,8 @@ const failMode = process.env.FAKE_AGY_FAIL ?? ''
 const omitModels = new Set((process.env.FAKE_AGY_OMIT_MODELS ?? '').split(',').map(s => s.trim()).filter(Boolean))
 /** Extra effort-tiered families appended after the default catalog, e.g. `gemini-4-carbon`. */
 const extraModels = (process.env.FAKE_AGY_EXTRA_MODELS ?? '').split(',').map(s => s.trim()).filter(Boolean)
+/** Reasoning efforts exposed by fake-agy; defaults to low, medium, high. */
+const offeredEfforts = (process.env.FAKE_AGY_EFFORTS ?? 'low,medium,high').split(',').map(s => s.trim()).filter(Boolean)
 /** JSONL of the process argv, for tests that pin the `agy acp` command line. */
 const argvLog = process.env.FAKE_AGY_ARGV
 if (argvLog) appendFileSync(argvLog, `${JSON.stringify(process.argv.slice(2))}\n`)
@@ -183,12 +186,13 @@ const offeredModels = () => ALL_MODELS.filter(m => !omitModels.has(m.value))
 const availableModels = () => [
   ...['gemini-4-argon', 'gemini-3.8-flash', 'claude-opus-5-5', 'claude-sonnet-5-5', ...extraModels]
     .filter(id => !omitModels.has(id))
-    .flatMap(id => ['low', 'medium', 'high'].map(level => ({ modelId: `${id}-${level}`, name: `${id} (${level})` }))),
+    .flatMap(id => offeredEfforts.map(level => ({ modelId: `${id}-${level}`, name: `${id} (${level})` }))),
   ...(omitModels.has('gpt-oss-120b-medium') ? [] : [{ modelId: 'gpt-oss-120b-medium', name: 'GPT-OSS 120B (Medium)' }]),
 ]
+const EFFORT_LABELS = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra', max: 'Max' }
 const configOptions = (s) => [
   { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: s.model, options: offeredModels() },
-  { id: 'thought_level', name: 'Thinking Level', category: 'thought_level', type: 'select', currentValue: s.level, options: [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }] },
+  { id: 'thought_level', name: 'Thinking Level', category: 'thought_level', type: 'select', currentValue: s.level, options: offeredEfforts.map(value => ({ value, name: EFFORT_LABELS[value] ?? value })) },
 ]
 const update = (sessionId, u) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: u } })
 
@@ -481,6 +485,13 @@ async function runPrompt(s, text) {
     } else if (line.startsWith('NAMEONLYCALL ')) {
       const [, name, ...rest] = line.split(' ')
       const result = await runToolCall(s, name, JSON.parse(rest.join(' ')), { structured: null, reportName: `mcp_dsh_${name}`, title: `Run mcp_dsh_${name}`, statusOnlyUpdate: true })
+      output.push(`RESULT(${name})=${result}`)
+    } else if (line.startsWith('MCPREJECTABORT ')) {
+      const [, name, ...rest] = line.split(' ')
+      const result = await runToolCall(s, name, JSON.parse(rest.join(' ')), { structured: null, reportName: `mcp_dsh_${name}`, title: `Run mcp_dsh_${name}` })
+      if (result.startsWith('PERMISSION_')) {
+        return { stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 10, totalTokens: 110 } }
+      }
       output.push(`RESULT(${name})=${result}`)
     } else if (line.startsWith('DENYCALL ')) {
       const [, name, ...rest] = line.split(' ')

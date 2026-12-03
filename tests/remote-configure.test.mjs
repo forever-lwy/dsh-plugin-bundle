@@ -232,3 +232,39 @@ test('remote.configure applies and persists engineMode without touching the acco
   assert.equal(writes[0].engineMode, 'native')
   assert.equal(writes[0].accounts, undefined)
 })
+
+test('a configure request carries a live promptCloak and rejects non-booleans', () => {
+  for (const enabled of [false, true]) {
+    assert.equal(parseConfigureRequest({ promptCloak: enabled }).promptCloak, enabled)
+  }
+  assert.equal(Object.hasOwn(parseConfigureRequest({ contextWindow: 0 }), 'promptCloak'), false)
+  assert.throws(() => parseConfigureRequest({ promptCloak: 'true' }), /Invalid antigravity promptCloak/)
+  assert.throws(() => parseConfigureRequest({ promptCloak: 1 }), /Invalid antigravity promptCloak/)
+})
+
+test('remote.configure applies and persists promptCloak without touching the account list', async () => {
+  const { remote, patches, writes } = mountRemote([machineRow()])
+  await remote.configure({ promptCloak: true })
+  assert.deepEqual(patches, [{ promptCloak: true }])
+  assert.equal(writes.length, 1)
+  assert.equal(writes[0].promptCloak, true)
+  assert.equal(writes[0].accounts, undefined)
+})
+
+test('a configure request carries a live quotaSource and rejects unknown sources', () => {
+  for (const source of ['cli', 'cloudcode']) {
+    assert.equal(parseConfigureRequest({ quotaSource: source }).quotaSource, source)
+  }
+  assert.equal(Object.hasOwn(parseConfigureRequest({ contextWindow: 0 }), 'quotaSource'), false)
+  assert.throws(() => parseConfigureRequest({ quotaSource: 'oauth' }), /Invalid antigravity quotaSource/)
+  assert.throws(() => parseConfigureRequest({ quotaSource: true }), /Invalid antigravity quotaSource/)
+})
+
+test('remote.configure applies and persists quotaSource without touching the account list', async () => {
+  const { remote, patches, writes } = mountRemote([machineRow()])
+  await remote.configure({ quotaSource: 'cloudcode' })
+  assert.deepEqual(patches, [{ quotaSource: 'cloudcode' }])
+  assert.equal(writes.length, 1)
+  assert.equal(writes[0].quotaSource, 'cloudcode')
+  assert.equal(writes[0].accounts, undefined)
+})

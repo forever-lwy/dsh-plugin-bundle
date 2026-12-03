@@ -61,8 +61,8 @@ export interface StepUsageSample {
   calls: number
   /** Summed usage, `totalTokens = input + cachedRead + cachedWrite + output`. */
   usage: NonNullable<AcpPromptResult['usage']>
-  /** Per-model-step billed counters, oldest first. */
-  steps: DecodedModelUsage[]
+  /** Per-model-step billed counters (with optional provider stream duration), oldest first. */
+  steps: Array<DecodedModelUsage & { streamSeconds?: number }>
 }
 
 /** Aggregated model-step usage and per-step records read after a step cursor. */
@@ -116,6 +116,25 @@ export interface DegradeSignal {
   ttftSeconds?: number
 }
 
+/** Gemini 4 flagship families judged by the route-health fingerprint. */
+export const GEMINI4_FAMILIES = ['hydrogen', 'neon', 'carbon', 'argon'] as const
+/** One Gemini 4 flagship family. */
+export type Gemini4Family = typeof GEMINI4_FAMILIES[number]
+/** Per-family wall-clock decode ceilings in tokens per second; `0` disables `fast_decode` for that family. */
+export type FastDecodeCeilings = Partial<Record<Gemini4Family, number>>
+
+/**
+ * Default wall-clock decode ceilings: the p99 of each family's steps in the
+ * official Antigravity App (local `gen_metadata`, 60 days, outputs >= 350
+ * tokens) plus about 20%: Hydrogen 274, Neon 146, Carbon 106, Argon 97 tok/s.
+ */
+export const DEFAULT_FAST_DECODE_WALL_TPS: Readonly<Record<Gemini4Family, number>> = {
+  hydrogen: 330,
+  neon: 175,
+  carbon: 130,
+  argon: 120,
+}
+
 /** Inputs required to evaluate the 5-dimensional fingerprint on one model step. */
 export interface DegradeFingerprintInput {
   model: string
@@ -141,6 +160,8 @@ export interface DegradeFingerprintInput {
   prevTotalInput?: number
   /** Consecutive immediately preceding steps with `cachedReadTokens >= 4096` divisible by `2048`. */
   priorBlockAlignedCount?: number
+  /** Per-family wall-clock decode ceilings; missing families use {@link DEFAULT_FAST_DECODE_WALL_TPS}. */
+  fastDecodeWallTps?: FastDecodeCeilings
 }
 
 /** Scored verdict of the 5-dimensional composite shadow-degradation evaluator. */
@@ -429,56 +450,6 @@ export function decodeGenMetadata(data: Uint8Array): Omit<DecodedGenMetadataReco
   return ok ? decoded : undefined
 }
 
-/**
- * Read the current maximum completed model-step index (`step_type = 15, status = 3`).
- * @param dbPath - path to `<sessionId>.db`.
- * @returns maximum step `idx`, or `-1` when absent or empty.
- */
-export function peekMaxModelStepIdx(dbPath: string): number {
-  if (!existsSync(dbPath)) return -1
-  const Database = loadDatabaseSync()
-  if (Database === undefined) return -1
-  try {
-    const db = new Database(dbPath, { readOnly: true, timeout: 100 })
-    try {
-      const row = db.prepare('SELECT COALESCE(MAX(idx), -1) AS maxIdx FROM steps WHERE step_type = 15 AND status = 3').get()
-      const raw = row?.['maxIdx']
-      if (typeof raw === 'number' && Number.isFinite(raw)) return raw
-      if (typeof raw === 'bigint') return Number(raw)
-      return -1
-    } finally {
-      db.close()
-    }
-  } catch {
-    return -1
-  }
-}
-
-/**
- * Read the current maximum `gen_metadata` row index.
- * @param dbPath - path to `<sessionId>.db`.
- * @returns maximum `gen_metadata.idx`, or `-1` when absent or empty.
- */
-export function peekMaxGenMetadataIdx(dbPath: string): number {
-  if (!existsSync(dbPath)) return -1
-  const Database = loadDatabaseSync()
-  if (Database === undefined) return -1
-  try {
-    const db = new Database(dbPath, { readOnly: true, timeout: 100 })
-    try {
-      const row = db.prepare('SELECT COALESCE(MAX(idx), -1) AS maxIdx FROM gen_metadata').get()
-      const raw = row?.['maxIdx']
-      if (typeof raw === 'number' && Number.isFinite(raw)) return raw
-      if (typeof raw === 'bigint') return Number(raw)
-      return -1
-    } finally {
-      db.close()
-    }
-  } catch {
-    return -1
-  }
-}
-
 function asBytes(raw: unknown): Uint8Array | undefined {
   if (raw instanceof Uint8Array) return raw
   if (ArrayBuffer.isView(raw)) return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
@@ -491,6 +462,49 @@ function asIndex(raw: unknown): number | undefined {
   return undefined
 }
 
+type SqliteReadHandle = InstanceType<DatabaseSync>
+
+function withReadOnlyDb<T>(dbPath: string, fallback: T, read: (db: SqliteReadHandle) => T): T {
+  if (!existsSync(dbPath)) return fallback
+  const Database = loadDatabaseSync()
+  if (Database === undefined) return fallback
+  try {
+    const db = new Database(dbPath, { readOnly: true, timeout: 100 })
+    try {
+      return read(db)
+    } finally {
+      db.close()
+    }
+  } catch {
+    return fallback
+  }
+}
+
+function peekMaxIdx(dbPath: string, sql: string): number {
+  return withReadOnlyDb(dbPath, -1, (db) => {
+    const row = db.prepare(sql).get()
+    return asIndex(row?.['maxIdx']) ?? -1
+  })
+}
+
+/**
+ * Read the current maximum completed model-step index (`step_type = 15, status = 3`).
+ * @param dbPath - path to `<sessionId>.db`.
+ * @returns maximum step `idx`, or `-1` when absent or empty.
+ */
+export function peekMaxModelStepIdx(dbPath: string): number {
+  return peekMaxIdx(dbPath, 'SELECT COALESCE(MAX(idx), -1) AS maxIdx FROM steps WHERE step_type = 15 AND status = 3')
+}
+
+/**
+ * Read the current maximum `gen_metadata` row index.
+ * @param dbPath - path to `<sessionId>.db`.
+ * @returns maximum `gen_metadata.idx`, or `-1` when absent or empty.
+ */
+export function peekMaxGenMetadataIdx(dbPath: string): number {
+  return peekMaxIdx(dbPath, 'SELECT COALESCE(MAX(idx), -1) AS maxIdx FROM gen_metadata')
+}
+
 /**
  * Read all `gen_metadata` rows after `afterIdx` and decode their real-time billing records.
  * @param dbPath - path to `<sessionId>.db`.
@@ -498,30 +512,20 @@ function asIndex(raw: unknown): number | undefined {
  * @returns batch of generation records, or `undefined` when none exist.
  */
 export function readGenMetadataAfter(dbPath: string, afterIdx: number): GenMetadataBatch | undefined {
-  if (!existsSync(dbPath)) return undefined
-  const Database = loadDatabaseSync()
-  if (Database === undefined) return undefined
-  try {
-    const db = new Database(dbPath, { readOnly: true, timeout: 100 })
-    try {
-      const rows = db.prepare('SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx ASC').all(afterIdx)
-      let maxIdx = afterIdx
-      const records: DecodedGenMetadataRecord[] = []
-      for (const row of rows) {
-        const idx = asIndex(row['idx'])
-        const bytes = asBytes(row['data'])
-        if (idx === undefined || bytes === undefined) continue
-        if (idx > maxIdx) maxIdx = idx
-        const decoded = decodeGenMetadata(bytes)
-        if (decoded !== undefined) records.push({ idx, ...decoded })
-      }
-      return records.length > 0 ? { maxIdx, records } : undefined
-    } finally {
-      db.close()
+  return withReadOnlyDb(dbPath, undefined, (db) => {
+    const rows = db.prepare('SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx ASC').all(afterIdx)
+    let maxIdx = afterIdx
+    const records: DecodedGenMetadataRecord[] = []
+    for (const row of rows) {
+      const idx = asIndex(row['idx'])
+      const bytes = asBytes(row['data'])
+      if (idx === undefined || bytes === undefined) continue
+      if (idx > maxIdx) maxIdx = idx
+      const decoded = decodeGenMetadata(bytes)
+      if (decoded !== undefined) records.push({ idx, ...decoded })
     }
-  } catch {
-    return undefined
-  }
+    return records.length > 0 ? { maxIdx, records } : undefined
+  })
 }
 
 /** Five counters `agy` bills for one generation. */
@@ -580,19 +584,7 @@ function stepBatchFrom(rows: readonly Record<string, unknown>[], afterIdx: numbe
  * @returns true only when the table exists and holds at least one row.
  */
 export function hasGenMetadata(dbPath: string): boolean {
-  if (!existsSync(dbPath)) return false
-  const Database = loadDatabaseSync()
-  if (Database === undefined) return false
-  try {
-    const db = new Database(dbPath, { readOnly: true, timeout: 100 })
-    try {
-      return db.prepare('SELECT 1 AS present FROM gen_metadata LIMIT 1').get() !== undefined
-    } finally {
-      db.close()
-    }
-  } catch {
-    return false
-  }
+  return withReadOnlyDb(dbPath, false, db => db.prepare('SELECT 1 AS present FROM gen_metadata LIMIT 1').get() !== undefined)
 }
 
 /**
@@ -624,20 +616,10 @@ export function readGenUsageAfter(dbPath: string, afterIdx: number): GenUsageBat
  * @returns aggregated batch with individual step records, or `undefined` when none exist.
  */
 export function readModelStepsAfter(dbPath: string, afterIdx: number): StepUsageBatch | undefined {
-  if (!existsSync(dbPath)) return undefined
-  const Database = loadDatabaseSync()
-  if (Database === undefined) return undefined
-  try {
-    const db = new Database(dbPath, { readOnly: true, timeout: 100 })
-    try {
-      const rows = db.prepare(`${MODEL_STEP_ROWS} AND idx > ? ORDER BY idx ASC`).all(afterIdx)
-      return stepBatchFrom(rows, afterIdx)
-    } finally {
-      db.close()
-    }
-  } catch {
-    return undefined
-  }
+  return withReadOnlyDb(dbPath, undefined, (db) => {
+    const rows = db.prepare(`${MODEL_STEP_ROWS} AND idx > ? ORDER BY idx ASC`).all(afterIdx)
+    return stepBatchFrom(rows, afterIdx)
+  })
 }
 
 /**
@@ -649,43 +631,46 @@ export function readModelStepsAfter(dbPath: string, afterIdx: number): StepUsage
  */
 export function readModelStepTail(dbPath: string, limit: number): StepUsageBatch | undefined {
   if (limit <= 0) return undefined
-  if (!existsSync(dbPath)) return undefined
-  const Database = loadDatabaseSync()
-  if (Database === undefined) return undefined
-  try {
-    const db = new Database(dbPath, { readOnly: true, timeout: 100 })
-    try {
-      const rows = db.prepare(`${MODEL_STEP_ROWS} ORDER BY idx DESC LIMIT ?`).all(limit)
-      return stepBatchFrom(rows.reverse(), -1)
-    } finally {
-      db.close()
-    }
-  } catch {
-    return undefined
-  }
+  return withReadOnlyDb(dbPath, undefined, (db) => {
+    const rows = db.prepare(`${MODEL_STEP_ROWS} ORDER BY idx DESC LIMIT ?`).all(limit)
+    return stepBatchFrom(rows.reverse(), -1)
+  })
 }
 
 /**
- * Whether one model id belongs to the Gemini 4 flagship families (`gemini-4-argon`,
- * `gemini-4-carbon`) that share the fallback-routing pool the route-health fingerprint judges.
+ * Whether one model id belongs to the Gemini 4 flagship families (`gemini-4-hydrogen`,
+ * `gemini-4-neon`, `gemini-4-argon`, `gemini-4-carbon`) that share the fallback-routing
+ * pool the route-health fingerprint judges.
  * @param model - model id or display name.
- * @returns true for every Argon or Carbon variant.
+ * @returns true for every Hydrogen, Neon, Argon, or Carbon variant.
  */
 export function isGemini4Flagship(model: string): boolean {
-  return /argon|carbon/i.test(model)
+  return gemini4Family(model) !== undefined
+}
+
+/**
+ * Gemini 4 flagship family of one model id or display name.
+ * @param model - model id or display name.
+ * @returns the family, or undefined for any other model.
+ */
+export function gemini4Family(model: string): Gemini4Family | undefined {
+  const match = /argon|carbon|hydrogen|neon/i.exec(model)
+  return match === null ? undefined : match[0].toLowerCase() as Gemini4Family
 }
 
 /**
  * Evaluate the 5-dimensional physical shadow-degradation fingerprint on one model step.
- * Only Gemini 4 flagship (`gemini-4-argon`, `gemini-4-carbon`) requests with non-zero billing are evaluated; a total score `>= 3`
- * diagnoses upstream fallback routing while keeping single borderline metrics below threshold.
- * `block_cache` is only corroborating evidence, so signals consisting solely of it never degrade
- * on their own.
+ * Only Gemini 4 flagship (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-argon`, `gemini-4-carbon`)
+ * requests with non-zero billing are evaluated. `context_truncated` degrades on its own; every
+ * other signal (`cache_cliff`, `fast_decode`, `block_cache`, `shallow_thought`) needs at least one
+ * more distinct signal on the same step, because each of them alone also occurs on healthy routes.
+ * The score only orders verdicts and feeds the display.
  * @param input - step metrics, pre-send context estimate, and prior same-session cache state.
  * @returns scored fingerprint verdict and matched signals.
  */
 export function evaluateDegradeFingerprint(input: DegradeFingerprintInput): DegradeFingerprintResult {
   const { step } = input
+  const family = gemini4Family(input.model)
   const contextTokens = Math.max(0, step.inputTokens) + Math.max(0, step.cachedReadTokens)
   const rawStreamTps = step.streamSeconds > 0.05 && step.textOutTokens > 0 ? step.textOutTokens / step.streamSeconds : 0
   const rawWallTps = step.wallSeconds > 0.05 && step.outputTokens > 0 ? step.outputTokens / step.wallSeconds : 0
@@ -695,7 +680,7 @@ export function evaluateDegradeFingerprint(input: DegradeFingerprintInput): Degr
   const blockAlignedCache = step.cachedReadTokens >= 4_096 && step.cachedReadTokens % 2048 === 0
   const exactPrefixCache = step.cachedReadTokens > 0 && step.cachedReadTokens % 2048 !== 0
 
-  if (!isGemini4Flagship(input.model) || (contextTokens === 0 && step.outputTokens === 0)) {
+  if (family === undefined || (contextTokens === 0 && step.outputTokens === 0)) {
     return {
       evaluated: false,
       degraded: false,
@@ -758,19 +743,16 @@ export function evaluateDegradeFingerprint(input: DegradeFingerprintInput): Degr
     })
   }
 
-  // F3: Fallback-tier decode velocity ceiling (+2, +3 on a cold-prefix burst).
-  const fastStream = step.textOutTokens >= 200 && rawStreamTps >= 220
-  const fastWall = step.outputTokens >= 350 && rawWallTps >= 180
-  if (fastStream || fastWall) {
-    // No prefix cache read plus a sub-5.5s TTFT and a fast decode: only the fallback pool
-    // answers a cold 2048-block prompt that fast, so the cold burst corroborates by itself.
-    const coldBurst = step.cachedReadTokens === 0 && fastWall && step.ttftSeconds > 0 && step.ttftSeconds < 5.5
-    const pts = coldBurst ? 3 : 2
-    score += pts
+  // F3: Wall-clock decode speed above the family's ceiling (+2). Text-only stream speed is not
+  // judged: text that follows thinking or a tool call often arrives in one burst, so its
+  // stream window can be near zero on a healthy route.
+  const wallCeiling = input.fastDecodeWallTps?.[family] ?? DEFAULT_FAST_DECODE_WALL_TPS[family]
+  if (wallCeiling > 0 && step.outputTokens >= 350 && rawWallTps >= wallCeiling) {
+    score += 2
     signals.push({
       kind: 'fast_decode',
-      points: pts,
-      detail: fastStream ? `${Math.round(rawStreamTps)} tok/s` : `${Math.round(rawWallTps)} tok/s`,
+      points: 2,
+      detail: `${Math.round(rawWallTps)} tok/s`,
       streamTps,
       wallTps,
     })
@@ -790,8 +772,8 @@ export function evaluateDegradeFingerprint(input: DegradeFingerprintInput): Degr
     })
   }
 
-  // F5: Zero or shallow thinking under High effort.
-  if (input.effort === 'high') {
+  // F5: Zero thinking under High / XHigh / Max effort.
+  if (input.effort === 'high' || input.effort === 'xhigh' || input.effort === 'max') {
     const nonTrivialZeroThought = step.thoughtTokens === 0
       && (step.outputTokens >= 60 || (input.isToolStep === true && step.outputTokens > 0))
     if (nonTrivialZeroThought) {
@@ -804,25 +786,16 @@ export function evaluateDegradeFingerprint(input: DegradeFingerprintInput): Degr
         thoughtTokens: 0,
         ttftSeconds,
       })
-    } else if (step.outputTokens >= 400 && step.ttftSeconds > 0 && step.ttftSeconds < 4.5 && step.thoughtTokens < 650) {
-      score += 1
-      signals.push({
-        kind: 'shallow_thought',
-        points: 1,
-        detail: `${step.ttftSeconds.toFixed(1)}s`,
-        thoughtTokens: step.thoughtTokens,
-        ttftSeconds,
-      })
     }
   }
 
-  // `block_cache` is a granularity artifact rather than proof of fallback routing: on its own it
-  // may raise the displayed score, but a non-`block_cache` signal must corroborate the verdict.
-  const hadCorroboratingSignal = signals.some(signal => signal.kind !== 'block_cache')
+  // Truncation proves the model never saw the full request. Every other signal also appears on
+  // healthy routes (cache expiry, fast families, adaptive thinking), so it needs a second one.
+  const truncated = signals.some(signal => signal.kind === 'context_truncated')
 
   return {
     evaluated: true,
-    degraded: score >= 3 && hadCorroboratingSignal,
+    degraded: truncated || signals.length >= 2,
     score,
     signals,
     streamTps,

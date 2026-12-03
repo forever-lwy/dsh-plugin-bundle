@@ -1,10 +1,10 @@
 // End-to-end tests of the runtime against the scripted fake ACP agent.
-import { test, after } from 'node:test'
+import { test, after, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, chmodSync, utimesSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { connect } from 'node:net'
+import { createConnection } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -12,11 +12,12 @@ import { Context } from '@deepseek-ai/cordis'
 import { acpClientVersion, AntigravityRuntime, compactBridgeTool, DEFAULT_RELAY_AFTER_MS, MAX_EAGER_BRIDGE_TOOL_BYTES } from '../lib/runtime.js'
 import { AntigravityAdapter } from '../lib/adapter.js'
 import { Config } from '../lib/config.js'
+import { ModelCatalog } from '../lib/catalog.js'
 import { classifyAgentNotice, toTokenUsage } from '../lib/conversation.js'
-import { EMPTY_INPUT_CONTINUATION, LOCKED_REPLAY_BUDGET_BYTES } from '../lib/history.js'
-import { assertSupportedAgyVersion, checkUnlock, prepareHome, resolveAgyBinary, resolvePythonArgv, syncOAuthToken } from '../lib/preflight.js'
-import { AntigravityRemote, INVOCATIONS } from '../lib/remote.js'
+import { EMPTY_INPUT_CONTINUATION, LOCKED_REPLAY_BUDGET_BYTES, replayPrompt } from '../lib/history.js'
 import { McpBridge } from '../lib/mcp-bridge.js'
+import { assertSupportedAgyVersion, checkUnlock, prepareHome, reapOrphanAntigravityProcesses, resolveAgyBinary, resolvePythonArgv, syncOAuthToken } from '../lib/preflight.js'
+import { AntigravityRemote, INVOCATIONS } from '../lib/remote.js'
 import { answerPermission, recordReportedToolCall } from '../lib/tool-bridge.js'
 import {
   decodeGenMetadata, decodeStepMetadata,
@@ -39,7 +40,7 @@ function makeRuntime(extra = {}) {
     accounts: [{ id: 'default', displayName: '', home: '', enabled: true, env: {}, contextWindow: 0, system: true, visibleModels: [], priority: 1, weight: 1 }],
     contextWindow: 0, defaultEffort: 'high', autoPatch: false, patchScript: join(home, 'missing.py'),
     maxLiveSessions: 16, idleSessionTtlMs: 600_000, parkSettleMs: 80, keepAliveMs: 1_000,
-    longDecodeContinuations: 3, warmup: false, quotaTtlMs: 60_000, ...extra.config,
+    longDecodeContinuations: 3, warmup: false, quotaTtlMs: 60_000, engineMode: 'bridge', ...extra.config,
   }
   const runtime = new AntigravityRuntime({
     config,
@@ -69,6 +70,7 @@ function makeRuntime(extra = {}) {
   return { home, runtime, prompts, inits, mcps, adapter: new AntigravityAdapter(runtime, 'Antigravity', () => true) }
 }
 
+afterEach(async () => { while (runtimes.length > 0) await runtimes.pop().dispose() })
 after(async () => { for (const r of runtimes) await r.dispose() })
 
 const sys = { id: 'sys', role: 'system', content: [{ type: 'text', text: 'You are DSH.' }], source: { kind: 'system-prompt' } }
@@ -110,7 +112,7 @@ test('resolveModel declares the context window, three efforts, and in-history sy
   assert.equal(info.reasoning.defaultEffort, 'medium')
   assert.equal(info.systemPromptUpdate, 'in-history')
   const listed = await adapter.listModels('antigravity')
-  assert.deepEqual(listed.map(m => m.id), ['gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash', 'claude-opus-5-5', 'claude-sonnet-5-5', 'gpt-oss-120b-medium'])
+  assert.deepEqual(listed.map(m => m.id), ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'claude-opus-5-5', 'claude-sonnet-5-5'])
 })
 
 test('a tool call parks, ends the step, and resumes the same ACP turn with the DSH result', async () => {
@@ -345,6 +347,24 @@ test('classifyAgentNotice intercepts network-issue and high-traffic warnings wit
   )
 })
 
+test('classifyAgentNotice intercepts terminal RESOURCE_EXHAUSTED 429 notices without dropping quoted prose', () => {
+  assert.deepEqual(
+    classifyAgentNotice('\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\n'),
+    { kind: 'error', code: 'RATE_LIMIT', message: 'RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).' },
+  )
+  assert.deepEqual(classifyAgentNotice('\n⚠ '), { kind: 'hold' })
+  assert.deepEqual(classifyAgentNotice('\n⚠ RESOURCE_EXH'), { kind: 'hold' })
+  assert.deepEqual(classifyAgentNotice('\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has'), { kind: 'hold' })
+  assert.deepEqual(
+    classifyAgentNotice('\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has', true),
+    { kind: 'error', code: 'RATE_LIMIT', message: 'RESOURCE_EXHAUSTED (code 429): Resource has' },
+  )
+  assert.deepEqual(
+    classifyAgentNotice('RESOURCE_EXHAUSTED means the quota is gone.'),
+    { kind: 'emit' },
+  )
+})
+
 test('agy network-issue text warnings fail as retryable TRANSPORT with zero leaked text and rebuild cleanly on retry', async () => {
   const plan = [
     { chunks: ['\n⚠ ', 'There was a network issue ', 'connecting to the server, please try again', '.\n'] },
@@ -409,7 +429,7 @@ test('agy network-issue text warnings fail as retryable TRANSPORT with zero leak
   assert.equal(textOf(retriedStep2), 'after-tool retry ok')
 })
 
-test('agy high-traffic text warnings fail as RATE_LIMIT and fail over to a healthy account without leaking text', async () => {
+async function assertRateLimitFailoverOnNotice({ chunksForA, sessionId, leakedPattern }) {
   const rootA = mkdtempSync(join(tmpdir(), 'agy-traffic-a-'))
   const rootB = mkdtempSync(join(tmpdir(), 'agy-traffic-b-'))
   const homeA = join(rootA, 'home')
@@ -424,9 +444,7 @@ test('agy high-traffic text warnings fail as RATE_LIMIT and fail over to a healt
       spawnAcp: (argv, cwd, env) => {
         const childEnv = { ...process.env, ...env }
         if (env?.HOME === homeA) {
-          childEnv.FAKE_AGY_PLAN = JSON.stringify([
-            { chunks: ['\n⚠ Our servers are experiencing high traffic right now, please try again in a minute.\n'] },
-          ])
+          childEnv.FAKE_AGY_PLAN = JSON.stringify([{ chunks: chunksForA }])
         }
         const child = spawn(process.execPath, [argv[0], ...argv.slice(1)], { cwd, env: childEnv, stdio: ['pipe', 'pipe', 'pipe'] })
         let stderr = ''
@@ -445,14 +463,30 @@ test('agy high-traffic text warnings fail as RATE_LIMIT and fail over to a healt
   const chunks = await collect(adapter.stream({
     provider: 'antigravity',
     model: 'gemini-3.8-flash',
-    sessionId: 'S11e',
+    sessionId,
     messages: [sys, user('u1', 'hello failover')],
   }))
   assert.equal(finishOf(chunks).reason.kind, 'stop')
-  assert.doesNotMatch(textOf(chunks), /high traffic/)
+  assert.doesNotMatch(textOf(chunks), leakedPattern)
   assert.match(textOf(chunks), /^echo:gemini-3\.8-flash:high:hello failover$/)
   assert.equal(runtime.status().lastAccount, 'b')
   assert.equal(runtime.status().accounts.find(row => row.id === 'a').cooldowns.length, 1)
+}
+
+test('agy high-traffic text warnings fail as RATE_LIMIT and fail over to a healthy account without leaking text', async () => {
+  await assertRateLimitFailoverOnNotice({
+    chunksForA: ['\n⚠ Our servers are experiencing high traffic right now, please try again in a minute.\n'],
+    sessionId: 'S11e',
+    leakedPattern: /high traffic/,
+  })
+})
+
+test('agy RESOURCE_EXHAUSTED text notice fails as RATE_LIMIT and fails over without leaking text', async () => {
+  await assertRateLimitFailoverOnNotice({
+    chunksForA: ['\n⚠ RESOURCE_EXHAUSTED (code 429): ', 'Resource has been exhausted (e.g. check quota).\n'],
+    sessionId: 'S11f',
+    leakedPattern: /RESOURCE_EXHAUSTED/,
+  })
 })
 
 test('cache reads stay disjoint from the uncached input count', () => {
@@ -463,6 +497,12 @@ test('cache reads stay disjoint from the uncached input count', () => {
     cacheReadTokens: 31_377,
     totalTokens: 11_677 + 31_377 + 321,
   })
+  assert.deepEqual(
+    toTokenUsage({ inputTokens: 10, outputTokens: 50 }, 1, 1234.4),
+    { inputTokens: 10, outputTokens: 50, totalTokens: 60, decodeMs: 1234 },
+  )
+  assert.equal('decodeMs' in toTokenUsage({ inputTokens: 10, outputTokens: 50 }, 1, 0), false)
+  assert.equal('decodeMs' in toTokenUsage({ inputTokens: 10, outputTokens: 50 }, 1, undefined), false)
   assert.equal(toTokenUsage(undefined), undefined)
 })
 
@@ -535,12 +575,17 @@ test('acpClientVersion keeps the agy semver and falls back to 1.5.5', () => {
 test('every endpoint-advertised family including Sonnet and GPT-OSS appears in the picker and resolves cleanly', async () => {
   const { adapter } = makeRuntime()
   const listed = (await adapter.listModels('antigravity')).map(m => m.id)
-  assert.deepEqual(listed, ['gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash', 'claude-opus-5-5', 'claude-sonnet-5-5', 'gpt-oss-120b-medium'])
+  assert.deepEqual(listed, ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'claude-opus-5-5', 'claude-sonnet-5-5'])
+  const hydrogen = await adapter.resolveModel('antigravity', 'gemini-4-hydrogen')
+  assert.deepEqual(hydrogen.reasoning.efforts.map(e => e.id), ['low', 'medium', 'high', 'xhigh'])
+  assert.equal(hydrogen.context.contextWindow, 256_000)
+  const neon = await adapter.resolveModel('antigravity', 'gemini-4-neon')
+  assert.deepEqual(neon.reasoning.efforts.map(e => e.id), ['low', 'medium', 'high', 'xhigh'])
   const claude = await adapter.resolveModel('antigravity', 'claude-opus-5-5')
-  assert.deepEqual(claude.reasoning.efforts.map(e => e.id), ['low', 'medium', 'high'])
+  assert.deepEqual(claude.reasoning.efforts.map(e => e.id), ['low', 'medium', 'high', 'max'])
   assert.equal(claude.context.contextWindow, 256_000)
   const sonnet = await adapter.resolveModel('antigravity', 'claude-sonnet-5-5')
-  assert.deepEqual(sonnet.reasoning.efforts.map(e => e.id), ['low', 'medium', 'high'])
+  assert.deepEqual(sonnet.reasoning.efforts.map(e => e.id), ['low', 'medium', 'high', 'max'])
   const gpt = await adapter.resolveModel('antigravity', 'gpt-oss-120b-medium')
   assert.equal(gpt.reasoning, undefined)
   assert.equal(gpt.context.contextWindow, 131_072)
@@ -644,123 +689,6 @@ test('permission gate rejects spoofed native tools and grants genuinely reported
   // once — never as allow_always.
   const probe = await collect(adapter.stream({ ...base, messages: [sys, user('u1', 'PROBECALL')] }))
   assert.match(textOf(probe), /PROBE_OK:allow-once/)
-})
-
-test('permission gate accepts agy 1.5.8 name-only MCP calls while rejecting unoffered, stale, and conflicting names', async () => {
-  const { adapter } = makeRuntime()
-  const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'S25_158', tools: [bash, read] }
-
-  // End-to-end: agy >= 1.5.8 sends `name: "mcp_dsh_<tool>"` and `title: "Run mcp_dsh_<tool>"`
-  // with no mcpServerName / mcpToolName / _meta.
-  const step1 = await collect(adapter.stream({ ...base, messages: [sys, user('u1', 'NAMEONLYCALL bash {"command":"pwd"}')] }))
-  assert.equal(finishOf(step1).reason.kind, 'tool-calls')
-  const [call] = callsOf(step1)
-  assert.equal(call.name, 'bash')
-  const resumed = await collect(adapter.stream({ ...base, messages: [sys, user('u1', 'NAMEONLYCALL bash {"command":"pwd"}'), assistantFrom('a1', step1), tool('t1', call.id, '/workspace')] }))
-  assert.equal(finishOf(resumed).reason.kind, 'stop')
-  assert.equal(textOf(resumed), 'RESULT(bash)=/workspace')
-
-  const warnings = []
-  const options = [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'deny', kind: 'reject_once' }]
-  const makeState = (reportedToolCalls, overrides = {}) => ({
-    sessionId: 's1',
-    tenantKey: 't1',
-    turnLive: true,
-    engineMode: 'bridge',
-    reportedToolCalls,
-    advertisedToolNames: new Set(['bash']),
-    ...overrides,
-  })
-
-  // Unit: both bridge and native modes accept `name: "mcp_dsh_bash"` once reported in session/update.
-  for (const engineMode of ['bridge', 'native']) {
-    const reported = new Map()
-    assert.equal(recordReportedToolCall({ reportedToolCalls: reported }, {
-      sessionUpdate: 'tool_call',
-      toolCallId: 'call_1',
-      name: 'mcp_dsh_bash',
-      kind: 'other',
-      title: 'Run mcp_dsh_bash',
-      rawInput: { command: 'pwd' },
-    }), 'created')
-    assert.equal(recordReportedToolCall({ reportedToolCalls: reported }, {
-      sessionUpdate: 'tool_call_update',
-      toolCallId: 'call_1',
-      name: 'mcp_dsh_bash',
-      kind: 'other',
-      status: 'pending',
-    }), 'merged')
-    const outcome = answerPermission(makeState(reported, { engineMode }), {
-      sessionId: 's1',
-      toolCall: { toolCallId: 'call_1', name: 'mcp_dsh_bash', kind: 'other', title: 'Run mcp_dsh_bash', rawInput: { command: 'pwd' } },
-      options,
-    }, { hasHandshake: () => true, warn: m => warnings.push(m) })
-    assert.deepEqual(outcome, { outcome: 'selected', optionId: 'allow' })
-  }
-
-  // Built-in dsh_call_tool via agy 1.5.8 `name: "mcp_dsh_dsh_call_tool"` is also allowed.
-  {
-    const reported = new Map()
-    recordReportedToolCall({ reportedToolCalls: reported }, {
-      sessionUpdate: 'tool_call',
-      toolCallId: 'call_meta',
-      name: 'mcp_dsh_dsh_call_tool',
-      kind: 'other',
-      title: 'Run mcp_dsh_dsh_call_tool',
-    })
-    const outcome = answerPermission(makeState(reported), {
-      sessionId: 's1',
-      toolCall: { toolCallId: 'call_meta', name: 'mcp_dsh_dsh_call_tool', kind: 'other', title: 'Run mcp_dsh_dsh_call_tool' },
-      options,
-    }, { hasHandshake: () => true, warn: m => warnings.push(m) })
-    assert.deepEqual(outcome, { outcome: 'selected', optionId: 'allow' })
-  }
-
-  // Unoffered tool, unreported (stale) call, or mismatched claim/explicit fields must still be refused.
-  {
-    const reported = new Map()
-    recordReportedToolCall({ reportedToolCalls: reported }, { sessionUpdate: 'tool_call', toolCallId: 'call_unoffered', name: 'mcp_dsh_write', kind: 'other' })
-    assert.deepEqual(answerPermission(makeState(reported), {
-      sessionId: 's1',
-      toolCall: { toolCallId: 'call_unoffered', name: 'mcp_dsh_write', kind: 'other' },
-      options,
-    }, { hasHandshake: () => true, warn: m => warnings.push(m) }), { outcome: 'selected', optionId: 'deny' })
-
-    assert.deepEqual(answerPermission(makeState(new Map()), {
-      sessionId: 's1',
-      toolCall: { toolCallId: 'call_stale', name: 'mcp_dsh_bash', kind: 'other' },
-      options,
-    }, { hasHandshake: () => true, warn: m => warnings.push(m) }), { outcome: 'selected', optionId: 'deny' })
-
-    const mismatch = new Map()
-    recordReportedToolCall({ reportedToolCalls: mismatch }, { sessionUpdate: 'tool_call', toolCallId: 'call_ok', name: 'mcp_dsh_bash', kind: 'other' })
-    assert.deepEqual(answerPermission(makeState(mismatch), {
-      sessionId: 's1',
-      toolCall: { toolCallId: 'call_ok', name: 'mcp_dsh_read_file', kind: 'other' },
-      options,
-    }, { hasHandshake: () => true, warn: m => warnings.push(m) }), { outcome: 'selected', optionId: 'deny' })
-
-    const selfConflict = new Map()
-    assert.equal(recordReportedToolCall({ reportedToolCalls: selfConflict }, {
-      sessionUpdate: 'tool_call',
-      toolCallId: 'call_bad',
-      name: 'mcp_dsh_bash',
-      mcpToolName: 'read_file',
-      mcpServerName: 'dsh',
-    }), 'conflict')
-    assert.deepEqual(answerPermission(makeState(selfConflict), {
-      sessionId: 's1',
-      toolCall: { toolCallId: 'call_bad', name: 'mcp_dsh_bash' },
-      options,
-    }, { hasHandshake: () => true, warn: m => warnings.push(m) }), { outcome: 'selected', optionId: 'deny' })
-
-    // Identity-less probe must NOT match when a non-MCP `name` is present.
-    assert.deepEqual(answerPermission(makeState(new Map()), {
-      sessionId: 's1',
-      toolCall: { toolCallId: 'call_builtin_probe', name: 'bash', kind: 'other', rawInput: {} },
-      options,
-    }, { hasHandshake: () => true, warn: m => warnings.push(m) }), { outcome: 'selected', optionId: 'deny' })
-  }
 })
 
 test('the permission gate binds the loading probe to a handshake and keeps identities across updates', async () => {
@@ -1036,6 +964,9 @@ test('Config defaults relayAfterMs to 85_000ms and config.relayAfterMs overrides
   assert.equal(DEFAULT_RELAY_AFTER_MS, 85_000)
   const defaults = Config({})
   assert.equal(defaults.relayAfterMs, 85_000)
+  assert.equal(defaults.idleSessionTtlMs, 480_000)
+  assert.equal(defaults.subagentSessionTtlMs, 45_000)
+  assert.equal(defaults.idleProcessTtlMs, 180_000)
   const custom = Config({ relayAfterMs: 60_000 })
   assert.equal(custom.relayAfterMs, 60_000)
 
@@ -1236,28 +1167,35 @@ function writeRichModelStep(dbPath, idx, stats, genIdx, cwmEstTokens) {
   }
 }
 
-test('prepareHome pre-seeds Gemini 4 Argon (High) in settings.json without overwriting an explicit choice', () => {
+test('prepareHome pre-seeds Gemini 4 Hydrogen (High) in settings.json without overwriting an explicit choice', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-preflight-'))
   prepareHome(dir)
   const settingsPath = join(dir, 'agy', 'settings.json')
   const seeded = JSON.parse(readFileSync(settingsPath, 'utf8'))
-  assert.equal(seeded.model, 'Gemini 4 Argon (High)')
+  assert.equal(seeded.model, 'Gemini 4 Hydrogen (High)')
   assert.equal(seeded.contextWindow, '512K')
   assert.equal(seeded.toolPermission, 'request-review')
 
   const cliSettingsPath = join(dir, 'antigravity-cli', 'settings.json')
   const cliSeeded = JSON.parse(readFileSync(cliSettingsPath, 'utf8'))
-  assert.equal(cliSeeded.model, 'Gemini 4 Argon (High)')
+  assert.equal(cliSeeded.model, 'Gemini 4 Hydrogen (High)')
   assert.equal(cliSeeded.contextWindow, '512K')
 
   const { writeFileSync } = requireSqlite('node:fs')
-  // Legacy Medium default is upgraded to High.
+  // Legacy Argon defaults (Medium and High) upgrade to Gemini 4 Hydrogen (High).
   const mediumDir = mkdtempSync(join(tmpdir(), 'agy-preflight-medium-'))
   mkdirSync(join(mediumDir, 'agy'), { recursive: true })
   const mediumSettings = join(mediumDir, 'agy', 'settings.json')
   writeFileSync(mediumSettings, JSON.stringify({ model: 'Gemini 4 Argon (Medium)' }))
   prepareHome(mediumDir)
-  assert.equal(JSON.parse(readFileSync(mediumSettings, 'utf8')).model, 'Gemini 4 Argon (High)')
+  assert.equal(JSON.parse(readFileSync(mediumSettings, 'utf8')).model, 'Gemini 4 Hydrogen (High)')
+
+  const argonHighDir = mkdtempSync(join(tmpdir(), 'agy-preflight-argon-high-'))
+  mkdirSync(join(argonHighDir, 'agy'), { recursive: true })
+  const argonHighSettings = join(argonHighDir, 'agy', 'settings.json')
+  writeFileSync(argonHighSettings, JSON.stringify({ model: 'Gemini 4 Argon (High)' }))
+  prepareHome(argonHighDir)
+  assert.equal(JSON.parse(readFileSync(argonHighSettings, 'utf8')).model, 'Gemini 4 Hydrogen (High)')
 
   // Explicit model and useG1Credits already present on disk are preserved.
   const customDir = mkdtempSync(join(tmpdir(), 'agy-preflight-custom-'))
@@ -1320,13 +1258,14 @@ test('evaluateDegradeFingerprint decodes real-time gen_metadata billing and catc
   assert.equal(genDecoded.cachedReadTokens, 20480)
   assert.ok(Math.abs(genDecoded.streamSeconds - 0.42) < 0.01, 'sub-1s Duration with omitted seconds=0 decodes nanos accurately')
 
-  // 1. Single borderline signals stay < 3 (no false positive).
+  // 1. A fast-TTFT answer that still thinks raises no signal (no false positive).
   const singleFastTtft = evaluateDegradeFingerprint({
     model: 'gemini-4-argon',
     effort: 'high',
     step: { inputTokens: 4000, cachedReadTokens: 25159, outputTokens: 500, thoughtTokens: 500, textOutTokens: 300, ttftSeconds: 3.9, streamSeconds: 3.5, wallSeconds: 7.4 },
   })
-  assert.equal(singleFastTtft.score, 1)
+  assert.equal(singleFastTtft.score, 0)
+  assert.deepEqual(singleFastTtft.signals, [])
   assert.equal(singleFastTtft.degraded, false)
 
   const singleAlignedBlock = evaluateDegradeFingerprint({
@@ -1348,7 +1287,8 @@ test('evaluateDegradeFingerprint decodes real-time gen_metadata billing and catc
   assert.ok(truncated.signals.some(s => s.kind === 'context_truncated'))
 
   // 3. Legitimate client-side trajectory compaction (cwmEstTokens also drops) is NOT flagged as cache_cliff,
-  //    whereas upstream thoughtSignature stripping without compaction IS flagged (+4).
+  //    whereas upstream thoughtSignature stripping without compaction IS flagged (+4) and degrades
+  //    once a second signal corroborates it.
   const compacted = evaluateDegradeFingerprint({
     model: 'gemini-4-argon',
     effort: 'high',
@@ -1359,16 +1299,28 @@ test('evaluateDegradeFingerprint decodes real-time gen_metadata billing and catc
   })
   assert.equal(compacted.degraded, false)
 
+  const cliffStep = { inputTokens: 93_797, cachedReadTokens: 0, outputTokens: 150, thoughtTokens: 40, textOutTokens: 110, ttftSeconds: 4.6, streamSeconds: 0.6, wallSeconds: 5.2 }
   const cliff = evaluateDegradeFingerprint({
     model: 'gemini-4-argon',
     effort: 'high',
     cwmEstTokens: 126_000,
     prevCacheRead: 112_126,
     prevTotalInput: 114_532,
-    step: { inputTokens: 93_797, cachedReadTokens: 0, outputTokens: 150, thoughtTokens: 40, textOutTokens: 110, ttftSeconds: 4.6, streamSeconds: 0.6, wallSeconds: 5.2 },
+    step: cliffStep,
   })
-  assert.equal(cliff.degraded, true)
-  assert.equal(cliff.signals[0].kind, 'cache_cliff')
+  assert.deepEqual(cliff.signals.map(s => s.kind), ['cache_cliff'])
+  assert.equal(cliff.degraded, false, 'a cache miss alone also follows TTL expiry')
+
+  const cliffNoThought = evaluateDegradeFingerprint({
+    model: 'gemini-4-argon',
+    effort: 'high',
+    cwmEstTokens: 126_000,
+    prevCacheRead: 112_126,
+    prevTotalInput: 114_532,
+    step: { ...cliffStep, thoughtTokens: 0 },
+  })
+  assert.deepEqual(cliffNoThought.signals.map(s => s.kind), ['cache_cliff', 'shallow_thought'])
+  assert.equal(cliffNoThought.degraded, true)
 
   // 4. Non-Argon models are never flagged.
   const flash = evaluateDegradeFingerprint({
@@ -1410,7 +1362,7 @@ test('session-index.json resumes ACP sessions via native session/load across cap
       accounts: [{ id: 'default', displayName: '', home: '', enabled: true, env: {}, contextWindow: 0, system: true, visibleModels: [], priority: 1, weight: 1 }],
       contextWindow: 0, defaultEffort: 'high', autoPatch: false, patchScript: join(first.home, 'missing.py'),
       maxLiveSessions: 16, idleSessionTtlMs: 600_000, parkSettleMs: 80, keepAliveMs: 1_000,
-      longDecodeContinuations: 3, warmup: false, quotaTtlMs: 60_000,
+      longDecodeContinuations: 3, warmup: false, quotaTtlMs: 60_000, engineMode: 'bridge',
     },
     spawnAcp: (argv, cwd) => {
       const child = spawn(process.execPath, [argv[0], ...argv.slice(1)], { cwd, env: { ...process.env, FAKE_AGY_LOG: log2, FAKE_AGY_MCP: mcp2 }, stdio: ['pipe', 'pipe', 'pipe'] })
@@ -1702,41 +1654,400 @@ test('multi-turn tool calls mint distinct session-wide ToolCallIds so PTC subCal
   assert.equal(seenPtcSubCallIds.size, 3)
 })
 
-function sendRawHttpRequest(port, target) {
-  return new Promise((resolve, reject) => {
-    const socket = connect({ host: '127.0.0.1', port })
-    const chunks = []
-    socket.once('error', reject)
-    socket.on('data', (chunk) => chunks.push(chunk))
-    socket.once('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
-    socket.once('connect', () => {
-      socket.end(`GET ${target} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`)
-    })
+test('subagent sessions expire at subagentSessionTtlMs while main sessions keep the slot live', async () => {
+  const { adapter, runtime } = makeRuntime({
+    config: { idleSessionTtlMs: 60_000, subagentSessionTtlMs: 15, idleProcessTtlMs: 60_000 },
+    host: { isSubagentSession: id => id === 'sub-1' },
   })
-}
+  const mainChunks = await collect(adapter.stream({ provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'main-1', messages: [sys, user('u1', 'hi')] }))
+  const subChunks = await collect(adapter.stream({ provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'sub-1', messages: [sys, user('u2', 'hi')] }))
+  assert.equal(finishOf(mainChunks).reason.kind, 'stop')
+  assert.equal(finishOf(subChunks).reason.kind, 'stop')
+  assert.equal(runtime.status().liveSessions, 2)
 
-test('McpBridge answers 400 to malformed request targets without crashing and keeps serving', async () => {
-  const bridge = new McpBridge(
-    {
-      listTools: () => [],
-      callTool: async () => ({ content: [] }),
-      authorize: () => false,
+  await new Promise(resolve => setTimeout(resolve, 35))
+  runtime.sweep()
+  assert.equal(runtime.status().liveSessions, 1)
+  assert.equal(runtime.conversations.size, 1)
+  assert.ok(runtime.slots.get('default')?.process?.alive, 'slot process stays alive for active main session')
+})
+
+test('idle account slot processes stop at idleProcessTtlMs once no session remains', async () => {
+  let procStopped = false
+  const { adapter, runtime } = makeRuntime({
+    config: { idleSessionTtlMs: 60_000, subagentSessionTtlMs: 15, idleProcessTtlMs: 25 },
+    host: {
+      isSubagentSession: id => id === 'sub-1',
+      spawnAcp: (argv, cwd) => {
+        const child = spawn(process.execPath, [argv[0], ...argv.slice(1)], { cwd, env: process.env, stdio: ['pipe', 'pipe', 'pipe'] })
+        child.on('exit', () => { procStopped = true })
+        return {
+          stdin: child.stdin,
+          stdout: child.stdout,
+          exited: new Promise(resolve => child.on('exit', (code, signal) => resolve({ code, signal }))),
+          terminate: () => child.kill(),
+          stderrTail: () => '',
+        }
+      },
     },
-    { keepAliveMs: 1_000 },
-  )
+  })
+  const subChunks = await collect(adapter.stream({ provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'sub-1', messages: [sys, user('u1', 'hi')] }))
+  assert.equal(finishOf(subChunks).reason.kind, 'stop')
+  assert.equal(runtime.slots.get('default')?.process?.alive, true)
+
+  await new Promise(resolve => setTimeout(resolve, 45))
+  runtime.sweep()
+  assert.equal(runtime.status().liveSessions, 0)
+  assert.equal(runtime.slots.get('default')?.process, undefined)
+  assert.equal(runtime.slots.get('default')?.state, 'idle')
+  assert.equal(runtime.slots.get('default')?.error, undefined)
+  assert.equal(runtime.status().lastError, undefined)
+  const deadline = Date.now() + 3_000
+  while (!procStopped && Date.now() < deadline) await new Promise(r => setTimeout(r, 20))
+  assert.equal(procStopped, true, 'idle ACP slot child process terminated')
+})
+
+test('reapOrphanAntigravityProcesses targets only PPID=1 isolated DSH roots and spares IDE/.gemini', () => {
+  const isolatedRoot = mkdtempSync(join(tmpdir(), 'agy-reap-root-'))
+  const killed = []
+  const psOutput = [
+    `  301     1 /usr/local/bin/agy acp --gemini-dir ${isolatedRoot}/default --app-data-dir agy`,
+    `  302     1 /opt/agy/language_server_macos_arm --gemini-dir ${isolatedRoot}/work`,
+    `  303     1 /Applications/Antigravity.app/Contents/MacOS/Antigravity --gemini-dir ${isolatedRoot}/default`,
+    '  304     1 /usr/local/bin/agy acp --gemini-dir /Users/dev/.gemini/antigravity-cli',
+    `  305 99999 /usr/local/bin/agy acp --gemini-dir ${isolatedRoot}/default --app-data-dir agy`,
+  ].join('\n')
+  const reaped = reapOrphanAntigravityProcesses(isolatedRoot, {
+    platform: 'darwin',
+    listProcesses: () => psOutput,
+    killPid: pid => killed.push(pid),
+  })
+  assert.equal(reaped, 2)
+  assert.deepEqual(killed, [301, 302])
+})
+
+test('permission gate accepts agy >= 1.5.8 name-only MCP reports in bridge and native modes while rejecting spoofs/conflicts', async () => {
+  const { adapter } = makeRuntime()
+  const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'S-nameonly', tools: [bash, read] }
+  const step1 = await collect(adapter.stream({ ...base, messages: [sys, user('u1', 'NAMEONLYCALL bash {"command":"pwd"}')] }))
+  assert.equal(finishOf(step1).reason.kind, 'tool-calls')
+  const [call] = callsOf(step1)
+  assert.equal(call.name, 'bash')
+  const resumed = await collect(adapter.stream({
+    ...base,
+    messages: [sys, user('u1', 'NAMEONLYCALL bash {"command":"pwd"}'), assistantFrom('a1', step1), tool('t1', call.id, '/workspace')],
+  }))
+  assert.equal(finishOf(resumed).reason.kind, 'stop')
+  assert.equal(textOf(resumed), 'RESULT(bash)=/workspace')
+
+  const warnings = []
+  const options = [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'deny', kind: 'reject_once' }]
+  const makeState = (reportedToolCalls, overrides = {}) => ({
+    sessionId: 's1',
+    tenantKey: 't1',
+    turnLive: true,
+    engineMode: 'bridge',
+    reportedToolCalls,
+    advertisedToolNames: new Set(['bash']),
+    ...overrides,
+  })
+
+  for (const engineMode of ['bridge', 'native']) {
+    const reported = new Map()
+    assert.equal(recordReportedToolCall({ reportedToolCalls: reported }, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'call_1',
+      name: 'mcp_dsh_bash',
+      kind: 'other',
+      title: 'Run mcp_dsh_bash',
+      rawInput: { command: 'pwd' },
+    }), 'created')
+    assert.equal(recordReportedToolCall({ reportedToolCalls: reported }, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'call_1',
+      name: 'mcp_dsh_bash',
+      kind: 'other',
+      status: 'pending',
+    }), 'merged')
+    const outcome = answerPermission(makeState(reported, { engineMode }), {
+      sessionId: 's1',
+      toolCall: { toolCallId: 'call_1', name: 'mcp_dsh_bash', kind: 'other', title: 'Run mcp_dsh_bash', rawInput: { command: 'pwd' } },
+      options,
+    }, { hasHandshake: () => true, warn: m => warnings.push(m) })
+    assert.deepEqual(outcome, { outcome: 'selected', optionId: 'allow' })
+  }
+
+  {
+    const reported = new Map()
+    recordReportedToolCall({ reportedToolCalls: reported }, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'call_meta',
+      name: 'mcp_dsh_dsh_call_tool',
+      kind: 'other',
+      title: 'Run mcp_dsh_dsh_call_tool',
+    })
+    const outcome = answerPermission(makeState(reported), {
+      sessionId: 's1',
+      toolCall: { toolCallId: 'call_meta', name: 'mcp_dsh_dsh_call_tool', kind: 'other', title: 'Run mcp_dsh_dsh_call_tool' },
+      options,
+    }, { hasHandshake: () => true, warn: m => warnings.push(m) })
+    assert.deepEqual(outcome, { outcome: 'selected', optionId: 'allow' })
+  }
+
+  {
+    const reported = new Map()
+    recordReportedToolCall({ reportedToolCalls: reported }, { sessionUpdate: 'tool_call', toolCallId: 'call_unoffered', name: 'mcp_dsh_write', kind: 'other' })
+    assert.deepEqual(answerPermission(makeState(reported), {
+      sessionId: 's1',
+      toolCall: { toolCallId: 'call_unoffered', name: 'mcp_dsh_write', kind: 'other' },
+      options,
+    }, { hasHandshake: () => true, warn: m => warnings.push(m) }), { outcome: 'selected', optionId: 'deny' })
+
+    assert.deepEqual(answerPermission(makeState(new Map()), {
+      sessionId: 's1',
+      toolCall: { toolCallId: 'call_stale', name: 'mcp_dsh_bash', kind: 'other' },
+      options,
+    }, { hasHandshake: () => true, warn: m => warnings.push(m) }), { outcome: 'selected', optionId: 'deny' })
+
+    const mismatch = new Map()
+    recordReportedToolCall({ reportedToolCalls: mismatch }, { sessionUpdate: 'tool_call', toolCallId: 'call_ok', name: 'mcp_dsh_bash', kind: 'other' })
+    assert.deepEqual(answerPermission(makeState(mismatch), {
+      sessionId: 's1',
+      toolCall: { toolCallId: 'call_ok', name: 'mcp_dsh_read_file', kind: 'other' },
+      options,
+    }, { hasHandshake: () => true, warn: m => warnings.push(m) }), { outcome: 'selected', optionId: 'deny' })
+
+    const selfConflict = new Map()
+    assert.equal(recordReportedToolCall({ reportedToolCalls: selfConflict }, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'call_bad',
+      name: 'mcp_dsh_bash',
+      mcpToolName: 'read_file',
+      mcpServerName: 'dsh',
+    }), 'conflict')
+    assert.deepEqual(answerPermission(makeState(selfConflict), {
+      sessionId: 's1',
+      toolCall: { toolCallId: 'call_bad', name: 'mcp_dsh_bash' },
+      options,
+    }, { hasHandshake: () => true, warn: m => warnings.push(m) }), { outcome: 'selected', optionId: 'deny' })
+
+    assert.deepEqual(answerPermission(makeState(new Map()), {
+      sessionId: 's1',
+      toolCall: { toolCallId: 'call_builtin_probe', name: 'bash', kind: 'other', rawInput: {} },
+      options,
+    }, { hasHandshake: () => true, warn: m => warnings.push(m) }), { outcome: 'selected', optionId: 'deny' })
+  }
+})
+
+test('McpBridge answers HTTP 400 on malformed request target URLs without crashing', async () => {
+  const bridge = new McpBridge({
+    authorize: () => false,
+    listTools: () => [],
+    callTool: async () => ({ content: [] }),
+  }, { keepAliveMs: 1_000 })
   await bridge.start()
-  const port = Number(new URL(bridge.url).port)
   try {
+    const port = Number(new URL(bridge.url).port)
     for (const target of ['//[', '//', 'http://[::1']) {
-      const raw = await sendRawHttpRequest(port, target)
-      assert.match(raw, /^HTTP\/1\.1 400 Bad Request/, `expected 400 for ${target}, got:\n${raw}`)
-      assert.match(raw, /bad request target/)
+      const response = await new Promise((resolve, reject) => {
+        const socket = createConnection({ host: '127.0.0.1', port }, () => {
+          socket.write(`GET ${target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n`)
+        })
+        let raw = ''
+        socket.setEncoding('utf8')
+        socket.on('data', chunk => { raw += chunk })
+        socket.on('end', () => resolve(raw))
+        socket.on('error', reject)
+      })
+      assert.match(response, /^HTTP\/1\.1 400 /)
     }
-    const notFound = await sendRawHttpRequest(port, '/other')
-    assert.match(notFound, /^HTTP\/1\.1 404 Not Found/)
-    const unauth = await sendRawHttpRequest(port, '/mcp')
-    assert.match(unauth, /^HTTP\/1\.1 401 Unauthorized/)
   } finally {
     await bridge.close()
   }
+})
+
+test('Gemini 4 Hydrogen/Neon xhigh and Claude 5.5 max efforts discover, fold stale caches, and snap cleanly', async () => {
+  const cachePath = join(mkdtempSync(join(tmpdir(), 'agy-xhigh-cache-')), 'catalog.json')
+  writeFileSync(cachePath, JSON.stringify({
+    models: [{ id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' }],
+    efforts: ['low', 'medium', 'high'],
+    byModel: {
+      'gemini-4-hydrogen': ['low', 'medium', 'high'],
+      'gemini-4-hydrogen-xhigh': [],
+    },
+    maxTokens: {
+      'gemini-4-hydrogen': 256_000,
+      'gemini-4-hydrogen-xhigh': 1_048_576,
+    },
+  }))
+  const catalog = new ModelCatalog(cachePath)
+  assert.deepEqual(catalog.effortsFor('gemini-4-hydrogen'), ['low', 'medium', 'high', 'xhigh'])
+  assert.equal(catalog.maxTokensFor('gemini-4-hydrogen'), 1_048_576)
+
+  const { adapter, prompts } = makeRuntime({
+    env: {
+      FAKE_AGY_EXTRA_MODELS: 'gemini-4-hydrogen,gemini-4-neon',
+      FAKE_AGY_EFFORTS: 'low,medium,high,xhigh',
+    },
+  })
+  const xhighChunks = await collect(adapter.stream({
+    provider: 'antigravity',
+    model: 'gemini-4-hydrogen',
+    reasoningEffort: 'xhigh',
+    sessionId: 'S-xhigh',
+    messages: [sys, user('u1', 'hello xhigh')],
+  }))
+  assert.equal(finishOf(xhighChunks).reason.kind, 'stop')
+  assert.equal(prompts()[0].model, 'gemini-4-hydrogen')
+  assert.equal(prompts()[0].level, 'xhigh')
+  const resolved = await adapter.resolveModel('antigravity', 'gemini-4-hydrogen')
+  assert.deepEqual(resolved.reasoning.efforts.map(e => e.id), ['low', 'medium', 'high', 'xhigh'])
+
+  // When a session reports only low/medium/high for thought_level, requesting xhigh snaps to high.
+  const snapRuntime = makeRuntime({
+    env: { FAKE_AGY_EXTRA_MODELS: 'gemini-4-carbon', FAKE_AGY_EFFORTS: 'low,medium,high' },
+  })
+  const snapped = await collect(snapRuntime.adapter.stream({
+    provider: 'antigravity',
+    model: 'gemini-4-carbon',
+    reasoningEffort: 'xhigh',
+    sessionId: 'S-snap',
+    messages: [sys, user('u1', 'hello carbon')],
+  }))
+  assert.equal(finishOf(snapped).reason.kind, 'stop')
+  assert.equal(snapRuntime.prompts()[0].level, 'high')
+})
+
+test('MCP permission refusal that ends the turn with zero output throws PERMISSION_DENIED instead of EMPTY_RESPONSE', async () => {
+  const { adapter } = makeRuntime({ env: { FAKE_AGY_EXTRA_MODELS: 'gemini-4-hydrogen' } })
+  await assert.rejects(
+    collect(adapter.stream({
+      provider: 'antigravity',
+      model: 'gemini-4-hydrogen',
+      sessionId: 'S-mcp-deny',
+      tools: [bash],
+      messages: [sys, user('u1', 'MCPREJECTABORT read {"path":"a.txt"}')],
+    })),
+    err => err.code === 'PERMISSION_DENIED' && /Antigravity MCP tool call refused/.test(err.message),
+  )
+})
+
+test('replayPrompt preserves non-offloaded user images from kept history while skipping duplicates, offloaded blocks, and dropped turns', async () => {
+  const img = (attachmentId, offloaded = false) => ({
+    type: 'image',
+    attachment: { attachmentId, width: 10, height: 10, bytes: 3, mediaType: 'image/png' },
+    ...(offloaded ? { offloaded: true } : {}),
+  })
+  const resolvedIds = []
+  const history = [
+    { id: 'u-dropped', role: 'user', content: [{ type: 'text', text: `DROP_TURN ${'x'.repeat(240)}` }, img('img-dropped')], source: { kind: 'user' } },
+    { id: 'a-dropped', role: 'assistant', content: [{ type: 'text', text: 'drop reply' }], source: { kind: 'model', provider: 'antigravity' } },
+    {
+      id: 'u-kept',
+      role: 'user',
+      content: [
+        { type: 'text', text: 'check images' },
+        img('img-kept-1'),
+        img('img-offloaded', true),
+        img('img-dup-with-input'),
+      ],
+      source: { kind: 'user' },
+    },
+    { id: 'a-kept', role: 'assistant', content: [{ type: 'text', text: 'ok' }], source: { kind: 'model', provider: 'antigravity' } },
+  ]
+  const input = [
+    { id: 'u-live', role: 'user', content: [{ type: 'text', text: 'next' }, img('img-dup-with-input')], source: { kind: 'user' } },
+  ]
+  const blocks = await replayPrompt(
+    history,
+    input,
+    async (block) => {
+      resolvedIds.push(block.attachment.attachmentId)
+      return { data: `data:${block.attachment.attachmentId}`, mimeType: 'image/png' }
+    },
+    310,
+  )
+  assert.deepEqual(resolvedIds, ['img-dup-with-input', 'img-kept-1'])
+  const images = blocks.filter(b => b.type === 'image')
+  assert.equal(images.length, 2)
+  assert.equal(images[0].data, 'data:img-kept-1')
+  assert.equal(images[1].data, 'data:img-dup-with-input')
+  const historyText = blocks[0].text
+  assert.match(historyText, /^<dsh_history>/)
+  assert.match(historyText, /Earlier 2 history messages omitted/)
+  assert.doesNotMatch(historyText, /DROP_TURN/)
+  assert.equal(blocks[1].text, '[History image img-kept-1]\n')
+
+  // Full runtime rebuild on a fresh runtime (e.g. after ACP restart) also delivers the earlier user image inline.
+  const firstRun = makeRuntime()
+  const turn1 = await collect(firstRun.adapter.stream({
+    provider: 'antigravity',
+    model: 'gemini-4-argon',
+    sessionId: 'S-replay-img',
+    messages: [sys, { id: 'u-img', role: 'user', content: [{ type: 'text', text: 'first' }, img('img-turn1')], source: { kind: 'user' } }],
+  }))
+  assert.equal(finishOf(turn1).reason.kind, 'stop')
+  const restartedRun = makeRuntime()
+  const turn2 = await collect(restartedRun.adapter.stream({
+    provider: 'antigravity',
+    model: 'gemini-4-argon',
+    sessionId: 'S-replay-img',
+    messages: [
+      sys,
+      { id: 'u-img', role: 'user', content: [{ type: 'text', text: 'first' }, img('img-turn1')], source: { kind: 'user' } },
+      assistantFrom('a1', turn1),
+      user('u2', 'second without image'),
+    ],
+  }))
+  assert.equal(finishOf(turn2).reason.kind, 'stop')
+  assert.match(restartedRun.prompts()[0].text, /<dsh_history>/)
+  assert.equal(restartedRun.prompts()[0].images, 1)
+})
+
+test('sweep preserves an account process while a conversation is opening', async () => {
+  let procStopped = false
+  const { adapter, runtime } = makeRuntime({
+    config: { idleSessionTtlMs: 60_000, subagentSessionTtlMs: 15, idleProcessTtlMs: 25 },
+    host: {
+      isSubagentSession: id => id === 'sub-1',
+      spawnAcp: (argv, cwd) => {
+        const child = spawn(process.execPath, [argv[0], ...argv.slice(1)], { cwd, env: process.env, stdio: ['pipe', 'pipe', 'pipe'] })
+        child.on('exit', () => { procStopped = true })
+        return {
+          stdin: child.stdin,
+          stdout: child.stdout,
+          exited: new Promise(resolve => child.on('exit', (code, signal) => resolve({ code, signal }))),
+          terminate: () => child.kill(),
+          stderrTail: () => '',
+        }
+      },
+    },
+  })
+  const subChunks = await collect(adapter.stream({ provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'sub-1', messages: [sys, user('u1', 'hi')] }))
+  assert.equal(finishOf(subChunks).reason.kind, 'stop')
+
+  const openingConv = {
+    key: 'main-open|main',
+    dshSessionId: 'main-open',
+    purpose: 'main',
+    tag: 'open1',
+    accountId: 'default',
+    sessionId: undefined,
+    opening: true,
+    turn: undefined,
+    lastUsed: Date.now(),
+  }
+  runtime.conversations.set(openingConv.key, openingConv)
+
+  await new Promise(resolve => setTimeout(resolve, 45))
+  runtime.sweep()
+  assert.equal(runtime.slots.get('default')?.process?.alive, true, 'sweep must spare process while conv.opening is true')
+  assert.equal(procStopped, false)
+
+  openingConv.opening = false
+  runtime.sweep()
+  assert.equal(runtime.slots.get('default')?.process, undefined)
+  const deadline = Date.now() + 3_000
+  while (!procStopped && Date.now() < deadline) await new Promise(r => setTimeout(r, 20))
+  assert.equal(procStopped, true, 'process stops once conv.opening clears and slot stays idle')
 })

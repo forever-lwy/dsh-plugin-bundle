@@ -7,9 +7,10 @@
 
 import type { Volatile } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
+import { DEFAULT_FAST_DECODE_WALL_TPS, type FastDecodeCeilings } from './usage-db.ts'
 
 /** Reasoning effort ids accepted by the Antigravity ACP `thought_level` option. */
-export const EFFORTS = ['low', 'medium', 'high'] as const
+export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
 /** One Antigravity reasoning effort. */
 export type Effort = typeof EFFORTS[number]
 
@@ -45,14 +46,15 @@ export interface AccountProfile {
 }
 
 /**
- * What the route-health fingerprint may do with a Gemini 4 flagship (Argon or
- * Carbon) step it flags:
+ * What the route-health fingerprint may do with a Gemini 4 flagship (Hydrogen,
+ * Neon, Carbon, or Argon) step it flags:
  * - `observe`: record and display the verdict only; never refuse an answer or a tool call.
  * - `truncation`: refuse and re-answer only when the billed input was cut to the
  *   128K ceiling (`context_truncated`), the one signal that proves the model did
  *   not see the request; speed, cache-granularity, and shallow-thought signals
  *   are recorded only.
- * - `legacy`: refuse and re-answer on any degraded verdict (score >= 3), the
+ * - `legacy`: refuse and re-answer on any degraded verdict (128K truncation, or
+ *   two distinct signals on one step), the
  *   behavior before 0.4.1.
  */
 export const DEGRADE_ACTIONS = ['observe', 'truncation', 'legacy'] as const
@@ -70,6 +72,17 @@ export type DegradeAction = typeof DEGRADE_ACTIONS[number]
 export const ENGINE_MODES = ['bridge', 'native'] as const
 /** One Antigravity ACP agent engine mode. */
 export type EngineMode = typeof ENGINE_MODES[number]
+
+/**
+ * How plan quota and account metadata are queried:
+ * - `cli`: run `agy -p /usage --output-format json` only, without reading or
+ *   replaying OAuth tokens outside the official CLI.
+ * - `cloudcode`: read stored OAuth tokens directly against Cloud Code PA
+ *   (`loadCodeAssist`, `retrieveUserQuotaSummary`, `fetchAvailableModels`).
+ */
+export const QUOTA_SOURCES = ['cli', 'cloudcode'] as const
+/** One quota query source mode. */
+export type QuotaSource = typeof QUOTA_SOURCES[number]
 
 /** Validated plugin configuration. */
 export interface Config {
@@ -111,6 +124,10 @@ export interface Config {
   maxLiveSessions: number
   /** Idle time after which an inactive ACP session is closed. */
   idleSessionTtlMs: number
+  /** Idle time after which an inactive subagent ACP session is closed. */
+  subagentSessionTtlMs: number
+  /** Idle time after which an account's ACP process is stopped when it serves no session. */
+  idleProcessTtlMs: number
   /** Window that groups parallel tool calls into one DSH step. */
   parkSettleMs: number
   /** Settle delay in ms after a cold-session `session/set_config_option` switch before sending `session/prompt`. */
@@ -125,10 +142,16 @@ export interface Config {
   warmup: boolean
   /** Minimum interval between quota refreshes through `agy -p /usage`. */
   quotaTtlMs: number
-  /** Intervention level of the Gemini 4 flagship (Argon / Carbon) route-health fingerprint; see {@link DEGRADE_ACTIONS}. */
+  /** Intervention level of the Gemini 4 flagship (Hydrogen / Neon / Carbon / Argon) route-health fingerprint; see {@link DEGRADE_ACTIONS}. */
   degradeAction: Volatile<DegradeAction>
+  /** Per-family wall-clock decode ceilings (tok/s) of the `fast_decode` signal; `0` disables it for that family. */
+  fastDecodeWallTps: Volatile<FastDecodeCeilings>
   /** Agent engine mode (`bridge` or `native`); see {@link ENGINE_MODES}. */
   engineMode: Volatile<EngineMode>
+  /** Whether to rewrite known DSH prompt sentences and insert zero-width spaces into prose words in `bridge` mode (ignored in `native` mode). */
+  promptCloak: Volatile<boolean>
+  /** How plan quota is queried (`cli` or `cloudcode`); see {@link QUOTA_SOURCES}. */
+  quotaSource: Volatile<QuotaSource>
 }
 
 function maybeVolatile<T>(schema: T): T {
@@ -162,7 +185,9 @@ export const Config: z<Config> = z.object({
   autoPatch: z.boolean().default(true),
   patchScript: z.string().default(''),
   maxLiveSessions: z.number().step(1).min(1).max(64).default(16),
-  idleSessionTtlMs: z.number().step(1).min(10_000).default(30 * 60_000),
+  idleSessionTtlMs: z.number().step(1).min(10_000).default(480_000),
+  subagentSessionTtlMs: z.number().step(1).min(5_000).default(45_000),
+  idleProcessTtlMs: z.number().step(1).min(10_000).default(180_000),
   parkSettleMs: z.number().step(1).min(0).max(5_000).default(250),
   coldSwitchSettleMs: z.number().step(1).min(0).max(2_000).default(80),
   keepAliveMs: z.number().step(1).min(1_000).default(15_000),
@@ -171,7 +196,15 @@ export const Config: z<Config> = z.object({
   warmup: z.boolean().default(true),
   quotaTtlMs: z.number().step(1).min(5_000).default(120_000),
   degradeAction: maybeVolatile(z.union(DEGRADE_ACTIONS).default('truncation')),
-  engineMode: maybeVolatile(z.union(ENGINE_MODES).default('bridge')),
+  fastDecodeWallTps: maybeVolatile(z.object({
+    hydrogen: z.number().min(0).default(DEFAULT_FAST_DECODE_WALL_TPS.hydrogen),
+    neon: z.number().min(0).default(DEFAULT_FAST_DECODE_WALL_TPS.neon),
+    carbon: z.number().min(0).default(DEFAULT_FAST_DECODE_WALL_TPS.carbon),
+    argon: z.number().min(0).default(DEFAULT_FAST_DECODE_WALL_TPS.argon),
+  }).default({})),
+  engineMode: maybeVolatile(z.union(ENGINE_MODES).default('native')),
+  promptCloak: maybeVolatile(z.boolean().default(true)),
+  quotaSource: maybeVolatile(z.union(QUOTA_SOURCES).default('cli')),
   // The published schemastery declarations type `.volatile()` fields as plain values.
 }) as unknown as z<Config>
 
@@ -212,4 +245,13 @@ export function asDegradeAction(value: unknown): DegradeAction | undefined {
  */
 export function asEngineMode(value: unknown): EngineMode | undefined {
   return typeof value === 'string' && (ENGINE_MODES as readonly string[]).includes(value) ? value as EngineMode : undefined
+}
+
+/**
+ * Narrow an arbitrary id to a quota query source.
+ * @param value - requested quota source id.
+ * @returns the quota source, or undefined when it is not one of {@link QUOTA_SOURCES}.
+ */
+export function asQuotaSource(value: unknown): QuotaSource | undefined {
+  return typeof value === 'string' && (QUOTA_SOURCES as readonly string[]).includes(value) ? value as QuotaSource : undefined
 }

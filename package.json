@@ -52,6 +52,7 @@
     "lib",
     "locale",
     "cordis.patch.yml",
+    "icon.svg",
     "README.md",
     "LICENSE"
   ],
@@ -74,5 +75,6 @@
     "@deepseek-ai/dsh-typert-protocol": {
       "optional": true
     }
-  }
+  },
+  "icon": "./icon.svg"
 }

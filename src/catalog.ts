@@ -55,19 +55,33 @@ export function intersectVisible(provider: readonly string[], account: readonly 
 
 /** Families shown before the first ACP session reports the account's catalog. */
 export const FALLBACK_MODELS: readonly CatalogModel[] = [
+  { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+  { id: 'gemini-4-neon', name: 'Gemini 4 Neon' },
   { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
-  { id: 'gemini-4-argon', name: 'Gemini 4 Argon' },
-  { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' },
   { id: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
   { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5' },
-  { id: 'gpt-oss-120b-medium', name: 'GPT-OSS 120B (Medium)' },
 ]
 
+/** Per-family efforts assumed before an account reports its live catalog. */
+const FALLBACK_EFFORTS_BY_MODEL: Readonly<Record<string, readonly Effort[]>> = {
+  'gemini-4-hydrogen': ['low', 'medium', 'high', 'xhigh'],
+  'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
+  'gemini-4-carbon': ['low', 'medium', 'high'],
+  'claude-opus-5-5': ['low', 'medium', 'high', 'max'],
+  'claude-sonnet-5-5': ['low', 'medium', 'high', 'max'],
+}
+
 /** Display names of the efforts. */
-export const EFFORT_NAMES: Record<Effort, string> = { low: 'Low', medium: 'Medium', high: 'High' }
+export const EFFORT_NAMES: Record<Effort, string> = {
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'XHigh',
+  max: 'Max',
+}
 
 /** An id that already names one fixed effort instead of a selectable family. */
-const FIXED_EFFORT = /-(low|medium|high)$/
+const FIXED_EFFORT = /-(low|medium|high|xhigh|max)$/
 
 /**
  * Pick the offered effort closest to the requested one.
@@ -96,7 +110,7 @@ export class ModelCatalog {
   private advertised: CatalogModel[]
   /** Current allowlist; empty offers every advertised family. */
   private visible: string[] = []
-  private efforts: Effort[] = [...EFFORTS]
+  private efforts: Effort[] = ['low', 'medium', 'high']
   /** Efforts per model family; an empty array marks a fixed-effort model. */
   private byModel = new Map<string, Effort[]>()
   /** Upstream max input tokens per model family, when discovered. */
@@ -160,7 +174,8 @@ export class ModelCatalog {
   effortsFor(id: string): readonly Effort[] {
     const observed = this.byModel.get(id)
     if (observed !== undefined) return observed
-    return this.fixedEffort(id) === undefined ? this.efforts : []
+    if (this.fixedEffort(id) !== undefined) return []
+    return FALLBACK_EFFORTS_BY_MODEL[id] ?? this.efforts
   }
 
   /**
@@ -239,7 +254,7 @@ export class ModelCatalog {
     if (changed) this.advertised = union
     const narrowed = this.applyVisibility(this.visible)
     if (changed || narrowed || metaChanged) this.save()
-    return changed || narrowed
+    return changed || narrowed || metaChanged
   }
 
   /**
@@ -274,7 +289,7 @@ export class ModelCatalog {
     const narrowed = this.applyVisibility(this.visible)
     const effortsChanged = this.deriveEfforts() || beforeEfforts !== JSON.stringify(this.efforts)
     if (changed || narrowed || effortsChanged) this.save()
-    return changed || narrowed
+    return changed || narrowed || effortsChanged
   }
 
   /** Recompute per-family efforts from the latest inventory across all advertised models. */
@@ -338,6 +353,23 @@ export class ModelCatalog {
       if (parsed.maxTokens !== null && typeof parsed.maxTokens === 'object') {
         for (const [id, tokens] of Object.entries(parsed.maxTokens)) {
           if (typeof tokens === 'number' && tokens > 0) this.maxTokens.set(id, tokens)
+        }
+      }
+      for (const id of [...this.byModel.keys()]) {
+        const match = FIXED_EFFORT.exec(id)
+        if (match === null) continue
+        const stem = id.slice(0, -match[0].length)
+        const effort = match[1] as Effort
+        const stemEfforts = this.byModel.get(stem)
+        if (stemEfforts === undefined || stemEfforts.length === 0) continue
+        if (!stemEfforts.includes(effort)) {
+          this.byModel.set(stem, EFFORTS.filter(e => stemEfforts.includes(e) || e === effort))
+        }
+        this.byModel.delete(id)
+        const splitMax = this.maxTokens.get(id)
+        if (splitMax !== undefined) {
+          this.maxTokens.set(stem, Math.max(this.maxTokens.get(stem) ?? 0, splitMax))
+          this.maxTokens.delete(id)
         }
       }
       const models = Array.isArray(parsed.models)

@@ -165,7 +165,7 @@ function makeAdapter() {
       accounts: [{ id: 'default', displayName: '', home: '', enabled: true, env: {}, contextWindow: 0, system: true, visibleModels: [], priority: 1, weight: 1 }],
       contextWindow: 0, defaultEffort: 'high', autoPatch: false, patchScript: join(home, 'missing.py'),
       maxLiveSessions: 16, idleSessionTtlMs: 600_000, parkSettleMs: 80, keepAliveMs: 1_000,
-      longDecodeContinuations: 3, warmup: false, quotaTtlMs: 60_000,
+      longDecodeContinuations: 3, warmup: false, quotaTtlMs: 60_000, engineMode: 'bridge',
     },
     spawnAcp: (argv, cwd) => {
       const child = spawn(process.execPath, [argv[0], ...argv.slice(1)], { cwd, env: process.env, stdio: ['pipe', 'pipe', 'pipe'] })

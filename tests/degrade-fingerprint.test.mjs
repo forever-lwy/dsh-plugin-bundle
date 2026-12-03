@@ -109,21 +109,72 @@ test('hard 128K head-slice truncation still degrades', () => {
   assert.equal(truncated.signals.find(signal => signal.kind === 'context_truncated').points, 5)
 })
 
-test('a cold-start first step with no cache read and a fast decode degrades on its own', () => {
-  // Session a9eef35e, first step: nothing cached, yet 719 text tokens in 2.76s after a 3.64s TTFT.
-  const cold = evaluateDegradeFingerprint({
-    model: 'gemini-4-argon',
-    cwmEstTokens: 23_719,
-    step: {
-      inputTokens: 17_688, cachedReadTokens: 0, outputTokens: 1_708, thoughtTokens: 989,
-      textOutTokens: 719, ttftSeconds: 3.64, streamSeconds: 2.76, wallSeconds: 6.4,
-    },
-  })
+test('a cold-start fast decode is recorded but needs a second signal to degrade', () => {
+  // Session a9eef35e, first step: nothing cached, 1708 output tokens in 6.4s (267 tok/s wall).
+  const coldStep = {
+    inputTokens: 17_688, cachedReadTokens: 0, outputTokens: 1_708, thoughtTokens: 989,
+    textOutTokens: 719, ttftSeconds: 3.64, streamSeconds: 2.76, wallSeconds: 6.4,
+  }
+  const cold = evaluateDegradeFingerprint({ model: 'gemini-4-argon', effort: 'high', cwmEstTokens: 23_719, step: coldStep })
 
   assert.equal(cold.evaluated, true)
-  assert.equal(cold.degraded, true)
-  assert.equal(cold.score, 3)
-  assert.equal(cold.signals.find(signal => signal.kind === 'fast_decode').points, 3)
+  assert.deepEqual(cold.signals.map(signal => signal.kind), ['fast_decode'])
+  assert.equal(cold.signals[0].points, 2)
+  assert.equal(cold.signals[0].detail, '267 tok/s')
+  assert.equal(cold.degraded, false, 'one fast step alone is not a verdict')
+
+  const corroborated = evaluateDegradeFingerprint({
+    model: 'gemini-4-argon', effort: 'high', cwmEstTokens: 23_719, step: { ...coldStep, thoughtTokens: 0 },
+  })
+  assert.deepEqual(corroborated.signals.map(signal => signal.kind), ['fast_decode', 'shallow_thought'])
+  assert.equal(corroborated.degraded, true)
+})
+
+test('fast_decode uses each family wall-clock ceiling and ignores text-only stream bursts', () => {
+  // 1708 output tokens in 6.4s: 267 tok/s is above Argon (120) and Carbon (130) but normal for Hydrogen (330).
+  const step = {
+    inputTokens: 4_000, cachedReadTokens: 25_159, outputTokens: 1_708, thoughtTokens: 900,
+    textOutTokens: 719, ttftSeconds: 3.64, streamSeconds: 2.76, wallSeconds: 6.4,
+  }
+  const fastFor = model => evaluateDegradeFingerprint({ model, effort: 'high', step }).signals.some(signal => signal.kind === 'fast_decode')
+  assert.equal(fastFor('gemini-4-argon'), true)
+  assert.equal(fastFor('gemini-4-carbon'), true)
+  assert.equal(fastFor('gemini-4-neon'), true)
+  assert.equal(fastFor('gemini-4-hydrogen'), false)
+  assert.equal(fastFor('Gemini 4 Hydrogen (XHigh)'), false)
+
+  // 600 text tokens delivered in 0.2s after a long think: 3000 tok/s stream, 75 tok/s wall.
+  const burst = evaluateDegradeFingerprint({
+    model: 'gemini-4-argon',
+    effort: 'high',
+    step: {
+      inputTokens: 4_000, cachedReadTokens: 25_159, outputTokens: 900, thoughtTokens: 2_400,
+      textOutTokens: 600, ttftSeconds: 11.8, streamSeconds: 0.2, wallSeconds: 12,
+    },
+  })
+  assert.equal(burst.streamTps, 3000)
+  assert.deepEqual(burst.signals, [], 'a stream burst is not a fast decode')
+})
+
+test('configured fast_decode ceilings override the defaults, and 0 disables the signal', () => {
+  const step = {
+    inputTokens: 4_000, cachedReadTokens: 25_159, outputTokens: 1_708, thoughtTokens: 900,
+    textOutTokens: 719, ttftSeconds: 3.64, streamSeconds: 2.76, wallSeconds: 6.4,
+  }
+  const kinds = (model, fastDecodeWallTps) => evaluateDegradeFingerprint({ model, effort: 'high', step, fastDecodeWallTps }).signals.map(signal => signal.kind)
+  assert.deepEqual(kinds('gemini-4-hydrogen', { hydrogen: 250 }), ['fast_decode'])
+  assert.deepEqual(kinds('gemini-4-argon', { argon: 300 }), [])
+  assert.deepEqual(kinds('gemini-4-argon', { argon: 0 }), [])
+  assert.deepEqual(kinds('gemini-4-argon', { hydrogen: 400 }), ['fast_decode'], 'other families keep their defaults')
+
+  const health = new RouteHealth(true, () => ({ argon: 0 }))
+  const verdict = health.observeEvaluatedStep({
+    model: 'gemini-4-argon', effort: 'high', step, cwmEstTokens: undefined, isToolStep: false, recordUninterceptedHit: true,
+  })
+  assert.deepEqual(verdict.signals, [], 'RouteHealth reads its ceiling source on every step')
+  assert.deepEqual(health.reset().observeEvaluatedStep({
+    model: 'gemini-4-argon', effort: 'high', step, cwmEstTokens: undefined, isToolStep: false, recordUninterceptedHit: true,
+  }).signals, [], 'reset keeps the ceiling source')
 })
 
 test('Gemini 4 Carbon is judged by the same fingerprint as Argon', () => {
@@ -182,4 +233,37 @@ test('slotDisablesModel covers every Carbon and Argon variant through its family
   assert.equal(slotDisablesModel({ disabledModels: ['gemini-4-argon'] }, 'gemini-4-carbon'), false)
   assert.equal(slotDisablesModel({ disabledModels: ['gemini-4-argon'] }, 'gemini-4-argon-low'), true)
   assert.equal(slotDisablesModel({ disabledModels: undefined }, 'gemini-4-carbon'), false)
+})
+
+test('Gemini 4 Hydrogen and Neon use the same flagship fingerprint and judge XHigh/Max shallow thought', () => {
+  assert.equal(isGemini4Flagship('gemini-4-hydrogen'), true)
+  assert.equal(isGemini4Flagship('Gemini 4 Hydrogen (XHigh)'), true)
+  assert.equal(isGemini4Flagship('gemini-4-neon'), true)
+  assert.equal(isGemini4Flagship('Gemini 4 Neon (XHigh)'), true)
+
+  const zeroThoughtStep = {
+    inputTokens: 3157, cachedReadTokens: 18432, outputTokens: 141, thoughtTokens: 0,
+    textOutTokens: 68, ttftSeconds: 1.2973, streamSeconds: 0.0543, wallSeconds: 1.3516,
+  }
+  const hydrogenXhigh = evaluateDegradeFingerprint({
+    model: 'gemini-4-hydrogen',
+    effort: 'xhigh',
+    isToolStep: true,
+    priorBlockAlignedCount: 2,
+    step: zeroThoughtStep,
+  })
+  assert.equal(hydrogenXhigh.evaluated, true)
+  assert.equal(hydrogenXhigh.degraded, true)
+  assert.ok(hydrogenXhigh.signals.some(s => s.kind === 'shallow_thought' && s.points === 3))
+
+  const neonMax = evaluateDegradeFingerprint({
+    model: 'gemini-4-neon',
+    effort: 'max',
+    isToolStep: true,
+    priorBlockAlignedCount: 2,
+    step: zeroThoughtStep,
+  })
+  assert.equal(neonMax.evaluated, true)
+  assert.equal(neonMax.degraded, true)
+  assert.ok(neonMax.signals.some(s => s.kind === 'shallow_thought' && s.points === 3))
 })

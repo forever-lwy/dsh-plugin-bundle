@@ -20,7 +20,7 @@ import {
   type CloudCodeTransport,
   type SubscriptionTier,
 } from './cloudcode.ts'
-import type { Effort } from './config.ts'
+import type { Effort, QuotaSource } from './config.ts'
 import type { CommandRunner } from './preflight.ts'
 
 /** One quota window. */
@@ -265,12 +265,14 @@ export class QuotaReader {
    * @param run - helper command runner.
    * @param ttlMs - cache lifetime.
    * @param transport - optional Cloud Code HTTP transport override for tests.
+   * @param source - returns the active quota query source (`cli` or `cloudcode`).
    */
   constructor(
     private readonly binary: () => string | undefined,
     private readonly run: CommandRunner,
     private readonly ttlMs: number,
     private readonly transport?: CloudCodeTransport,
+    private readonly source: () => QuotaSource = () => 'cli',
   ) {}
 
   /**
@@ -314,15 +316,20 @@ export class QuotaReader {
   /** Forget every cached snapshot, for example after the account list changed. */
   clear(): void {
     this.cached.clear()
+    this.unhealthyHosts.clear()
   }
 
+  private readonly unhealthyHosts = new Map<string, number>()
+
   private async fetch(accountId: string, env: NodeJS.ProcessEnv, layout?: AccountLayout): Promise<QuotaSnapshot> {
-    if (layout !== undefined) {
+    const useCloudCode = this.source() === 'cloudcode'
+    if (layout !== undefined && useCloudCode) {
       try {
         const inspected = await inspectCloudCodeAccount({
           layout,
           env,
           runCommand: this.run,
+          unhealthyHosts: this.unhealthyHosts,
           ...(this.transport !== undefined ? { transport: this.transport } : {}),
         })
         if (inspected !== undefined) {
@@ -371,15 +378,18 @@ export class QuotaReader {
     if (binary === undefined) return { status: 'error', updatedAt: new Date().toISOString(), groups: [], error: 'agy binary not resolved yet' }
     try {
       const result = await this.run([binary, '-p', '/usage', '--output-format', 'json'], 45_000, env)
+      if (result.code !== null && result.code !== 0 && result.stdout.trim().length === 0) {
+        throw new Error(result.stderr.trim() || `agy /usage exited with code ${String(result.code)}`)
+      }
       const previous = this.cached.get(accountId)?.snapshot
       const snapshot: QuotaSnapshot = {
         status: 'ok',
         updatedAt: new Date().toISOString(),
         groups: parseUsage(result.stdout),
-        ...(previous?.subscriptionTier !== undefined ? { subscriptionTier: previous.subscriptionTier } : {}),
-        ...(previous?.subscriptionName !== undefined ? { subscriptionName: previous.subscriptionName } : {}),
-        ...(previous?.availableModels !== undefined ? { availableModels: previous.availableModels } : {}),
-        ...(previous?.disabledModels !== undefined ? { disabledModels: previous.disabledModels } : {}),
+        ...(useCloudCode && previous?.subscriptionTier !== undefined ? { subscriptionTier: previous.subscriptionTier } : {}),
+        ...(useCloudCode && previous?.subscriptionName !== undefined ? { subscriptionName: previous.subscriptionName } : {}),
+        ...(useCloudCode && previous?.availableModels !== undefined ? { availableModels: previous.availableModels } : {}),
+        ...(useCloudCode && previous?.disabledModels !== undefined ? { disabledModels: previous.disabledModels } : {}),
       }
       this.cached.set(accountId, { snapshot, at: Date.now() })
       return snapshot

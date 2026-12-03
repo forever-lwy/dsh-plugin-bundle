@@ -40,7 +40,7 @@ function makeRuntime({ plan } = {}) {
     provider: 'antigravity', displayName: 'Antigravity', command: fake, home,
     contextWindow: 0, defaultEffort: 'high', autoPatch: false, patchScript: join(home, 'missing.py'),
     maxLiveSessions: 16, idleSessionTtlMs: 600_000, parkSettleMs: 80, keepAliveMs: 1_000,
-    longDecodeContinuations: 3, warmup: false, quotaTtlMs: 60_000,
+    longDecodeContinuations: 3, warmup: false, quotaTtlMs: 60_000, engineMode: 'bridge',
     accounts: [{ id: 'default', displayName: '', home: '', enabled: true, env: {}, contextWindow: 0, system: true, visibleModels: [], priority: 1, weight: 1 }],
   }
   const runtime = new AntigravityRuntime({
@@ -109,10 +109,11 @@ const GEN_TOOL = { cwmEstTokens: 32_500, inputTokens: 4_110, cachedReadTokens: 2
 const GEN_TEXT = { cwmEstTokens: 385_000, inputTokens: 4_999, cachedReadTokens: 380_062, outputTokens: 420, thoughtTokens: 1_102, textOutTokens: 318, ttftSeconds: 13.4, streamSeconds: 6.2 }
 const GEN_ANSWER = { cwmEstTokens: 386_200, inputTokens: 5_101, cachedReadTokens: 381_004, outputTokens: 268, thoughtTokens: 804, textOutTokens: 210, ttftSeconds: 12.1, streamSeconds: 4.4 }
 
-// What DSH must see for one generation, from the same five counters.
-const USAGE_TOOL = { inputTokens: 4_110, outputTokens: 180, cacheReadTokens: 21_453, reasoningTokens: 180, totalTokens: 25_743 }
+// What DSH must see for one generation, from the same five counters (plus `decodeMs` from `gen_metadata`).
+const USAGE_TOOL = { inputTokens: 4_110, outputTokens: 180, cacheReadTokens: 21_453, reasoningTokens: 180, decodeMs: 1_100, totalTokens: 25_743 }
 const USAGE_TEXT = { inputTokens: 4_999, outputTokens: 420, cacheReadTokens: 380_062, reasoningTokens: 420, totalTokens: 385_481 }
-const USAGE_ANSWER = { inputTokens: 5_101, outputTokens: 268, cacheReadTokens: 381_004, reasoningTokens: 268, totalTokens: 386_373 }
+const USAGE_TEXT_TIMED = { ...USAGE_TEXT, decodeMs: 6_200 }
+const USAGE_ANSWER = { inputTokens: 5_101, outputTokens: 268, cacheReadTokens: 381_004, reasoningTokens: 268, decodeMs: 4_400, totalTokens: 386_373 }
 
 function encodeVarint(value) {
   let n = BigInt.asUintN(64, BigInt(value))
@@ -214,7 +215,7 @@ test('merged gen_metadata usage bills every step once and equals the steps total
   }
   assert.equal(finishOf(step2).reason.kind, 'stop')
   const u2 = usageOf(step2)
-  assert.deepEqual(u2, USAGE_TEXT, 'the answering step reports its generation exactly once')
+  assert.deepEqual(u2, USAGE_TEXT_TIMED, 'the answering step reports its generation exactly once')
 
   // The two must equal the steps table, never the sum of both tables.
   const steps = readModelStepsAfter(dbPath(), -1)
@@ -270,7 +271,7 @@ test('a trailing all-zero gen_metadata row reports no extra call', async () => {
   assert.equal(gen?.calls, 2, 'but it counts as no generation')
 
   // A zero row counted as a call would halve the prompt buckets of the answer.
-  assert.deepEqual(usageOf(step2), USAGE_TEXT, 'the answering step is billed from its generation')
+  assert.deepEqual(usageOf(step2), USAGE_TEXT_TIMED, 'the answering step is billed from its generation')
   assert.deepEqual(gaps(), [], 'the carried-over zero row is not a missing step')
 })
 

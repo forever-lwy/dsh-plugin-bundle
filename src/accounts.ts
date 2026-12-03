@@ -16,7 +16,7 @@
 import { existsSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import type { AccountProfile } from './config.ts'
+import type { AccountProfile, EngineMode } from './config.ts'
 import { decodeStoredCredential, readStoredCredentialRaw } from './credential.ts'
 import { defaultHome, prepareHome, type CommandRunner } from './preflight.ts'
 
@@ -493,6 +493,11 @@ export function accountEnv(layout: AccountLayout, platform: NodeJS.Platform = pr
   const env: NodeJS.ProcessEnv = { ...layout.env }
   if (!layout.system) {
     env.HOME = layout.homeDir
+    if (platform === 'win32') {
+      env.USERPROFILE = layout.homeDir
+      env.APPDATA = join(layout.homeDir, 'AppData', 'Roaming')
+      env.LOCALAPPDATA = join(layout.homeDir, 'AppData', 'Local')
+    }
     // Without a session bus the keyring implementation cannot reach a desktop
     // secret service and falls back to the account's own credential file.
     if (platform === 'linux') env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${join(layout.root ?? layout.homeDir, '.no-dbus-session')}`
@@ -556,15 +561,17 @@ function shellQuote(value: string): string {
  * @param layout - account layout.
  * @param run - helper command runner.
  * @param platform - target platform, injectable for tests.
+ * @param engineMode - active ACP engine mode (`'native'` by default).
  * @returns true when a new keychain had to be created.
  */
 export async function ensureLayout(
   layout: AccountLayout,
   run: CommandRunner,
   platform: NodeJS.Platform = process.platform,
+  engineMode: EngineMode = 'native',
 ): Promise<boolean> {
   mkdirSync(layout.homeDir, { recursive: true })
-  prepareHome(layout.geminiDir, layout.homeDir)
+  prepareHome(layout.geminiDir, layout.homeDir, engineMode)
   if (layout.system || platform !== 'darwin') return false
   return ensureLoginKeychain(layout, run)
 }

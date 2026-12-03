@@ -82,6 +82,8 @@ const CONVERSATION_META_KEY = 'antigravity.google/conversation_id'
 /** Loopback MCP endpoint shared by every ACP session of one adapter. */
 export class McpBridge {
   private server: Server | undefined
+  private starting: Promise<void> | undefined
+  private closed = false
   private port = 0
   private readonly openResponses = new Set<ServerResponse>()
   /** Tenant keys whose agent completed the MCP `initialize` handshake. */
@@ -108,7 +110,13 @@ export class McpBridge {
 
   /** Bind the loopback listener on an ephemeral port. */
   async start(): Promise<void> {
+    if (this.closed) throw new Error('MCP bridge was closed')
     if (this.server !== undefined) return
+    this.starting ??= this.listenOnce().finally(() => { this.starting = undefined })
+    return this.starting
+  }
+
+  private async listenOnce(): Promise<void> {
     const server = createServer((req, res) => {
       void this.handle(req, res).catch((error: unknown) => {
         this.options.log?.(`mcp: request failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -133,12 +141,20 @@ export class McpBridge {
         resolve()
       })
     })
+    if (this.closed) {
+      await new Promise<void>(resolve => server.close(() => resolve()))
+      throw new Error('MCP bridge closed during startup')
+    }
     this.port = (server.address() as AddressInfo).port
     this.server = server
   }
 
   /** Close every open call stream and the listener. */
   async close(): Promise<void> {
+    this.closed = true
+    if (this.starting !== undefined) {
+      await this.starting.catch(() => undefined)
+    }
     const server = this.server
     this.server = undefined
     for (const res of this.openResponses) res.destroy()

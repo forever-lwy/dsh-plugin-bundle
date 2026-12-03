@@ -16,9 +16,19 @@ window.__ModuleLoader__.load({
     const isZh = () => typeof navigator !== 'undefined' && /^zh/i.test(navigator.language || '')
     const t = (en, cn) => (isZh() ? cn : en)
 
+    function loadPrimitives(requireFn, reactMod) {
+      try {
+        const mod = requireFn('@deepseek-ai/dsh-client-ui-primitives')
+        return mod && mod !== reactMod && typeof mod === 'object' ? mod : {}
+      } catch {
+        return {}
+      }
+    }
+
     // Shared selection UI (bundle-concatenated ahead of this file by the build).
-    const { Modal, Button, Tooltip } = require('@deepseek-ai/dsh-client-ui-primitives')
-    const MS = createModelSelection({ React, h, t, Modal, Button })
+    const P = loadPrimitives(require, React)
+    const { Modal, Button, Tooltip, IconCloseOutlineRegular, IconPlusOutlineRegular, IconRefreshOutlineRegular } = P
+    const MS = createModelSelection({ React, h, t, Modal, Button, IconCloseOutlineRegular, IconPlusOutlineRegular })
 
     /** Provider-level allowlist adapter: reads/writes `visibleModels`. */
     const antigravityModelAdapter = (client) => MS.providerAdapter({ client, field: 'visibleModels' })
@@ -135,10 +145,11 @@ window.__ModuleLoader__.load({
       return result
     }
 
-    function makeClient(scope) {
+    function makeClient(scope, isStopped = () => false) {
       const call = async (method, ...args) => {
         const deadline = Date.now() + 20_000
         for (;;) {
+          if (isStopped()) throw new Error('Antigravity client disposed')
           const service = scope.get(`remote.${SERVICE}`)
           if (service && typeof service[method] === 'function') return unwrap(await service[method](...args))
           if (Date.now() >= deadline) throw new Error(t('Antigravity service is not ready', 'Antigravity 服务尚未就绪'))
@@ -295,9 +306,10 @@ window.__ModuleLoader__.load({
       return `${head}${resetPart}${shortPart}`
     }
 
-    const toneColor = (fraction) => (fraction < 0.15 ? '#d9534f' : fraction < 0.35 ? '#e0a800' : '#2e9e6a')
+    const toneColor = (fraction) => (fraction < 0.15 ? 'var(--dsw-alias-state-error-primary)' : fraction < 0.35 ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-state-success-primary)')
     const bar = (fraction, width = 28, height = 4) => h('span', {
       'aria-hidden': 'true',
+      className: 'dsh-agy-bar',
       style: {
         display: width === '100%' ? 'block' : 'inline-block',
         width,
@@ -309,6 +321,7 @@ window.__ModuleLoader__.load({
         flexShrink: 0,
       },
     }, h('span', {
+      className: 'dsh-agy-bar-fill',
       style: {
         display: 'block',
         height: '100%',
@@ -339,130 +352,157 @@ window.__ModuleLoader__.load({
       '.dsh-agy-label{flex:0 0 auto;display:inline-flex;align-items:center;white-space:nowrap;color:var(--dsw-alias-label-primary);font-weight:500}',
       // An 18px hit box around the 13px glyph: a 13px icon is hard to land on,
       // and the negative margins keep the row's label baseline unmoved.
-      '.dsh-agy-hint{display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;width:18px;height:18px;margin:-2px -3px -2px 3px;border-radius:4px;color:var(--dsw-alias-label-tertiary);cursor:help}',
+      '.dsh-agy-hint{display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;width:18px;height:18px;margin:-2px -3px -2px 3px;border-radius:var(--dsw-radius-xs);color:var(--dsw-alias-label-tertiary);cursor:help}',
       '.dsh-agy-hint>svg{display:block}',
       '@media(hover:hover){.dsh-agy-hint:hover{background:var(--dsw-alias-interactive-bg-hover,color-mix(in srgb,currentColor 6%,transparent));color:var(--dsw-alias-label-secondary)}}',
+      '.dsh-agy-tip{display:flex;flex-direction:column;gap:9px;padding:5px 4px;white-space:normal;font-size:12px;line-height:18px}',
+      '.dsh-agy-tip-sec{display:flex;flex-direction:column;gap:4px}',
+      '.dsh-agy-tip-head{display:flex;align-items:center;flex-wrap:wrap;gap:5px;font-size:12.5px;line-height:18px;font-weight:500}',
+      '.dsh-agy-tip-sub{font-size:11.5px;line-height:16px;opacity:0.84}',
+      '.dsh-agy-tip-inline-code{font-family:var(--dsw-font-family-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:11px;line-height:15px;padding:1px 5px;border-radius:var(--dsw-radius-xs);background:color-mix(in srgb, currentColor 14%, transparent)}',
+      '.dsh-agy-tip-box{display:flex;flex-direction:column;gap:3px;padding:6px 9px;border-radius:var(--dsw-radius-xs);background:color-mix(in srgb, currentColor 8%, transparent);border:0.5px solid color-mix(in srgb, currentColor 14%, transparent);font-family:var(--dsw-font-family-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:11px;line-height:16px}',
+      '.dsh-agy-tip-cmd{font-weight:500;opacity:0.96}',
+      '.dsh-agy-tip-grid{display:grid;grid-template-columns:max-content max-content minmax(0,1fr);column-gap:12px;row-gap:2px;padding-left:10px;align-items:baseline}',
+      '.dsh-agy-tip-k{opacity:0.86}',
+      '.dsh-agy-tip-v{font-weight:500}',
+      '.dsh-agy-tip-note{opacity:0.68;overflow-wrap:anywhere}',
+      '.dsh-agy-tip-foot{font-size:11.5px;line-height:16px;opacity:0.74}',
+      '.dsh-agy-tip-lead{font-size:12px;line-height:18px;font-weight:500}',
+      '.dsh-agy-tip-box-prose{font-family:inherit;font-size:11.5px;line-height:17px}',
+      '.dsh-agy-tip-kv{display:grid;grid-template-columns:max-content minmax(0,1fr);column-gap:10px;row-gap:4px;align-items:baseline}',
+      '.dsh-agy-tip-desc{opacity:0.84;overflow-wrap:anywhere}',
       '.dsh-agy-value{flex:1 1 auto;min-width:0;text-align:right;color:var(--dsw-alias-label-tertiary);overflow-wrap:anywhere}',
       '.dsh-agy-row[data-interactive="true"] .dsh-agy-value{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
       '.dsh-agy-chevron{flex:0 0 auto;width:12px;height:12px;color:var(--dsw-alias-menu-icon);transition:transform 120ms ease}',
-      '.dsh-agy-options{display:flex;flex-direction:column;margin:2px 0 4px 10px;padding-left:6px;border-left:1.5px solid var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 14%, transparent))}',
+      '.dsh-agy-options{display:flex;flex-direction:column;margin:2px 0 4px 10px;padding-left:6px;border-left:0.5px solid var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 14%, transparent))}',
       '.dsh-agy-option{min-height:30px;padding-left:10px}',
       '.dsh-agy-option .dsh-agy-value{display:inline-flex;justify-content:flex-end;align-items:center}',
       '.dsh-agy-check{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;color:var(--dsw-alias-label-primary)}',
       '.dsh-agy-stack{display:flex;flex-wrap:wrap;gap:10px 14px;justify-content:flex-end}',
+      '.dsh-agy-bar,.dsh-agy-bar-fill{border-radius:999px;corner-shape:round}',
+      '.dsh-agy-pill-trigger{display:inline-flex;align-items:center;gap:6px;flex:none;padding:1px 8px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-tertiary);font-family:inherit;font-size:var(--dsh-content-font-size-secondary,13px);font-variant-numeric:tabular-nums;line-height:calc(20px + var(--dsh-content-font-delta-secondary,0px));white-space:nowrap;cursor:pointer}',
+      '.dsh-agy-pill-trigger[aria-expanded="true"]{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-secondary)}',
+      '@media(hover:hover){.dsh-agy-pill-trigger:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-secondary)}}',
+      '.dsh-agy-popover{--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);border:0;border-radius:var(--dsw-radius-lg);background:var(--dsw-specific-menu);backdrop-filter:var(--dsw-menu-backdrop-filter);-webkit-backdrop-filter:var(--dsw-menu-backdrop-filter);color:var(--dsw-alias-label-primary);box-shadow:var(--dsw-elevation-prominent)}',
+      '.dsh-agy-popover-refresh{border:0;border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-label-secondary);font:inherit;font-size:11px;line-height:18px;padding:1px 8px;cursor:pointer}',
+      '@media(hover:hover){.dsh-agy-popover-refresh:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}}',
+      '.dsh-agy-popover-refresh:disabled{opacity:.45;cursor:default}',
       // Settings section: a calm card surface that matches the native DSH
       // settings page rather than the dense geometry of the composer menu.
       '.antigravity-settings-card{box-sizing:border-box;max-width:680px;display:flex;flex-direction:column;gap:16px;padding:4px 0 12px;color:var(--dsw-alias-label-primary)}',
       '.dsh-agy-header{display:flex;align-items:center;justify-content:space-between;gap:12px}',
-      '.dsh-agy-header h3{font-size:16px;font-weight:600;line-height:24px;margin:0;color:var(--dsw-alias-label-primary)}',
+      '.dsh-agy-header h3{font-size:16px;font-weight:500;line-height:24px;margin:0;color:var(--dsw-alias-label-primary)}',
       '.dsh-agy-settings-body{display:flex;flex-direction:column;gap:18px;min-width:0}',
-      '.dsh-agy-card{display:flex;flex-direction:column;padding:2px 6px;border:0.5px solid var(--dsw-alias-settings-card-stroke, color-mix(in srgb, currentColor 14%, transparent));border-radius:var(--dsw-radius-xl, 20px);background:var(--dsw-alias-settings-card-fill, var(--dsw-alias-bg-layer-2, transparent))}',
+      '.dsh-agy-card{display:flex;flex-direction:column;padding:2px 6px;border:0.5px solid var(--dsw-alias-settings-card-stroke);border-radius:var(--dsw-radius-xl);background:var(--dsw-alias-settings-card-fill)}',
+      '.dsh-agy-card strong{font-weight:500}',
+      '.dsh-agy-muted{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}',
       '.antigravity-settings-card .dsh-agy-card > .dsh-agy-row{min-height:42px;padding:8px 10px;border-radius:0}',
       '.antigravity-settings-card .dsh-agy-card > .dsh-agy-list{padding:2px 0}',
-      '.antigravity-settings-card .dsh-agy-card > .dsh-agy-list > .dsh-agy-row{min-height:38px;padding:6px 10px;border-radius:var(--dsw-radius-md, 12px)}',
-      '.antigravity-settings-card .dsh-agy-card > * + *{border-top:0.5px solid var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 10%, transparent))}',
-      '.antigravity-settings-card .dsh-agy-options{margin:2px 4px 6px 10px;padding:4px;border-left:0;border-radius:var(--dsw-radius-md, 12px);background:var(--dsw-alias-bg-module-platform, color-mix(in srgb, currentColor 4%, transparent))}',
-      '.antigravity-settings-card .dsh-agy-options .dsh-agy-option{min-height:32px;padding:0 10px;border-radius:var(--dsw-radius-sm, 8px)}',
-      '.antigravity-settings-card .dsh-agy-options .dsh-agy-option[aria-checked="true"]{background:var(--dsw-alias-interactive-bg-hover, color-mix(in srgb, currentColor 7%, transparent))}',
+      '.antigravity-settings-card .dsh-agy-card > .dsh-agy-list > .dsh-agy-row{min-height:38px;padding:6px 10px;border-radius:var(--dsw-radius-md)}',
+      '.antigravity-settings-card .dsh-agy-card > * + *{border-top:0.5px solid var(--dsw-alias-border-l2)}',
+      '.antigravity-settings-card .dsh-agy-options{margin:2px 4px 6px 10px;padding:4px;border-left:0;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-module-platform)}',
+      '.antigravity-settings-card .dsh-agy-options .dsh-agy-option{min-height:32px;padding:0 10px;border-radius:var(--dsw-radius-sm)}',
+      '.antigravity-settings-card .dsh-agy-options .dsh-agy-option[aria-checked="true"]{background:var(--dsw-alias-interactive-bg-hover)}',
       // Buttons and inputs: one shared surface driven by DSH theme tokens.
-      '.dsh-agy-btn{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;gap:5px;font:inherit;font-size:11px;line-height:18px;padding:1px 8px;border-radius:6px;white-space:nowrap;border:0.5px solid var(--dsw-alias-border-l3, color-mix(in srgb, currentColor 16%, transparent));background:transparent;color:var(--dsw-alias-label-primary);outline:none;cursor:pointer;transition:background 120ms ease,border-color 120ms ease,box-shadow 120ms ease}',
-      '.dsh-agy-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover, color-mix(in srgb, currentColor 6%, transparent))}',
-      '.dsh-agy-btn:focus-visible{box-shadow:0 0 0 2px var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary, #4176e6))}',
+      '.dsh-agy-btn{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;gap:5px;font:inherit;font-size:11px;line-height:18px;padding:1px 8px;border-radius:var(--dsw-radius-sm);white-space:nowrap;border:0.5px solid var(--dsw-alias-border-l3);background:transparent;color:var(--dsw-alias-label-primary);outline:none;cursor:pointer;transition:background 120ms ease,border-color 120ms ease,box-shadow 120ms ease}',
+      '.dsh-agy-btn > svg{flex-shrink:0}',
+      '@media(hover:hover){.dsh-agy-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}}',
+      '.dsh-agy-btn:focus-visible{box-shadow:0 0 0 2px var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary))}',
       '.dsh-agy-btn:disabled{opacity:.45;cursor:default}',
-      '.dsh-agy-btn-primary{background:var(--dsw-alias-button-primary-fill, #0f1115);border-color:transparent;color:var(--dsw-alias-label-primary-foreground, #fff);font-weight:500}',
-      '.dsh-agy-btn-primary:hover:not(:disabled){background:var(--dsw-alias-button-primary-hover, #43454a);border-color:transparent}',
-      '.dsh-agy-btn-danger{color:var(--dsw-alias-state-error-primary, #d9534f);border-color:color-mix(in srgb, var(--dsw-alias-state-error-primary, #d9534f) 32%, transparent)}',
-      '.dsh-agy-btn-danger:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover-danger, color-mix(in srgb, #d9534f 8%, transparent));border-color:color-mix(in srgb, var(--dsw-alias-state-error-primary, #d9534f) 55%, transparent)}',
-      '.dsh-agy-input{box-sizing:border-box;font:inherit;font-size:12px;line-height:20px;min-width:0;padding:2px 8px;border-radius:6px;border:0.5px solid var(--dsw-alias-border-l4, color-mix(in srgb, currentColor 18%, transparent));background:var(--dsw-alias-bg-layer-3, transparent);color:var(--dsw-alias-label-primary);outline:none;transition:border-color 120ms ease,box-shadow 120ms ease}',
+      '.dsh-agy-btn-primary{background:var(--dsw-alias-button-primary-fill);border-color:transparent;color:var(--dsw-alias-label-primary-foreground);font-weight:500}',
+      '@media(hover:hover){.dsh-agy-btn-primary:hover:not(:disabled){background:var(--dsw-alias-button-primary-hover);border-color:transparent}}',
+      '.dsh-agy-btn-danger{color:var(--dsw-alias-state-error-primary);border-color:color-mix(in srgb, var(--dsw-alias-state-error-primary) 32%, transparent)}',
+      '@media(hover:hover){.dsh-agy-btn-danger:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover-danger);border-color:color-mix(in srgb, var(--dsw-alias-state-error-primary) 55%, transparent)}}',
+      '.dsh-agy-input{box-sizing:border-box;font:inherit;font-size:12px;line-height:20px;min-width:0;padding:2px 8px;border-radius:var(--dsw-radius-sm);border:0.5px solid var(--dsw-alias-border-l4);background:var(--dsw-alias-bg-layer-3);color:var(--dsw-alias-label-primary);outline:none;transition:border-color 120ms ease,box-shadow 120ms ease}',
       '.dsh-agy-input::placeholder{color:var(--dsw-alias-label-tertiary)}',
-      '.dsh-agy-input:hover:not(:disabled){border-color:var(--dsw-alias-label-tertiary, color-mix(in srgb, currentColor 32%, transparent))}',
-      '.dsh-agy-input:focus-visible{border-color:var(--dsw-alias-state-business-primary, #4176e6);box-shadow:0 0 0 2px color-mix(in srgb, var(--dsw-alias-state-business-primary, #4176e6) 18%, transparent)}',
+      '@media(hover:hover){.dsh-agy-input:hover:not(:disabled){border-color:var(--dsw-alias-label-tertiary)}}',
+      '.dsh-agy-input:focus-visible{border-color:var(--dsw-alias-state-business-primary);box-shadow:0 0 0 2px color-mix(in srgb, var(--dsw-alias-state-business-primary) 18%, transparent)}',
       // Status badge, version/context tags and quota pill chips.
-      '.dsh-agy-dot{display:inline-block;width:7px;height:7px;border-radius:999px;flex:0 0 auto}',
-      '.dsh-agy-badge{display:inline-flex;align-items:center;gap:6px;padding:2px 9px;border-radius:999px;font-size:11px;line-height:18px;font-weight:500;white-space:nowrap;background:var(--dsw-alias-bg-module-platform, color-mix(in srgb, currentColor 6%, transparent));color:var(--dsw-alias-label-primary)}',
-      '.dsh-agy-badge-system{padding:1px 7px;font-size:11px;background:color-mix(in srgb, var(--dsw-alias-state-business-primary, #4176e6) 12%, transparent);color:var(--dsw-alias-state-business-primary, #4176e6)}',
+      '.dsh-agy-dot{display:inline-block;width:7px;height:7px;border-radius:999px;corner-shape:round;flex:0 0 auto}',
+      '.dsh-agy-badge{display:inline-flex;align-items:center;gap:6px;padding:2px 9px;border-radius:999px;corner-shape:round;font-size:11px;line-height:18px;font-weight:500;white-space:nowrap;background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-label-primary)}',
+      '.dsh-agy-badge-system{padding:1px 7px;font-size:11px;background:color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent);color:var(--dsw-alias-state-business-primary)}',
       '.dsh-agy-badge-verify{padding:1px 8px;font-size:11px;background:color-mix(in srgb, #e0a800 16%, transparent);color:var(--dsw-alias-state-warning-primary, #b45309)}',
-      '.dsh-agy-tier{display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;font-size:11px;line-height:18px;font-weight:500;letter-spacing:0.02em;white-space:nowrap;background:var(--dsw-alias-bg-module-platform, color-mix(in srgb, currentColor 7%, transparent));color:var(--dsw-alias-label-secondary, var(--dsw-alias-label-primary))}',
-      '.dsh-agy-tier-ultra{background:color-mix(in srgb, #7c3aed 13%, transparent);color:#7c3aed}',
-      '.dsh-agy-tier-pro{background:color-mix(in srgb, var(--dsw-alias-state-business-primary, #4176e6) 13%, transparent);color:var(--dsw-alias-state-business-primary, #4176e6)}',
-      '.dsh-agy-tier-enterprise{background:color-mix(in srgb, #0d9488 13%, transparent);color:#0d9488}',
-      '.dsh-agy-sched{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:11px;line-height:18px;font-weight:500;font-variant-numeric:tabular-nums;white-space:nowrap;background:var(--dsw-alias-bg-module-platform, color-mix(in srgb, currentColor 6%, transparent));color:var(--dsw-alias-label-secondary, var(--dsw-alias-label-tertiary, currentColor))}',
+      '.dsh-agy-tier{display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;corner-shape:round;font-size:11px;line-height:18px;font-weight:500;letter-spacing:0.02em;white-space:nowrap;background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-label-secondary)}',
+      '.dsh-agy-tier-ultra{background:color-mix(in srgb, var(--dsw-alias-state-done-primary) 13%, transparent);color:var(--dsw-alias-state-done-primary)}',
+      '.dsh-agy-tier-pro{background:color-mix(in srgb, var(--dsw-alias-state-business-primary) 13%, transparent);color:var(--dsw-alias-state-business-primary)}',
+      '.dsh-agy-tier-enterprise{background:color-mix(in srgb, var(--dsw-alias-state-success-primary) 13%, transparent);color:var(--dsw-alias-state-success-primary)}',
+      '.dsh-agy-sched{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;corner-shape:round;font-size:11px;line-height:18px;font-weight:500;font-variant-numeric:tabular-nums;white-space:nowrap;background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-label-secondary)}',
       '.dsh-agy-modal{width:min(540px, calc(100vw - 32px)) !important;max-width:540px !important}',
       '.dsh-agy-editor-modal{display:flex;flex-direction:column;gap:14px;padding:4px 0;width:100%;min-width:0;box-sizing:border-box}',
       '.dsh-agy-grid2{display:grid;grid-template-columns:repeat(2, minmax(0, 1fr));gap:12px}',
-      '.dsh-agy-stat-box{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border-radius:10px;background:var(--dsw-alias-bg-module-platform, color-mix(in srgb, currentColor 4%, transparent));border:0.5px solid var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 9%, transparent))}',
+      '.dsh-agy-stat-box{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-module-platform);border:0.5px solid var(--dsw-alias-border-l2)}',
       '.dsh-agy-stat-label{font-size:12px;font-weight:500;color:var(--dsw-alias-label-primary)}',
-      '.dsh-agy-stat-hint{font-size:11px;line-height:15px;color:var(--dsw-alias-label-tertiary, currentColor);margin:0}',
+      '.dsh-agy-stat-hint{font-size:11px;line-height:15px;color:var(--dsw-alias-label-tertiary);margin:0}',
       '.dsh-agy-stepper{display:inline-flex;align-items:center;gap:6px}',
-      '.dsh-agy-step-btn{box-sizing:border-box;width:30px;height:30px;padding:0;border-radius:8px;border:0.5px solid var(--dsw-alias-border-l3, color-mix(in srgb, currentColor 18%, transparent));background:var(--dsw-alias-bg-layer-3, transparent);color:var(--dsw-alias-label-primary);font:inherit;font-size:14px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center}',
-      '@media(hover:hover){.dsh-agy-step-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover, color-mix(in srgb, currentColor 6%, transparent))}}',
+      '.dsh-agy-step-btn{box-sizing:border-box;width:30px;height:30px;padding:0;border-radius:var(--dsw-radius-sm);border:0.5px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-layer-3);color:var(--dsw-alias-label-primary);font:inherit;font-size:14px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center}',
+      '@media(hover:hover){.dsh-agy-step-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}}',
       '.dsh-agy-step-btn:disabled{opacity:.4;cursor:default}',
-      '.dsh-agy-quota-note{font-size:11.5px;line-height:17px;color:var(--dsw-alias-label-tertiary, currentColor);padding:4px 4px 0;border-top:0.5px solid var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 9%, transparent))}',
-      '.dsh-agy-tag{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:11px;line-height:18px;white-space:nowrap;font-variant-numeric:tabular-nums;background:var(--dsw-alias-bg-module-platform, color-mix(in srgb, currentColor 5%, transparent));color:var(--dsw-alias-label-secondary, var(--dsw-alias-label-tertiary, currentColor))}',
-      '.dsh-agy-chip{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;font-size:11px;line-height:18px;white-space:nowrap;background:var(--dsw-alias-bg-module-platform, color-mix(in srgb, currentColor 5%, transparent));border:0.5px solid var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 10%, transparent))}',
+      '.dsh-agy-quota-note{font-size:11.5px;line-height:17px;color:var(--dsw-alias-label-tertiary);padding:4px 4px 0;border-top:0.5px solid var(--dsw-alias-border-l2)}',
+      '.dsh-agy-tag{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;corner-shape:round;font-size:11px;line-height:18px;white-space:nowrap;font-variant-numeric:tabular-nums;background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-label-secondary)}',
+      '.dsh-agy-chip{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;corner-shape:round;font-size:11px;line-height:18px;white-space:nowrap;background:var(--dsw-alias-bg-module-platform);border:0.5px solid var(--dsw-alias-border-l2)}',
       '.dsh-agy-chip-label{font-weight:500;color:var(--dsw-alias-label-primary)}',
       '.dsh-agy-chip-pct{font-weight:500;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-primary)}',
       '.dsh-agy-chip-reset{color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums}',
       // Account pool.
       '.dsh-agy-accounts{display:flex;flex-direction:column;gap:10px}',
       '.dsh-agy-accounts-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 2px}',
-      '.dsh-agy-accounts-title{font-size:14px;font-weight:600;color:var(--dsw-alias-label-primary)}',
-      '.dsh-agy-count{font-size:11px;padding:2px 9px;border-radius:999px;background:var(--dsw-alias-bg-module-platform, color-mix(in srgb, currentColor 6%, transparent));color:var(--dsw-alias-label-tertiary, currentColor);font-variant-numeric:tabular-nums}',
+      '.dsh-agy-accounts-title{font-size:14px;font-weight:500;color:var(--dsw-alias-label-primary)}',
+      '.dsh-agy-count{font-size:11px;padding:2px 9px;border-radius:999px;corner-shape:round;background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums}',
       '.dsh-agy-account-list{display:flex;flex-direction:column;gap:10px}',
-      '.dsh-agy-account-card{display:flex;flex-direction:column;gap:10px;padding:12px 16px;border:0.5px solid var(--dsw-alias-settings-card-stroke, color-mix(in srgb, currentColor 14%, transparent));border-radius:var(--dsw-radius-xl, 20px);background:var(--dsw-alias-settings-card-fill, var(--dsw-alias-bg-layer-2, transparent))}',
+      '.dsh-agy-account-card{display:flex;flex-direction:column;gap:10px;padding:12px 16px;border:0.5px solid var(--dsw-alias-settings-card-stroke);border-radius:var(--dsw-radius-xl);background:var(--dsw-alias-settings-card-fill)}',
       '.dsh-agy-account-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:nowrap}',
       '.dsh-agy-account-identity{display:flex;align-items:center;gap:10px;min-width:0;flex:1 1 auto}',
-      '.dsh-agy-avatar{display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;flex:0 0 36px;border-radius:var(--dsw-radius-md, 10px);background:var(--dsw-alias-bg-module-platform, color-mix(in srgb, currentColor 6%, transparent));color:var(--dsw-alias-state-business-primary, var(--dsw-alias-label-primary, currentColor))}',
+      '.dsh-agy-avatar{display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;flex:0 0 36px;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-state-business-primary)}',
       '.dsh-agy-account-meta{display:flex;flex-direction:column;gap:3px;min-width:0}',
       '.dsh-agy-account-line{display:flex;align-items:center;flex-wrap:wrap;gap:5px}',
       '.dsh-agy-account-title{font-size:14px;font-weight:500;color:var(--dsw-alias-label-primary);cursor:text;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:210px}',
-      '.dsh-agy-account-sub{display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;font-size:12px;color:var(--dsw-alias-label-tertiary, currentColor)}',
+      '.dsh-agy-account-sub{display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;font-size:12px;color:var(--dsw-alias-label-tertiary)}',
       '.dsh-agy-account-email{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:240px}',
       '.dsh-agy-account-sessions{font-variant-numeric:tabular-nums}',
       '.dsh-agy-account-actions{display:flex;align-items:center;gap:5px;flex:0 0 auto}',
       '.dsh-agy-remove-confirm{display:inline-flex;align-items:center;gap:5px}',
-      '.dsh-agy-btn[aria-pressed="true"]{background:color-mix(in srgb, var(--dsw-alias-state-business-primary, #4176e6) 10%, transparent);border-color:color-mix(in srgb, var(--dsw-alias-state-business-primary, #4176e6) 35%, transparent);color:var(--dsw-alias-state-business-primary, #4176e6);font-weight:500}',
-      '.dsh-agy-quota-drawer{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border-radius:12px;background:var(--dsw-alias-bg-module-platform, color-mix(in srgb, currentColor 4%, transparent));border:0.5px solid var(--dsw-alias-border-l2, color-mix(in srgb, currentColor 9%, transparent))}',
+      '.dsh-agy-btn[aria-pressed="true"]{background:color-mix(in srgb, var(--dsw-alias-state-business-primary) 10%, transparent);border-color:color-mix(in srgb, var(--dsw-alias-state-business-primary) 35%, transparent);color:var(--dsw-alias-state-business-primary);font-weight:500}',
+      '.dsh-agy-quota-drawer{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-module-platform);border:0.5px solid var(--dsw-alias-border-l2)}',
       '.dsh-agy-quota-drawer > .dsh-agy-row{min-height:32px;padding:2px 4px}',
       '.dsh-agy-quota-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 4px 2px}',
-      '.dsh-agy-quota-title{font-size:12px;font-weight:500;color:var(--dsw-alias-label-secondary, var(--dsw-alias-label-tertiary, currentColor))}',
-      '.dsh-agy-degrade-pill{display:inline-flex;align-items:center;gap:4px;padding:1px 6px;margin-left:2px;border-radius:999px;font-size:11px;line-height:16px;font-weight:500;background:color-mix(in srgb, #e0a800 16%, transparent);color:var(--dsw-alias-state-warning-primary, #b45309)}',
-      '.dsh-agy-degrade-dot{display:inline-block;width:5px;height:5px;border-radius:999px;background:#e0a800;flex:0 0 auto}',
-      '.dsh-agy-degrade-card{margin-top:9px;padding:8px 10px;border-radius:8px;background:color-mix(in srgb, #e0a800 9%, transparent);border:1px solid color-mix(in srgb, #e0a800 28%, transparent);display:flex;flex-direction:column;gap:6px;white-space:normal}',
-      '.dsh-agy-healed-note{margin-top:9px;padding:6px 9px;border-radius:8px;font-size:11px;line-height:15px;white-space:normal;background:color-mix(in srgb, #2e9e6a 10%, transparent);color:var(--dsw-alias-label-secondary, currentColor)}',
+      '.dsh-agy-quota-title{font-size:12px;font-weight:500;color:var(--dsw-alias-label-secondary)}',
+      '.dsh-agy-degrade-pill{display:inline-flex;align-items:center;gap:4px;padding:1px 6px;margin-left:2px;border-radius:999px;corner-shape:round;font-size:11px;line-height:16px;font-weight:500;background:color-mix(in srgb, var(--dsw-alias-state-warn-primary) 16%, transparent);color:var(--dsw-alias-state-warn-label)}',
+      '.dsh-agy-degrade-dot{display:inline-block;width:5px;height:5px;border-radius:999px;corner-shape:round;background:var(--dsw-alias-state-warn-primary);flex:0 0 auto}',
+      '.dsh-agy-degrade-card{margin-top:9px;padding:8px 10px;border-radius:var(--dsw-radius-sm);background:color-mix(in srgb, var(--dsw-alias-state-warn-primary) 9%, transparent);border:0.5px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary) 28%, transparent);display:flex;flex-direction:column;gap:6px;white-space:normal}',
+      '.dsh-agy-healed-note{margin-top:9px;padding:6px 9px;border-radius:var(--dsw-radius-sm);font-size:11px;line-height:15px;white-space:normal;background:color-mix(in srgb, var(--dsw-alias-state-success-primary) 10%, transparent);color:var(--dsw-alias-label-secondary)}',
       '.dsh-agy-degrade-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px;line-height:16px}',
-      '.dsh-agy-degrade-title{display:inline-flex;align-items:center;gap:5px;font-weight:500;color:var(--dsw-alias-state-warning-primary, #b45309)}',
+      '.dsh-agy-degrade-title{display:inline-flex;align-items:center;gap:5px;font-weight:500;color:var(--dsw-alias-state-warn-label)}',
       '.dsh-agy-degrade-tags{display:flex;flex-wrap:wrap;gap:4px}',
-      '.dsh-agy-degrade-tag{display:inline-flex;align-items:center;padding:1px 6px;border-radius:5px;font-size:10.5px;line-height:15px;font-variant-numeric:tabular-nums;background:color-mix(in srgb, currentColor 6%, transparent);color:var(--dsw-alias-label-primary, inherit)}',
+      '.dsh-agy-degrade-tag{display:inline-flex;align-items:center;padding:1px 6px;border-radius:var(--dsw-radius-xs);font-size:10.5px;line-height:15px;font-variant-numeric:tabular-nums;background:color-mix(in srgb, currentColor 6%, transparent);color:var(--dsw-alias-label-primary)}',
       // Account panel chrome: field rows, alerts, the sign-in ticket, and the
       // button shapes the panel would otherwise re-declare at every call site.
       '.dsh-agy-inline-row{display:flex;align-items:center;gap:8px}',
       '.dsh-agy-inline-row-wrap{display:flex;align-items:center;flex-wrap:wrap;gap:8px}',
       '.dsh-agy-inline-row > .dsh-agy-label,.dsh-agy-inline-row-wrap > .dsh-agy-label{flex:0 0 72px}',
       '.dsh-agy-number-input{width:64px;height:30px;text-align:center;padding:0 6px;font-variant-numeric:tabular-nums}',
-      '.dsh-agy-usage{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:12px;color:var(--dsw-alias-label-tertiary, currentColor)}',
-      '.dsh-agy-cooldowns{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:12px;color:#e0a800;background:color-mix(in srgb, #e0a800 10%, transparent);padding:6px 10px;border-radius:8px}',
-      '.dsh-agy-row-alert{color:#d9534f;font-size:12px;padding:4px 8px;background:color-mix(in srgb, #d9534f 10%, transparent);border-radius:6px;white-space:normal}',
-      '.dsh-agy-row-notice{color:#2e9e6a;font-size:12px;padding:4px 8px;background:color-mix(in srgb, #2e9e6a 10%, transparent);border-radius:6px;white-space:normal}',
-      '.dsh-agy-account-error{font-size:12px;color:#d9534f;padding:6px 10px;background:color-mix(in srgb, #d9534f 10%, transparent);border-radius:8px}',
-      '.dsh-agy-error-text{color:#d9534f;font-size:12px;white-space:normal}',
-      '.dsh-agy-ticket{display:flex;flex-direction:column;gap:8px;padding:12px;border-radius:12px;background:color-mix(in srgb, currentColor 5%, transparent);border:0.5px solid var(--dsw-alias-settings-card-stroke, color-mix(in srgb, currentColor 12%, transparent))}',
+      '.dsh-agy-usage{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:12px;color:var(--dsw-alias-label-tertiary)}',
+      '.dsh-agy-cooldowns{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:12px;color:var(--dsw-alias-state-warn-label);background:color-mix(in srgb, var(--dsw-alias-state-warn-primary) 10%, transparent);padding:6px 10px;border-radius:var(--dsw-radius-sm)}',
+      '.dsh-agy-row-alert{color:var(--dsw-alias-state-error-primary);font-size:12px;padding:4px 8px;background:color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent);border-radius:var(--dsw-radius-sm);white-space:normal}',
+      '.dsh-agy-row-notice{color:var(--dsw-alias-state-success-primary);font-size:12px;padding:4px 8px;background:color-mix(in srgb, var(--dsw-alias-state-success-primary) 10%, transparent);border-radius:var(--dsw-radius-sm);white-space:normal}',
+      '.dsh-agy-account-error{font-size:12px;color:var(--dsw-alias-state-error-primary);padding:6px 10px;background:color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent);border-radius:var(--dsw-radius-sm)}',
+      '.dsh-agy-error-text{color:var(--dsw-alias-state-error-primary);font-size:12px;white-space:normal}',
+      '.dsh-agy-ticket{display:flex;flex-direction:column;gap:8px;padding:12px;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-module-platform);border:0.5px solid var(--dsw-alias-settings-card-stroke)}',
       // One copyable line: the wrapped text keeps every remaining pixel and the
       // copy control keeps its own, so neither squeezes the other at any width.
       '.dsh-agy-ticket-row{display:flex;align-items:flex-start;gap:6px;min-width:0}',
       '.dsh-agy-ticket-row > .dsh-agy-ticket-link,.dsh-agy-ticket-row > .dsh-agy-ticket-command{flex:1 1 auto;min-width:0}',
-      '.dsh-agy-ticket-link{color:var(--dsw-alias-label-link, #2f6feb);font-size:13px;overflow-wrap:anywhere}',
-      '.dsh-agy-ticket-command{font-size:12px;opacity:0.9;white-space:pre-wrap;overflow-wrap:anywhere;padding:6px 8px;background:color-mix(in srgb, currentColor 10%, transparent);border-radius:6px}',
+      '.dsh-agy-ticket-link{color:var(--dsw-alias-link);font-size:13px;overflow-wrap:anywhere}',
+      '.dsh-agy-ticket-command{font-size:12px;opacity:0.9;white-space:pre-wrap;overflow-wrap:anywhere;padding:6px 8px;background:color-mix(in srgb, currentColor 10%, transparent);border-radius:var(--dsw-radius-sm)}',
       // A quiet icon action that still reads as a target: the same hairline
       // border as the panel's other buttons, no fill until hover, and a
       // success tick that replaces the glyph instead of resizing the row.
-      '.dsh-agy-copy{box-sizing:border-box;flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;margin-top:-2px;padding:0;border:0.5px solid var(--dsw-alias-border-l3, color-mix(in srgb, currentColor 16%, transparent));border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary, var(--dsw-alias-label-tertiary, currentColor));cursor:pointer;outline:none;transition:background 120ms ease,color 120ms ease,border-color 120ms ease}',
-      '@media(hover:hover){.dsh-agy-copy:hover{background:var(--dsw-alias-interactive-bg-hover, color-mix(in srgb, currentColor 8%, transparent));border-color:var(--dsw-alias-border-l4, color-mix(in srgb, currentColor 24%, transparent));color:var(--dsw-alias-label-primary)}}',
-      '.dsh-agy-copy:focus-visible{box-shadow:0 0 0 2px var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary, #4176e6))}',
-      '.dsh-agy-copy[data-copied="true"]{color:var(--dsw-alias-state-success-primary, #2e9e6a)}',
+      '.dsh-agy-copy{box-sizing:border-box;flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;margin-top:-2px;padding:0;border:0.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;outline:none;transition:background 120ms ease,color 120ms ease,border-color 120ms ease}',
+      '@media(hover:hover){.dsh-agy-copy:hover{background:var(--dsw-alias-interactive-bg-hover);border-color:var(--dsw-alias-border-l4);color:var(--dsw-alias-label-primary)}}',
+      '.dsh-agy-copy:focus-visible{box-shadow:0 0 0 2px var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary))}',
+      '.dsh-agy-copy[data-copied="true"]{color:var(--dsw-alias-state-success-primary)}',
       '.dsh-agy-copy .dsh-agy-check{width:14px;height:14px}',
       '.dsh-agy-quota-loading{font-size:12px;opacity:0.68;padding:2px 4px}',
-      '.dsh-agy-quota-error{font-size:12px;color:#d9534f;padding:2px 4px}',
+      '.dsh-agy-quota-error{font-size:12px;color:var(--dsw-alias-state-error-primary);padding:2px 4px}',
       // Chips stack inside a row: tighter than the wrapping badge stack.
       '.dsh-agy-stack-tight{justify-content:flex-end;gap:6px;flex-wrap:nowrap}',
       // Button shapes that repeat across the panel; declared after .dsh-agy-btn
@@ -476,16 +516,61 @@ window.__ModuleLoader__.load({
     const STYLE_ID = 'antigravity-acp-rows-style'
     function ensureStyles() {
       const doc = typeof document === 'undefined' ? undefined : document
-      if (!doc || !doc.createElement || !doc.head || !doc.head.appendChild) return
-      const existing = doc.getElementById ? doc.getElementById(STYLE_ID) : null
-      if (existing) {
-        existing.textContent = ROW_CSS
-        return
+      if (!doc || !doc.createElement || !doc.head || !doc.head.appendChild) return () => {}
+      let style = doc.getElementById ? doc.getElementById(STYLE_ID) : null
+      if (style) {
+        style.textContent = ROW_CSS
+      } else {
+        style = doc.createElement('style')
+        style.id = STYLE_ID
+        style.textContent = ROW_CSS
+        doc.head.appendChild(style)
       }
-      const style = doc.createElement('style')
-      style.id = STYLE_ID
-      style.textContent = ROW_CSS
-      doc.head.appendChild(style)
+      const nextRefs = (Number(style.__dshRefs) || 0) + 1
+      style.__dshRefs = nextRefs
+      let removed = false
+      return () => {
+        if (removed) return
+        removed = true
+        const remaining = (Number(style.__dshRefs) || 1) - 1
+        style.__dshRefs = remaining
+        if (remaining <= 0) {
+          if (typeof style.remove === 'function') style.remove()
+          else if (style.parentNode) style.parentNode.removeChild(style)
+        }
+      }
+    }
+
+    function useDismissOpenKey(openKey, setOpenKey, rootRef, buttonRefsByKey) {
+      React.useEffect(() => {
+        if (openKey === null) return undefined
+        const onPointerDown = (e) => {
+          const root = rootRef.current
+          if (!root) return
+          const inside = typeof root.contains === 'function' ? root.contains(e.target) : root === e.target
+          if (!inside) setOpenKey(null)
+        }
+        const onDocKeyDown = (e) => {
+          if (e.key === 'Escape') {
+            e.preventDefault?.()
+            e.stopPropagation?.()
+            if (buttonRefsByKey) {
+              const root = rootRef.current
+              const activeEl = typeof document !== 'undefined' ? document.activeElement : null
+              if (root && activeEl && typeof root.contains === 'function' && root.contains(activeEl)) {
+                buttonRefsByKey[openKey]?.current?.focus?.()
+              }
+            }
+            setOpenKey(null)
+          }
+        }
+        document.addEventListener('pointerdown', onPointerDown)
+        document.addEventListener('keydown', onDocKeyDown, true)
+        return () => {
+          document.removeEventListener('pointerdown', onPointerDown)
+          document.removeEventListener('keydown', onDocKeyDown, true)
+        }
+      }, [openKey])
     }
 
     const chevron = (open) => h('svg', {
@@ -508,22 +593,24 @@ window.__ModuleLoader__.load({
 
     /** Semantic dot color for the provider status badge. */
     const stateDotColor = (state) => ({
-      ready: '#2e9e6a',
-      starting: '#e0a800',
-      error: '#d9534f',
-      idle: 'var(--dsw-alias-label-tertiary, currentColor)',
-    }[state] || 'var(--dsw-alias-label-tertiary, currentColor)')
+      ready: 'var(--dsw-alias-state-success-primary)',
+      starting: 'var(--dsw-alias-state-warn-primary)',
+      error: 'var(--dsw-alias-state-error-primary)',
+      idle: 'var(--dsw-alias-state-idle-primary)',
+    }[state] || 'var(--dsw-alias-state-idle-primary)')
 
     // Text-free decorative glyphs. `aria-hidden` keeps them out of the
     // accessibility tree and, importantly, out of any textOf() reading.
-    const refreshIcon = () => h('svg', {
-      viewBox: '0 0 24 24', width: 13, height: 13, fill: 'none',
-      'aria-hidden': 'true', style: { flexShrink: 0 },
-    }, h('path', {
-      d: 'M20 11a8 8 0 1 0-2.4 5.7M20 5v6h-6',
-      stroke: 'currentColor', 'stroke-width': 2,
-      'stroke-linecap': 'round', 'stroke-linejoin': 'round',
-    }))
+    const refreshIcon = () => (typeof IconRefreshOutlineRegular === 'function'
+      ? h(IconRefreshOutlineRegular, { size: 13 })
+      : h('svg', {
+        viewBox: '0 0 24 24', width: 13, height: 13, fill: 'none',
+        'aria-hidden': 'true', style: { flexShrink: 0 },
+      }, h('path', {
+        d: 'M20 11a8 8 0 1 0-2.4 5.7M20 5v6h-6',
+        stroke: 'currentColor', 'stroke-width': 2,
+        'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+      })))
 
     const accountGlyph = (system) => h('svg', {
       viewBox: '0 0 24 24', width: 20, height: 20, fill: 'none', 'aria-hidden': 'true',
@@ -552,13 +639,13 @@ window.__ModuleLoader__.load({
       // instead of expanding the choice list underneath it.
       const mark = h('span', { className: 'dsh-agy-hint', onClick: (event) => { event.stopPropagation() } }, glyph)
       // Older primitives without Tooltip keep a native title as the fallback.
-      if (Tooltip === undefined) return h('span', { className: 'dsh-agy-hint', title: props.text }, glyph)
+      if (typeof Tooltip !== 'function') return h('span', { className: 'dsh-agy-hint', title: props.text }, glyph)
       return h(Tooltip, {
-        label: props.text,
+        label: props.content || props.text,
         side: 'top',
         delayMs: 120,
         portal: true,
-        maxWidth: 340,
+        maxWidth: props.maxWidth || 340,
         openOnClick: true,
       }, mark)
     }
@@ -599,7 +686,11 @@ window.__ModuleLoader__.load({
           className: 'dsh-agy-row',
           onClick: () => { if (!props.disabled) toggle(!isOpen) },
         },
-          h('span', { className: 'dsh-agy-label' }, props.label, props.hint ? h(Hint, { text: props.hint }) : null),
+          h('span', { className: 'dsh-agy-label' },
+            props.label,
+            (props.hint || props.hintContent)
+              ? h(Hint, { text: props.hint, content: props.hintContent, maxWidth: props.hintMaxWidth })
+              : null),
           h('span', { className: 'dsh-agy-value' }, current ? current.label : '—'),
           chevron(isOpen)),
         isOpen ? h('div', { className: 'dsh-agy-options' },
@@ -675,7 +766,7 @@ window.__ModuleLoader__.load({
      * A fresh key avoids reusing the login directory of an account they removed.
      */
     const freshAccountId = (existing) => {
-      const used = new Set(existing.map((row) => row && typeof row.id === 'string' ? row.id : '').filter(Boolean))
+      const used = existing.map((row) => row && typeof row.id === 'string' ? row.id : '').filter(Boolean)
       const alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789'
       const bytes = new Uint8Array(8)
       for (;;) {
@@ -684,7 +775,7 @@ window.__ModuleLoader__.load({
         let suffix = ''
         for (let i = 0; i < bytes.length; i += 1) suffix += alphabet[bytes[i] % alphabet.length]
         const id = `acc-${suffix}`
-        if (!used.has(id)) return id
+        if (used.indexOf(id) < 0) return id
       }
     }
 
@@ -978,7 +1069,7 @@ window.__ModuleLoader__.load({
           props.onRefreshQuota()
         }
       }
-      const removeStyle = { padding: '4px 10px', color: '#d9534f', borderColor: 'color-mix(in srgb, #d9534f 30%, transparent)' }
+      const removeStyle = { padding: '4px 10px', color: 'var(--dsw-alias-state-error-primary)', borderColor: 'color-mix(in srgb, var(--dsw-alias-state-error-primary) 30%, transparent)' }
       // Removing the machine account drops this Mac's own login from the list,
       // so it asks once inline before the list is submitted. A declared account
       // is removed on the spot, as before.
@@ -1015,7 +1106,7 @@ window.__ModuleLoader__.load({
                       if (e.key === 'Escape') { props.onCancelRename() }
                     },
                     onBlur: () => props.onCommitRename(),
-                    style: { fontWeight: 600, flex: '1 1 180px' },
+                    style: { fontWeight: 500, flex: '1 1 180px' },
                   })
                   : h('span', {
                     className: 'dsh-agy-account-title',
@@ -1793,8 +1884,8 @@ window.__ModuleLoader__.load({
       }, [open])
 
       if (!active) return null
-      // Route health covers both Gemini 4 flagship families (Argon and Carbon).
-      const isFlagship = /argon|carbon/i.test(String((selection && selection.model) || ''))
+      // Route health covers Gemini 4 flagship families (Hydrogen, Neon, Carbon, and Argon).
+      const isFlagship = /argon|carbon|hydrogen|neon/i.test(String((selection && selection.model) || ''))
       const healthMap = runtimeStatus && runtimeStatus.sessionHealth && typeof runtimeStatus.sessionHealth === 'object'
         ? runtimeStatus.sessionHealth
         : null
@@ -1849,6 +1940,7 @@ window.__ModuleLoader__.load({
       return h('span', { ref: rootRef, className: 'antigravity-quota-pill', style: { position: 'relative', display: 'inline-flex', alignItems: 'center' } },
         h('button', {
           type: 'button',
+          className: 'dsh-agy-pill-trigger',
           title: tooltip,
           'aria-label': tooltip,
           'aria-expanded': open,
@@ -1857,31 +1949,15 @@ window.__ModuleLoader__.load({
           'data-agy-quota-plan': planText,
           'data-agy-quota-entitled': unavailable ? 'false' : primary ? 'true' : 'pending',
           onClick: () => { setOpen(!open); if (!open) void refresh(false) },
-          style: {
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 5,
-            padding: '2px 7px',
-            border: 'none',
-            borderRadius: 999,
-            background: open ? 'color-mix(in srgb, currentColor 8%, transparent)' : 'transparent',
-            color: 'inherit',
-            font: 'inherit',
-            fontSize: 12,
-            lineHeight: '18px',
-            whiteSpace: 'nowrap',
-            opacity: open ? 0.92 : (isDegraded ? 0.96 : 0.8),
-            cursor: 'pointer',
-          },
         },
           primary ? bar(primary.remainingFraction, 24, 4) : null,
           h('span', { style: { display: 'inline-flex', alignItems: 'baseline', gap: 3, fontVariantNumeric: 'tabular-nums' } },
-            h('span', { style: { opacity: 0.72, fontSize: 11 } }, pillPrefix),
+            h('span', null, pillPrefix),
             ' ',
             h('span', {
               style: {
                 fontWeight: 500,
-                color: !primary && error ? '#d9534f' : 'inherit',
+                color: !primary && error ? 'var(--dsw-alias-state-error-primary)' : 'inherit',
                 opacity: unavailable ? 0.66 : 1,
               },
             }, pillValue)),
@@ -1894,6 +1970,8 @@ window.__ModuleLoader__.load({
         open ? h('div', {
           role: 'dialog',
           'aria-label': t('Quota', '额度'),
+          'data-menu-material': 'translucent',
+          className: 'dsh-agy-popover',
           style: {
             position: 'absolute',
             bottom: 'calc(100% + 8px)',
@@ -1904,37 +1982,26 @@ window.__ModuleLoader__.load({
             minWidth: 248,
             maxWidth: 'min(320px, calc(100vw - 24px))',
             padding: '12px 14px',
-            borderRadius: 12,
-            background: 'var(--dsw-alias-surface-overlay, var(--dsw-alias-bg-overlay, var(--dsw-specific-menu, Canvas)))',
-            backdropFilter: 'var(--dsw-menu-backdrop-filter, blur(20px) saturate(140%))',
-            WebkitBackdropFilter: 'var(--dsw-menu-backdrop-filter, blur(20px) saturate(140%))',
-            color: 'var(--dsw-alias-label-primary, CanvasText)',
-            boxShadow: 'var(--dsw-elevation-prominent, 0 8px 28px rgba(0,0,0,.18))',
-            border: '1px solid color-mix(in srgb, currentColor 12%, transparent)',
+            borderRadius: 'var(--dsw-radius-lg)',
+            background: 'var(--dsw-specific-menu)',
+            backdropFilter: 'var(--dsw-menu-backdrop-filter)',
+            WebkitBackdropFilter: 'var(--dsw-menu-backdrop-filter)',
+            color: 'var(--dsw-alias-label-primary)',
+            boxShadow: 'var(--dsw-elevation-prominent)',
+            border: 0,
             fontSize: 12,
             lineHeight: 1.5,
             whiteSpace: 'nowrap',
           },
         },
           h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: primary ? 9 : 6 } },
-            h('span', { style: { fontWeight: 600, fontSize: 12 } }, t('Quota', '额度')),
+            h('span', { style: { fontWeight: 500, fontSize: 12 } }, t('Quota', '额度')),
             h('button', {
               type: 'button',
+              className: 'dsh-agy-popover-refresh',
               disabled: busy,
               title: t('Refresh', '刷新'),
               onClick: () => void refresh(true),
-              style: {
-                border: 'none',
-                borderRadius: 5,
-                background: 'color-mix(in srgb, currentColor 6%, transparent)',
-                color: 'inherit',
-                opacity: busy ? 0.45 : 0.78,
-                font: 'inherit',
-                fontSize: 11,
-                lineHeight: '18px',
-                padding: '1px 7px',
-                cursor: busy ? 'default' : 'pointer',
-              },
             }, busy ? '…' : t('Refresh', '刷新'))),
           unavailable
             ? h('div', {
@@ -1951,9 +2018,9 @@ window.__ModuleLoader__.load({
             'data-bucket-role': 'primary',
             style: {
               padding: '9px 10px',
-              borderRadius: 8,
-              background: 'color-mix(in srgb, currentColor 5%, transparent)',
-              border: '1px solid color-mix(in srgb, currentColor 8%, transparent)',
+              borderRadius: 'var(--dsw-radius-sm)',
+              background: 'var(--dsw-alias-bg-module-platform)',
+              border: '0.5px solid var(--dsw-alias-border-l2)',
             },
           },
             h('div', { style: { display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 10 } },
@@ -1963,11 +2030,11 @@ window.__ModuleLoader__.load({
               h('span', {
                 style: {
                   fontSize: 20,
-                  fontWeight: 650,
+                  fontWeight: 500,
                   lineHeight: 1.15,
                   fontVariantNumeric: 'tabular-nums',
                   letterSpacing: '-0.02em',
-                  color: primary.remainingFraction < 0.15 ? '#d9534f' : 'inherit',
+                  color: primary.remainingFraction < 0.15 ? 'var(--dsw-alias-state-error-primary)' : 'inherit',
                 },
               }, pct(primary.remainingFraction)),
               h('span', { style: { fontSize: 11, opacity: 0.55 } }, t('remaining', '剩余'))),
@@ -1976,7 +2043,7 @@ window.__ModuleLoader__.load({
             style: {
               marginTop: 9,
               paddingTop: 8,
-              borderTop: '1px solid color-mix(in srgb, currentColor 10%, transparent)',
+              borderTop: '0.5px solid var(--dsw-alias-border-l2)',
               display: 'flex',
               flexDirection: 'column',
               gap: 6,
@@ -2008,7 +2075,7 @@ window.__ModuleLoader__.load({
             style: {
               marginTop: 9,
               paddingTop: 8,
-              borderTop: '1px solid color-mix(in srgb, currentColor 10%, transparent)',
+              borderTop: '0.5px solid var(--dsw-alias-border-l2)',
               display: 'flex',
               alignItems: 'baseline',
               gap: 6,
@@ -2042,15 +2109,9 @@ window.__ModuleLoader__.load({
                   `本会话已自动重答 ${interceptedCount} 次`,
                 ))
               : null,
-          primary && error ? h('div', { role: 'status', style: { marginTop: 8, color: '#d9534f', fontSize: 11, whiteSpace: 'normal', opacity: 0.9 } }, error) : null)
+          primary && error ? h('div', { role: 'status', style: { marginTop: 8, color: 'var(--dsw-alias-state-error-primary)', fontSize: 11, whiteSpace: 'normal', opacity: 0.9 } }, error) : null)
           : null)
     }
-
-    const EFFORT_OPTIONS = [
-      { value: 'low', label: 'Low' },
-      { value: 'medium', label: 'Medium' },
-      { value: 'high', label: 'High' },
-    ]
 
     /** Context-window choices, shared by the Settings row and the menu row. */
     const windowOptions = () => [
@@ -2067,10 +2128,197 @@ window.__ModuleLoader__.load({
       { value: 'observe', label: t('Observe only', '仅监测提示') },
     ]
 
-    /** ACP agent engine modes: DSH tool bridge vs native Antigravity agent with non-overlapping MCP tools. */
+    /** Engine mode choices, labeled by who runs file and command tools: Antigravity (`native`, default) or DSH (`bridge`). */
     const engineOptions = () => [
-      { value: 'bridge', label: t('DSH tool bridge', 'DSH 工具桥接') },
-      { value: 'native', label: t('Native agent (full strength)', '原生 Agent（满血）') },
+      { value: 'native', label: 'Antigravity' },
+      { value: 'bridge', label: 'DSH' },
+    ]
+
+    /** Compact monospace spec block used inside rich `Tools run by` tooltip explanations. */
+    const tipSpecBlock = (cmd, rows) => h('span', { className: 'dsh-agy-tip-box' },
+      h('span', { className: 'dsh-agy-tip-cmd' }, cmd),
+      h('span', { className: 'dsh-agy-tip-grid' },
+        ...rows.flatMap(([k, v, note], idx) => [
+          h('span', { key: `k-${idx}`, className: 'dsh-agy-tip-k' }, k),
+          h('span', { key: `v-${idx}`, className: 'dsh-agy-tip-v' }, v),
+          h('span', { key: `n-${idx}`, className: 'dsh-agy-tip-note' }, `← ${note}`),
+        ])))
+
+    /** Compact plain-language key-value tooltip shared by option rows. */
+    const optionHintContent = (lead, rows, foot) => h('span', { className: 'dsh-agy-tip' },
+      h('span', { className: 'dsh-agy-tip-lead' }, lead),
+      h('span', { className: 'dsh-agy-tip-box dsh-agy-tip-box-prose' },
+        h('span', { className: 'dsh-agy-tip-kv' },
+          ...rows.flatMap(([k, desc], idx) => [
+            h('span', { key: `k-${idx}`, className: 'dsh-agy-tip-v' }, k),
+            h('span', { key: `d-${idx}`, className: 'dsh-agy-tip-desc' }, desc),
+          ]))),
+      foot ? h('span', { className: 'dsh-agy-tip-foot' }, foot) : null)
+
+    const optionHintProps = (spec) => {
+      const zh = isZh()
+      const copy = zh ? spec.zh : spec.en
+      return {
+        hint: [copy.lead, ...copy.rows.map(([k, desc]) => `${k}：${desc}`), ...(copy.foot ? [copy.foot] : [])]
+          .join(zh ? '。' : '. ')
+          .replace(/：/g, zh ? '：' : ': '),
+        hintContent: optionHintContent(copy.lead, copy.rows, copy.foot),
+        hintMaxWidth: 420,
+      }
+    }
+
+    const cloakHintProps = () => optionHintProps({
+      zh: {
+        lead: '隐藏提示词里的 DSH 文本特征，降低被上游识别的概率',
+        rows: [
+          ['开启', '改写特征句并打散英文长词，略增 Token 消耗'],
+          ['关闭', '提示词原样发送，最省 Token'],
+        ],
+        foot: '切换后从下一条消息起生效',
+      },
+      en: {
+        lead: 'Hides DSH wording in prompts to reduce upstream detection',
+        rows: [
+          ['On', 'Rewrites signature lines and splits long English words; uses slightly more tokens'],
+          ['Off', 'Sends prompts verbatim with no extra token cost'],
+        ],
+        foot: 'Takes effect from the next message.',
+      },
+    })
+
+    const decodeHintProps = () => optionHintProps({
+      zh: {
+        lead: '单条回复被长度上限截断时，自动继续生成的次数',
+        rows: [
+          ['关闭', '写满上限直接停下，不自动续写'],
+          ['3 段 / 8 段', '自动接着往下写，最多续写 3 次或 8 次'],
+        ],
+      },
+      en: {
+        lead: 'How many times a reply auto-continues when cut off by the output limit',
+        rows: [
+          ['Off', 'Stops immediately at the output limit'],
+          ['3x / 8x', 'Automatically continues up to 3 or 8 times'],
+        ],
+      },
+    })
+
+    const degradeHintProps = () => optionHintProps({
+      zh: {
+        lead: '检测到上游切到低配线路或截断上下文时的处理方式',
+        rows: [
+          ['128K截断重答', '仅上下文被砍到 128K 时丢弃重答，其余只提示'],
+          ['全量降智拦截重答', '只要疑似降智就自动丢弃重答'],
+          ['仅监测提示', '照常显示回答，只在额度胶囊上标记'],
+        ],
+      },
+      en: {
+        lead: 'How to handle suspected downgraded routes or truncated context',
+        rows: [
+          ['128K truncation', 'Re-asks only when context is cut at 128K; marks other signs'],
+          ['Any flag', 'Discards and re-asks whenever a downgrade is suspected'],
+          ['Observe only', 'Delivers the reply as is and marks the quota pill'],
+        ],
+      },
+    })
+
+    const quotaSourceHintProps = () => optionHintProps({
+      zh: {
+        lead: '选择插件读取套餐剩余额度的方式',
+        rows: [
+          ['官方 CLI', '直接调用本机 agy 命令查询，最安全合规，不显示套餐档位'],
+          ['Cloud Code 直连', '用本地登录凭据直连接口，多显示 Pro / Ultra 档位和模型权限'],
+        ],
+      },
+      en: {
+        lead: 'How the plugin reads remaining plan quota',
+        rows: [
+          ['Official CLI', 'Queries local agy CLI; safest and policy-aligned, no plan badge'],
+          ['Cloud Code API', 'Calls Google Cloud Code with local credentials; adds Pro / Ultra badges and model entitlements'],
+        ],
+      },
+    })
+
+    /** Rich structured explanation for the `Tools run by` (`工具执行方`) tooltip bubble. */
+    const engineModeHintContent = () => {
+      const zh = isZh()
+      const bridgeHead = zh
+        ? h('span', { className: 'dsh-agy-tip-head' },
+          'DSH 执行（',
+          h('code', { className: 'dsh-agy-tip-inline-code' }, 'engineMode: bridge'),
+          '）')
+        : h('span', { className: 'dsh-agy-tip-head' },
+          'Run by DSH (',
+          h('code', { className: 'dsh-agy-tip-inline-code' }, 'engineMode: bridge'),
+          ')')
+      const bridgeSub = zh
+        ? h('span', { className: 'dsh-agy-tip-sub' },
+          '插件启动时生成一个自定义 agent ',
+          h('code', { className: 'dsh-agy-tip-inline-code' }, 'dsh-bridge'),
+          '，并让 agy 加载它：')
+        : h('span', { className: 'dsh-agy-tip-sub' },
+          'Generates a custom ',
+          h('code', { className: 'dsh-agy-tip-inline-code' }, 'dsh-bridge'),
+          ' agent at startup for agy to load:')
+      const bridgeBox = tipSpecBlock('agy acp --agent dsh-bridge', zh
+        ? [
+          ['内置工具', '关闭', 'tools: []'],
+          ['官方系统提示词', '去掉', 'excludeDefaultComponents: true'],
+          ['读写文件、命令', '交回 DSH 执行', '经本地 MCP 端点转给 DSH'],
+          ['审批与沙箱', 'DSH 负责', '与 DeepSeek 等模型完全一致'],
+        ]
+        : [
+          ['Built-in tools', 'Off', 'tools: []'],
+          ['Default prompt', 'Removed', 'excludeDefaultComponents: true'],
+          ['Files & shell', 'Handed to DSH', 'routed over local MCP endpoint'],
+          ['Approvals & sandbox', 'Owned by DSH', 'identical to DeepSeek & other models'],
+        ])
+      const nativeHead = zh
+        ? h('span', { className: 'dsh-agy-tip-head' },
+          'Antigravity 执行（',
+          h('code', { className: 'dsh-agy-tip-inline-code' }, 'engineMode: native'),
+          '）')
+        : h('span', { className: 'dsh-agy-tip-head' },
+          'Run by Antigravity (',
+          h('code', { className: 'dsh-agy-tip-inline-code' }, 'engineMode: native'),
+          ')')
+      const nativeSub = h('span', { className: 'dsh-agy-tip-sub' }, zh
+        ? 'agy 按官方原样启动，不加载自定义 agent：'
+        : 'Starts agy unmodified without a custom agent:')
+      const nativeBox = tipSpecBlock('agy acp', zh
+        ? [
+          ['内置工具', '保留', 'read_file / edit_file / write_file / run_command'],
+          ['官方系统提示词', '保留', 'DSH 只追加少量说明'],
+          ['读写文件、命令', 'agy 自己执行', '工作目录绑定当前工作区'],
+          ['权限', '跟随 DSH 沙箱', 'read-only / workspace-write / danger-full-access'],
+          ['DSH 补充工具', '经 MCP 挂载', '子代理、技能、待办、Workflow 等不重叠的工具'],
+        ]
+        : [
+          ['Built-in tools', 'Kept', 'read_file / edit_file / write_file / run_command'],
+          ['Default prompt', 'Kept', 'DSH appends only minimal instructions'],
+          ['Files & shell', 'Run by agy', 'cwd bound to current workspace'],
+          ['Permissions', 'Follows DSH sandbox', 'read-only / workspace-write / danger-full-access'],
+          ['Extra DSH tools', 'Mounted via MCP', 'subagents, skills, todos, workflows'],
+        ])
+      const foot = h('span', { className: 'dsh-agy-tip-foot' }, zh
+        ? '切换后从下一条消息起生效'
+        : 'Takes effect from the next message.')
+      return h('span', { className: 'dsh-agy-tip' },
+        h('span', { className: 'dsh-agy-tip-sec' }, nativeHead, nativeSub, nativeBox),
+        h('span', { className: 'dsh-agy-tip-sec' }, bridgeHead, bridgeSub, bridgeBox),
+        foot)
+    }
+
+    /** Prompt-cloaking choices in `bridge` mode (hidden in `native` mode). */
+    const cloakOptions = () => [
+      { value: true, label: t('On', '开启') },
+      { value: false, label: t('Off', '关闭') },
+    ]
+
+    /** Quota source choices: local `agy -p /usage` CLI vs direct Cloud Code PA inspection. */
+    const quotaSourceOptions = () => [
+      { value: 'cli', label: t('Official CLI', '官方 CLI') },
+      { value: 'cloudcode', label: t('Cloud Code API', 'Cloud Code 直连') },
     ]
 
     /** Long-decode choices: Antigravity's control over how far one reply may run. */
@@ -2091,21 +2339,23 @@ window.__ModuleLoader__.load({
         return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null
       } catch { return null }
     }
-    const stored = readStoredSettings()
-    let cachedSettings = stored === null ? null : {
-      configuredContextWindow: Number(stored.configuredContextWindow) || 0,
-      longDecodeContinuations: Number.isFinite(stored.longDecodeContinuations) ? stored.longDecodeContinuations : 3,
+    const createSettingsStore = () => {
+      const stored = readStoredSettings()
+      return {
+        current: stored === null ? null : {
+          configuredContextWindow: Number(stored.configuredContextWindow) || 0,
+        },
+      }
     }
     /** Remember the settings-bearing half of a status snapshot. */
-    const rememberSettings = (status) => {
-      if (!status || typeof status !== 'object') return
-      cachedSettings = {
-        ...cachedSettings,
+    const rememberSettings = (settingsStore, status) => {
+      if (!settingsStore || !status || typeof status !== 'object') return
+      settingsStore.current = {
+        ...settingsStore.current,
         ...(Number.isFinite(status.configuredContextWindow) ? { configuredContextWindow: status.configuredContextWindow } : {}),
-        ...(Number.isFinite(status.longDecodeContinuations) ? { longDecodeContinuations: status.longDecodeContinuations } : {}),
       }
       try {
-        if (typeof localStorage !== 'undefined') localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(cachedSettings))
+        if (typeof localStorage !== 'undefined') localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settingsStore.current))
       } catch { /* storage may be unavailable; the in-memory copy still serves */ }
     }
 
@@ -2144,19 +2394,19 @@ window.__ModuleLoader__.load({
       }
       return h('div', { className: 'dsh-agy-card', style: { padding: 14 } },
         h('div', { className: 'dsh-agy-stack', style: { justifyContent: 'space-between' } },
-          h('strong', null, t('Display aliases', '显示别名')),
+          h('strong', { style: { fontWeight: 500 } }, t('Display aliases', '显示别名')),
           !editing ? h('button', { type: 'button', className: 'dsh-agy-btn', onClick: begin }, t('Edit aliases', '编辑别名')) : null),
         editing ? h('fieldset', { disabled: busy, style: { border: 0, padding: 0, margin: '12px 0 0', minWidth: 0 } },
           h('p', { className: 'dsh-agy-muted', style: { margin: '0 0 12px' } }, t('Only display names change. Routing and quota still use the original ids. Clear an alias to restore its default name.', '仅修改显示名称，调用与额度仍使用原始 ID；清空别名可恢复默认名称。')),
           h('label', { style: { display: 'grid', gap: 6 } }, t('Provider alias', '分组别名'),
-            h('input', { 'aria-label': t('Provider alias', '分组别名'), maxLength: 80, value: providerName, placeholder: 'Antigravity', onChange: (e) => setProviderName(e.target.value) })),
+            h('input', { className: 'dsh-agy-input', 'aria-label': t('Provider alias', '分组别名'), maxLength: 80, value: providerName, placeholder: 'Antigravity', onChange: (e) => setProviderName(e.target.value) })),
           h('div', { style: { display: 'grid', gap: 12, maxHeight: 320, overflowY: 'auto', margin: '12px 0' } }, rows.map((model) =>
             h('label', { key: model.id, style: { display: 'grid', gap: 6, minWidth: 0 } },
               h('code', { style: { overflowWrap: 'anywhere' } }, model.id),
-              h('input', { 'aria-label': `${t('Model alias', '模型别名')} ${model.id}`, maxLength: 80,
+              h('input', { className: 'dsh-agy-input', 'aria-label': `${t('Model alias', '模型别名')} ${model.id}`, maxLength: 80,
                 value: Object.prototype.hasOwnProperty.call(names, model.id) ? names[model.id] : '', placeholder: model.name || model.id,
                 onChange: (e) => setNames({ ...names, [model.id]: e.target.value }) })))),
-          error ? h('p', { role: 'alert', style: { color: '#d9534f' } }, error) : null,
+          error ? h('p', { role: 'alert', style: { color: 'var(--dsw-alias-state-error-primary)' } }, error) : null,
           h('div', { className: 'dsh-agy-stack', style: { gap: 8, justifyContent: 'flex-end' } },
             h('button', { type: 'button', className: 'dsh-agy-btn', onClick: () => { setProviderName(''); setNames({}) } }, t('Reset aliases', '重置别名')),
             h('button', { type: 'button', className: 'dsh-agy-btn', onClick: () => setEditing(false) }, t('Cancel', '取消')),
@@ -2164,6 +2414,9 @@ window.__ModuleLoader__.load({
     }
 
     function SettingsCard(props) {
+      const fallbackRef = React.useRef(null)
+      if (!props.settingsStore && fallbackRef.current === null) fallbackRef.current = createSettingsStore()
+      const settingsStore = props.settingsStore || fallbackRef.current
       const [status, setStatus] = React.useState(null)
       const [error, setError] = React.useState(null)
       const [refreshing, setRefreshing] = React.useState(false)
@@ -2176,60 +2429,39 @@ window.__ModuleLoader__.load({
         try {
           const s = warm ? await props.client.warmup() : await props.client.status()
           setStatus(s)
-          rememberSettings(s)
+          rememberSettings(settingsStore, s)
           setError(s.error || null)
         } catch (e) {
           setError(e instanceof Error ? e.message : String(e))
         } finally {
           setRefreshing(false)
         }
-      }, [props.client])
+      }, [props.client, settingsStore])
       const applyPatch = React.useCallback(async (patch) => {
         setBusy(true)
         try {
           const s = await props.client.configure(patch)
           setStatus(s)
-          rememberSettings(s)
+          rememberSettings(settingsStore, s)
           setError(s.error || null)
         } catch (e) {
           setError(e instanceof Error ? e.message : String(e))
         } finally {
           setBusy(false)
         }
-      }, [props.client])
+      }, [props.client, settingsStore])
       // Account operations report their own status back (sign-in changes the
       // credential store, not only the account list), so the card adopts it
       // without flashing the shared busy state.
       const adoptStatus = React.useCallback((s) => {
         if (s === null || typeof s !== 'object') return
         setStatus(s)
-        rememberSettings(s)
+        rememberSettings(settingsStore, s)
         setError(s.error || null)
-      }, [])
+      }, [settingsStore])
       React.useEffect(() => { void load(false) }, [load])
       // Outside pointerdown or Escape collapses the open settings sub-list.
-      React.useEffect(() => {
-        if (openKey === null) return undefined
-        const onPointerDown = (e) => {
-          const root = rootRef.current
-          if (!root) return
-          const inside = typeof root.contains === 'function' ? root.contains(e.target) : root === e.target
-          if (!inside) setOpenKey(null)
-        }
-        const onDocKeyDown = (e) => {
-          if (e.key === 'Escape') {
-            e.preventDefault?.()
-            e.stopPropagation?.()
-            setOpenKey(null)
-          }
-        }
-        document.addEventListener('pointerdown', onPointerDown)
-        document.addEventListener('keydown', onDocKeyDown, true)
-        return () => {
-          document.removeEventListener('pointerdown', onPointerDown)
-          document.removeEventListener('keydown', onDocKeyDown, true)
-        }
-      }, [openKey])
+      useDismissOpenKey(openKey, setOpenKey, rootRef, null)
       const stateText = status ? { idle: t('Idle', '待命'), starting: t('Starting', '启动中'), ready: t('Connected', '已连接'), error: t('Error', '异常') }[status.state] : '…'
       // Status row: a semantic-color dot badge plus version / context / unlock
       // tags. All decoration is text-free so textOf() stays readable.
@@ -2242,7 +2474,7 @@ window.__ModuleLoader__.load({
         status && status.unlock && status.unlock.status === 'unlocked' ? h('span', { className: 'dsh-agy-tag' }, t('Unlocked', '已解锁')) : null)
       return h('section', { className: 'antigravity-settings-card' },
         h('div', { className: 'dsh-agy-header' },
-          h('h3', { style: { margin: 0, fontSize: 16, fontWeight: 600, lineHeight: '24px' } }, 'Antigravity'),
+          h('h3', { style: { margin: 0, fontSize: 16, fontWeight: 500, lineHeight: '24px' } }, 'Antigravity'),
           h('button', {
             type: 'button',
             className: 'dsh-agy-btn dsh-agy-btn-settings',
@@ -2253,6 +2485,31 @@ window.__ModuleLoader__.load({
           status ? h('div', { className: 'dsh-agy-card' },
             h(InfoRow, { label: t('Status', '状态') }, statusBadges),
             h(ChoiceRow, {
+              label: t('Tools run by', '工具执行方'),
+              hint: t(
+                'Antigravity (engineMode: native): agy acp unmodified, built-in tools run under DSH sandbox; extra DSH tools mounted via MCP.\nDSH (engineMode: bridge): agy acp --agent dsh-bridge, files and shell run by DSH.\nTakes effect from the next message.',
+                'Antigravity 执行（engineMode: native）：agy 原样启动并用内置工具执行，权限跟随 DSH 沙箱，DSH 补充工具经 MCP 挂载。\nDSH 执行（engineMode: bridge）：加载 dsh-bridge，读写文件与命令交回 DSH 执行。\n切换后从下一条消息起生效。',
+              ),
+              hintContent: engineModeHintContent(),
+              hintMaxWidth: 560,
+              options: engineOptions(),
+              value: status.engineMode || 'native',
+              disabled: busy,
+              open: openKey === 'engine',
+              onToggle: (next) => setOpenKey(next ? 'engine' : null),
+              onChange: (v) => void applyPatch({ engineMode: v }),
+            }),
+            (status.engineMode || 'native') === 'bridge' ? h(ChoiceRow, {
+              label: t('Prompt cloaking', '提示词混淆'),
+              ...cloakHintProps(),
+              options: cloakOptions(),
+              value: status.promptCloak !== false,
+              disabled: busy,
+              open: openKey === 'cloak',
+              onToggle: (next) => setOpenKey(next ? 'cloak' : null),
+              onChange: (v) => void applyPatch({ promptCloak: v }),
+            }) : null,
+            h(ChoiceRow, {
               label: t('Window', '上下文窗口'),
               options: windowOptions(),
               value: status.configuredContextWindow ?? 0,
@@ -2262,20 +2519,8 @@ window.__ModuleLoader__.load({
               onChange: (v) => void applyPatch({ contextWindow: v }),
             }),
             h(ChoiceRow, {
-              label: t('Default effort', '默认思考'),
-              options: EFFORT_OPTIONS,
-              value: status.defaultEffort || 'high',
-              disabled: busy,
-              open: openKey === 'effort',
-              onToggle: (next) => setOpenKey(next ? 'effort' : null),
-              onChange: (v) => void applyPatch({ defaultEffort: v }),
-            }),
-            h(ChoiceRow, {
               label: t('Long decode', '超长续写'),
-              hint: t(
-                'When one reply hits the length limit before it is finished, this is how many times it continues on its own. Off stops there.',
-                '一次写到长度上限、没写完时，自动接着写的段数。选「关闭」就写满停下。',
-              ),
+              ...decodeHintProps(),
               options: decodeOptions(),
               value: status.longDecodeContinuations ?? 3,
               disabled: busy,
@@ -2285,10 +2530,7 @@ window.__ModuleLoader__.load({
             }),
             h(ChoiceRow, {
               label: t('Degraded route', '降智处理'),
-              hint: t(
-                'What happens when an answer looks off.\n128K re-asks: only when the request was cut at 128K and the rest was not seen; other signs are only marked.\nFull re-asks: whenever it looks downgraded.\nMonitor: keeps the answer and only marks it.',
-                '发现这次回答不正常时怎么处理。\n128K截断重答：只有内容被砍到前 128K、后面没被看到时才重答，其他异常只提示。\n全量降智拦截重答：只要像被降智了就丢掉重答。\n仅监测提示：回答照常显示，只在胶囊上做记号。',
-              ),
+              ...degradeHintProps(),
               options: degradeOptions(),
               value: status.degradeAction || 'truncation',
               disabled: busy,
@@ -2297,17 +2539,14 @@ window.__ModuleLoader__.load({
               onChange: (v) => void applyPatch({ degradeAction: v }),
             }),
             h(ChoiceRow, {
-              label: t('Engine mode', '引擎模式'),
-              hint: t(
-                'Who reads files, edits them, and runs commands.\nBridge: the model thinks and DSH does that work.\nNative: Antigravity’s own tools do that work, while subagents, skills, and todos stay with DSH.',
-                '谁来读文件、改文件、跑命令。\nDSH 工具桥接：模型只负责想，这些活由 DSH 来做。\n原生 Agent（满血）：这些活由 Antigravity 自己的工具来做，子代理、技能、待办仍由 DSH 提供。',
-              ),
-              options: engineOptions(),
-              value: status.engineMode || 'bridge',
+              label: t('Quota source', '额度查询'),
+              ...quotaSourceHintProps(),
+              options: quotaSourceOptions(),
+              value: status.quotaSource || 'cli',
               disabled: busy,
-              open: openKey === 'engine',
-              onToggle: (next) => setOpenKey(next ? 'engine' : null),
-              onChange: (v) => void applyPatch({ engineMode: v }),
+              open: openKey === 'quotaSource',
+              onToggle: (next) => setOpenKey(next ? 'quotaSource' : null),
+              onChange: (v) => void applyPatch({ quotaSource: v }),
             }))
             : null,
           status ? h(DisplayAliases, { status, client: props.client, onStatus: adoptStatus }) : null,
@@ -2318,69 +2557,42 @@ window.__ModuleLoader__.load({
             onStatus: adoptStatus,
           }) : null,
           status ? h(AccountsPanel, { accounts: status.accounts, client: props.client, onStatus: adoptStatus }) : null),
-        error ? h('div', { role: 'alert', style: { color: '#d9534f', fontSize: 12 } }, error) : null)
+        error ? h('div', { role: 'alert', style: { color: 'var(--dsw-alias-state-error-primary)', fontSize: 12 } }, error) : null)
     }
 
     /**
-     * Provider parameter rows in the composer's model menu: the same two live
-     * settings as the Settings section, at the moment a model is being chosen.
-     * Everything is applied through `configure`, so the next request reads the
-     * new value and the menu stays open.
+     * Provider parameter row in the composer's model menu: live context-window
+     * setting at the moment a model is being chosen. Changes apply through
+     * `configure`, so the next request reads the new value and the menu stays open.
      */
     function ModelParameterRows(props) {
+      const fallbackRef = React.useRef(null)
+      if (!props.settingsStore && fallbackRef.current === null) fallbackRef.current = createSettingsStore()
+      const settingsStore = props.settingsStore || fallbackRef.current
       const state = useStore(props.directory.store)
       const selection = state && state.current
       const active = !!selection && selection.provider === PROVIDER
-      const [status, setStatus] = React.useState(cachedSettings)
+      const [status, setStatus] = React.useState(() => settingsStore.current)
       const [busy, setBusy] = React.useState(false)
-      // Accordion: at most one parameter panel is open at a time.
       const [openKey, setOpenKey] = React.useState(null)
       const rootRef = React.useRef(null)
       const contextButtonRef = React.useRef(null)
-      const decodeButtonRef = React.useRef(null)
       React.useEffect(() => {
         if (!active) return undefined
         let live = true
-        props.client.statusNow().then((s) => { if (live && s) { rememberSettings(s); setStatus({ ...s }) } }).catch(() => { /* keep the last observation */ })
+        props.client.statusNow().then((s) => { if (live && s) { rememberSettings(settingsStore, s); setStatus({ ...s }) } }).catch(() => { /* keep the last observation */ })
         return () => { live = false }
-      }, [active, props.client])
+      }, [active, props.client, settingsStore])
       // Leaving the menu or locking the rows collapses any open panel.
       React.useEffect(() => {
         if (!active || props.locked) setOpenKey(null)
       }, [active, props.locked])
+      const buttonRefs = React.useRef({ context: contextButtonRef }).current
       // Outside pointerdown or document-capture Escape collapses the open
       // sub-list first — even when ModelSelect kept DOM focus on its trigger
       // button via mousedown preventDefault().
-      React.useEffect(() => {
-        if (openKey === null) return undefined
-        const buttonRefsByKey = { context: contextButtonRef, decode: decodeButtonRef }
-        const onPointerDown = (e) => {
-          const root = rootRef.current
-          if (!root) return
-          const inside = typeof root.contains === 'function' ? root.contains(e.target) : root === e.target
-          if (!inside) setOpenKey(null)
-        }
-        const onDocKeyDown = (e) => {
-          if (e.key === 'Escape') {
-            e.preventDefault?.()
-            e.stopPropagation?.()
-            const root = rootRef.current
-            const activeEl = typeof document !== 'undefined' ? document.activeElement : null
-            if (root && activeEl && typeof root.contains === 'function' && root.contains(activeEl)) {
-              buttonRefsByKey[openKey]?.current?.focus?.()
-            }
-            setOpenKey(null)
-          }
-        }
-        document.addEventListener('pointerdown', onPointerDown)
-        document.addEventListener('keydown', onDocKeyDown, true)
-        return () => {
-          document.removeEventListener('pointerdown', onPointerDown)
-          document.removeEventListener('keydown', onDocKeyDown, true)
-        }
-      }, [openKey])
+      useDismissOpenKey(openKey, setOpenKey, rootRef, buttonRefs)
       if (!active) return null
-      const buttonRefs = { context: contextButtonRef, decode: decodeButtonRef }
       // First Escape collapses the open sub-list (and stops the menu-level
       // handler); a second Escape, with no sub-list open, lets the menu close.
       const onKeyDown = (e) => {
@@ -2397,8 +2609,8 @@ window.__ModuleLoader__.load({
         if (props.locked || busy) return
         setBusy(true)
         props.client.configure(patch).then((s) => {
-          rememberSettings(s)
-          setStatus({ ...cachedSettings, ...s })
+          rememberSettings(settingsStore, s)
+          setStatus({ ...settingsStore.current, ...s })
         }, (error) => {
           fail(error instanceof Error ? error.message : String(error))
         }).finally(() => setBusy(false))
@@ -2414,17 +2626,6 @@ window.__ModuleLoader__.load({
           onToggle: (next) => setOpenKey(next ? 'context' : null),
           buttonRef: contextButtonRef,
           onChange: (v) => apply({ contextWindow: v }),
-        }),
-        h(ChoiceRow, {
-          menu: true,
-          label: t('Long decode', '超长续写'),
-          options: decodeOptions(),
-          value: status ? status.longDecodeContinuations ?? 3 : 3,
-          disabled: props.locked || busy,
-          open: openKey === 'decode',
-          onToggle: (next) => setOpenKey(next ? 'decode' : null),
-          buttonRef: decodeButtonRef,
-          onChange: (v) => apply({ longDecodeContinuations: v }),
         }))
     }
 
@@ -2432,27 +2633,33 @@ window.__ModuleLoader__.load({
       name: PACKAGE,
       inject: ['slots', 'remote'],
       apply(ctx) {
+        let stopped = false
         try {
           const mounted = ctx.remote.$mount({ package: PACKAGE, descriptors: DESCRIPTORS })
-          ctx.effect(() => mounted, 'antigravity-acp: mount remote')
+          if (typeof mounted === 'function') ctx.effect(() => mounted, 'antigravity-acp: mount remote')
         } catch (error) {
           console.error('[dsh-llm-antigravity-acp] remote mount failed:', error)
         }
-        const client = makeClient(ctx)
+        const client = makeClient(ctx, () => stopped)
+        const settingsStore = createSettingsStore()
         ctx.effect(() => {
-          ensureStyles()
+          const removeStyles = ensureStyles()
           // Warm the live settings once per page load so the menu rows paint
           // from the cached copy instead of waiting on a round-trip.
           let live = true
-          client.statusNow().then((s) => { if (live) rememberSettings(s) }).catch(() => { /* the rows fall back to the last stored copy */ })
-          return () => { live = false }
+          client.statusNow().then((s) => { if (live) rememberSettings(settingsStore, s) }).catch(() => { /* the rows fall back to the last stored copy */ })
+          return () => {
+            stopped = true
+            live = false
+            removeStyles()
+          }
         }, 'antigravity-acp: row styles and live settings')
         ctx.effect(() => ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section',
           id: 'antigravity-acp',
           order: 41,
           label: () => 'Antigravity',
-          inject: () => ({ client }),
+          inject: () => ({ client, settingsStore }),
         }, SettingsCard)), 'antigravity-acp: settings section')
         // Second entry point: the Models page's Antigravity card. Both write
         // `visibleModels` through one remote.
@@ -2472,7 +2679,7 @@ window.__ModuleLoader__.load({
             name: 'conversation.input.model.parameters',
             id: 'antigravity-acp-parameters',
             order: 100,
-            inject: (sessionId) => ({ directory: scope.modelDirectories.directoryFor(sessionId), client, sessionId }),
+            inject: (sessionId) => ({ directory: scope.modelDirectories.directoryFor(sessionId), client, sessionId, settingsStore }),
           }, ModelParameterRows)), 'antigravity-acp: model parameter rows')
         })
       },

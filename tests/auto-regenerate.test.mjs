@@ -43,7 +43,7 @@ function makeRuntime({ config: configExtra = {}, host = {}, plan, env: envExtra 
     // These tests pin the re-answer machinery itself, so they opt into the
     // intervention level that refuses on any degraded verdict; the default
     // level is pinned in degrade-policy.test.mjs.
-    longDecodeContinuations: 3, warmup: false, quotaTtlMs: 60_000, degradeAction: 'legacy', ...configExtra,
+    longDecodeContinuations: 3, warmup: false, quotaTtlMs: 60_000, degradeAction: 'legacy', engineMode: 'bridge', ...configExtra,
   }
   const runtime = new AntigravityRuntime({
     config,
@@ -124,13 +124,14 @@ const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
 const NOTICE = '[HARNESS_NOTICE]'
 const HISTORY = /<dsh_history>/
 
-// gen_metadata fixtures: a 0-thought fallback answer under high effort (+7:
-// shallow thought, block cache, fast decode), a truncated 128K thinking answer
-// (+7: context truncation, block cache), a fallback tool step (+3), and two
-// healthy answers the fingerprint must never flag.
+// gen_metadata fixtures: a 0-thought fallback answer under high effort (+5:
+// shallow thought, block cache), a truncated 128K thinking answer (+7: context
+// truncation, block cache), a 0-thought fallback tool step on a block-aligned
+// cache (+5: shallow thought, block cache), and two healthy answers the
+// fingerprint must never flag.
 const DEGRADED_NO_THOUGHT = { cwmEstTokens: 32_736, inputTokens: 3_437, cachedReadTokens: 18_432, outputTokens: 276, thoughtTokens: 0, textOutTokens: 276, ttftSeconds: 2.06, streamSeconds: 1.16 }
 const DEGRADED_WITH_THOUGHT = { cwmEstTokens: 378_421, inputTokens: 3_069, cachedReadTokens: 124_928, outputTokens: 90, thoughtTokens: 1_120, textOutTokens: 75, ttftSeconds: 3.1, streamSeconds: 0.4 }
-const DEGRADED_TOOL = { cwmEstTokens: 32_000, inputTokens: 21_451, cachedReadTokens: 0, outputTokens: 73, thoughtTokens: 0, textOutTokens: 73, ttftSeconds: 3.78, streamSeconds: 0.06 }
+const DEGRADED_TOOL = { cwmEstTokens: 32_000, inputTokens: 11_520, cachedReadTokens: 20_480, outputTokens: 73, thoughtTokens: 0, textOutTokens: 73, ttftSeconds: 3.78, streamSeconds: 0.06 }
 const HEALTHY_TEXT = { cwmEstTokens: 385_000, inputTokens: 4_999, cachedReadTokens: 380_062, outputTokens: 420, thoughtTokens: 1_102, textOutTokens: 318, ttftSeconds: 13.4, streamSeconds: 6.2 }
 const HEALTHY_TOOL = { cwmEstTokens: 32_500, inputTokens: 4_110, cachedReadTokens: 21_453, outputTokens: 180, thoughtTokens: 920, textOutTokens: 40, ttftSeconds: 11.2, streamSeconds: 1.1 }
 

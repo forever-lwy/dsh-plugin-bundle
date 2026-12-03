@@ -9,7 +9,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { InvocationDescriptor, TypertCodec } from '@deepseek-ai/dsh-typert-protocol'
 import { SYSTEM_ACCOUNT_LABEL, type AccountStatus, type LoginResult, type LoginTicket } from './accounts.ts'
-import { asDegradeAction, asEffort, asEngineMode, type AccountProfile } from './config.ts'
+import { asDegradeAction, asEffort, asEngineMode, asQuotaSource, type AccountProfile } from './config.ts'
 import type { QuotaSnapshot } from './quota.ts'
 import type { AntigravityRuntime, LiveOverrides, RuntimeStatus } from './runtime.ts'
 
@@ -237,6 +237,15 @@ export function parseConfigureRequest(value: unknown): LiveOverrides {
     const mode = asEngineMode(record.engineMode)
     if (mode === undefined) throw new TypeError('Invalid antigravity engineMode')
     out.engineMode = mode
+  }
+  if (record.promptCloak !== undefined) {
+    if (typeof record.promptCloak !== 'boolean') throw new TypeError('Invalid antigravity promptCloak')
+    out.promptCloak = record.promptCloak
+  }
+  if (record.quotaSource !== undefined) {
+    const source = asQuotaSource(record.quotaSource)
+    if (source === undefined) throw new TypeError('Invalid antigravity quotaSource')
+    out.quotaSource = source
   }
   if (record.visibleModels !== undefined) out.visibleModels = parseVisibleModels(record.visibleModels, 'Invalid antigravity configure request.visibleModels')
   return out
@@ -468,6 +477,10 @@ export class AntigravityRemote extends TypertRemoteService {
 
   /**
    * Every configured account with its live process state, cooldowns, and sign-in.
+   *
+   * The email pass behind it is cached for {@link EMAIL_REFRESH_TTL_MS} and
+   * single-flighted, so the account panel's poll reuses a recent pass instead of
+   * spawning one `security` subprocess per account on every request.
    * @returns one row per account in configured order.
    */
   async accounts(): Promise<AccountStatus[]> {

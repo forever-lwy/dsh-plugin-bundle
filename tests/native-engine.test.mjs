@@ -21,6 +21,7 @@ import { answerPermission, recordReportedToolCall } from '../lib/tool-bridge.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const fake = join(here, 'fake-agy.mjs')
+const expectedPluginVersion = JSON.parse(readFileSync(join(here, '..', 'package.json'), 'utf8')).version
 chmodSync(fake, 0o755)
 const runtimes = []
 const tempDirs = []
@@ -34,6 +35,7 @@ function makeTempDir(prefix) {
 function makeRuntime({ config: configExtra = {}, host = {}, plan, env: envExtra = {} } = {}) {
   const home = makeTempDir('agy-native-test-')
   const log = join(home, 'prompts.jsonl')
+  const initLog = join(home, 'init.jsonl')
   const argvLog = join(home, 'argv.jsonl')
   const procCwdLog = join(home, 'proc-cwd.jsonl')
   const lifecycleLog = join(home, 'lifecycle.jsonl')
@@ -70,6 +72,7 @@ function makeRuntime({ config: configExtra = {}, host = {}, plan, env: envExtra 
         env: {
           ...process.env,
           FAKE_AGY_LOG: log,
+          FAKE_AGY_INIT: initLog,
           FAKE_AGY_ARGV: argvLog,
           FAKE_AGY_PROC_CWD: procCwdLog,
           FAKE_AGY_LIFECYCLE: lifecycleLog,
@@ -108,6 +111,7 @@ function makeRuntime({ config: configExtra = {}, host = {}, plan, env: envExtra 
     runtime,
     adapter: new AntigravityAdapter(runtime, 'Antigravity', () => true),
     prompts: () => readJsonl(log),
+    inits: () => readJsonl(initLog),
     argvs: () => readJsonl(argvLog),
     procCwds: () => readJsonl(procCwdLog),
     lifecycle: () => readJsonl(lifecycleLog),
@@ -202,9 +206,10 @@ const reasoningOf = chunks => chunks.filter(c => c.type === 'reasoning-delta').m
 const callsOf = chunks => chunks.filter(c => c.type === 'block-end' && c.block.type === 'tool-call').map(c => c.block)
 const assistantFrom = (id, chunks, model) => assistant(id, chunks.filter(c => c.type === 'block-end').map(c => c.block), model)
 
-test('Config schema defaults engineMode to bridge and validates ENGINE_MODES', () => {
+test('Config schema defaults engineMode to native and validates ENGINE_MODES', () => {
   assert.deepEqual(ENGINE_MODES, ['bridge', 'native'])
-  assert.equal(current(Config({}).engineMode), 'bridge')
+  assert.equal(current(Config({}).engineMode), 'native')
+  assert.equal(current(Config({ engineMode: 'bridge' }).engineMode), 'bridge')
   assert.equal(current(Config({ engineMode: 'native' }).engineMode), 'native')
   assert.equal(asEngineMode('bridge'), 'bridge')
   assert.equal(asEngineMode('native'), 'native')
@@ -247,6 +252,30 @@ test('prepareHome syncs userSettings.useAiCredits into isolated config.json and 
   prepareHome(isolatedHome2, userHome)
   assert.equal(JSON.parse(readFileSync(join(isolatedHome2, 'agy', 'settings.json'), 'utf8')).useG1Credits, false)
   assert.equal(JSON.parse(readFileSync(join(isolatedHome2, 'config', 'config.json'), 'utf8')).userSettings.useAiCredits, true)
+})
+
+test('prepareHome writes dsh-bridge only in bridge mode and cleans existing dsh-bridge state in native mode', () => {
+  const home = makeTempDir('agy-bridge-clean-')
+  // 1. Default (`native`) mode creates no `dsh-bridge` directory.
+  prepareHome(home, home)
+  assert.equal(existsSync(join(home, 'config', 'plugins', 'dsh-bridge')), false)
+  assert.equal(existsSync(join(home, 'agy', 'settings.json')), true)
+  assert.equal(existsSync(join(home, 'agy', 'conversations')), true)
+
+  // 2. Explicit `bridge` mode installs `plugin.json` and `agents/dsh-bridge.md`.
+  prepareHome(home, home, 'bridge')
+  assert.equal(existsSync(join(home, 'config', 'plugins', 'dsh-bridge', 'plugin.json')), true)
+  assert.equal(existsSync(join(home, 'config', 'plugins', 'dsh-bridge', 'agents', 'dsh-bridge.md')), true)
+
+  // 3. Explicit `native` mode removes both `config/plugins/dsh-bridge` and `agy/plugin_data/dsh-bridge`,
+  //    leaving `agy/settings.json` and `agy/conversations` intact.
+  mkdirSync(join(home, 'agy', 'plugin_data', 'dsh-bridge'), { recursive: true })
+  writeFileSync(join(home, 'agy', 'plugin_data', 'dsh-bridge', 'state.json'), '{"legacy":true}')
+  prepareHome(home, home, 'native')
+  assert.equal(existsSync(join(home, 'config', 'plugins', 'dsh-bridge')), false)
+  assert.equal(existsSync(join(home, 'agy', 'plugin_data', 'dsh-bridge')), false)
+  assert.equal(existsSync(join(home, 'agy', 'settings.json')), true)
+  assert.equal(existsSync(join(home, 'agy', 'conversations')), true)
 })
 
 test('filterToolsForEngineMode strips only overlapping FS/shell/job/MCP-resource tools in native mode', () => {
@@ -327,8 +356,19 @@ test('extractNativeSessionContext, prepareNativeRequest, and nativeBridgeSystemP
   const prompt = nativeBridgeSystemPrompt('RULE_ONE', '### mcp_dsh_subagent\nDelegate work.')
   assert.doesNotMatch(prompt, /primary model of a DeepSeek Harness/)
   assert.match(prompt, /read_file.*edit_file.*write_file.*run_command/)
+  assert.match(prompt, /read files with `read_file` \(`StartLine`\/`EndLine`/)
+  assert.match(prompt, /instead of chaining `;`, `&&`, `\|\|`/)
+  assert.match(prompt, /`WaitMsBeforeAsync: 10000`[\s\S]*`manage_task`/)
+  assert.match(prompt, /network or remote-mounted paths/)
+  assert.match(prompt, /`mcp_dsh_wait_agent`[\s\S]*`mcp_dsh_subagent`[\s\S]*`run_command`/)
+  assert.doesNotMatch(prompt, /isolated account cache directory/)
   assert.match(prompt, /<user_rules>\nRULE_ONE\n<\/user_rules>/)
   assert.match(prompt, /<mcp_tool_contracts>[\s\S]*mcp_dsh_subagent[\s\S]*<\/mcp_tool_contracts>/)
+
+  const isolatedPrompt = nativeBridgeSystemPrompt('RULE_ONE', undefined, '/tmp/ws', false, '/Users/tester')
+  assert.match(isolatedPrompt, /`\/Users\/tester`/)
+  assert.match(isolatedPrompt, /`HOME=\/Users\/tester`/)
+  assert.match(isolatedPrompt, /isolated account cache directory/)
 })
 
 test('native mode omits --agent, binds canonical session/front cwd, strips DSH system/runtime-context, filters tools, traces built-in calls, and continues multi-turn with rebuild: false', async () => {
@@ -374,7 +414,7 @@ test('native mode omits --agent, binds canonical session/front cwd, strips DSH s
     },
   ]
 
-  const { adapter, runtime, prompts, argvs, procCwds, lifecycle, infoLogs } = makeRuntime({
+  const { adapter, runtime, prompts, inits, argvs, procCwds, lifecycle, infoLogs } = makeRuntime({
     config: { engineMode: 'native' },
     plan,
   })
@@ -402,9 +442,11 @@ test('native mode omits --agent, binds canonical session/front cwd, strips DSH s
   const [todoCall] = callsOf(step1)
   assert.equal(todoCall.name, 'todo_write')
 
-  // Verify argv omitted `--agent` completely and logged engineMode=native.
+  // Verify argv omitted `--agent` and `--override_user_agent_name`, identified as deepseek-harness, and logged engineMode=native.
   const spawnedArgv = argvs()[0]
   assert.equal(spawnedArgv.includes('--agent'), false, `native argv must omit --agent: ${JSON.stringify(spawnedArgv)}`)
+  assert.equal(spawnedArgv.includes('--override_user_agent_name'), false, `native argv must omit --override_user_agent_name: ${JSON.stringify(spawnedArgv)}`)
+  assert.deepEqual(inits()[0].clientInfo, { name: 'deepseek-harness', version: expectedPluginVersion })
   await new Promise(r => setTimeout(r, 30))
   assert.ok(infoLogs.some(line => line.includes('engineMode=native')))
 
@@ -579,7 +621,7 @@ test('native mode enforces read-only, workspace-write (paths, relative traversal
 test('live configure({ engineMode }) and idle native frontCwd changes restart ACP slots cleanly without disrupting concurrent sessions', async () => {
   const projectDir = makeTempDir('agy-switch-proj-')
   const canonicalDir1 = realpathSync(projectDir)
-  const { adapter, runtime, argvs, procCwds, prompts } = makeRuntime({ config: { engineMode: 'bridge' } })
+  const { home, adapter, runtime, argvs, inits, procCwds, prompts } = makeRuntime({ config: { engineMode: 'bridge' } })
 
   const req = (id, text, sessionId = 'S-live-switch', cwd = projectDir) => ({
     provider: 'antigravity',
@@ -593,16 +635,23 @@ test('live configure({ engineMode }) and idle native frontCwd changes restart AC
     ],
   })
 
-  // 1. Starts in bridge mode with `--agent dsh-bridge` and isolated workspace cwd.
+  // 1. Starts in bridge mode with `--agent dsh-bridge`, UA override, `antigravity` clientInfo, and isolated workspace cwd.
   await collect(adapter.stream(req('u1', 'hello bridge')))
   assert.equal(argvs().length, 1)
   assert.equal(argvs()[0].includes('--agent'), true)
   assert.equal(argvs()[0][argvs()[0].indexOf('--agent') + 1], 'dsh-bridge')
+  assert.equal(argvs()[0].includes('--override_user_agent_name'), true)
+  assert.deepEqual(inits()[0].clientInfo, { name: 'antigravity', version: '1.5.5' })
   assert.notEqual(prompts()[0].cwd, canonicalDir1)
   assert.deepEqual(prompts()[0].tools, ['read', 'todo_write', 'dsh_await_result', 'dsh_call_tool'])
+  assert.equal(existsSync(join(home, 'config', 'plugins', 'dsh-bridge', 'agents', 'dsh-bridge.md')), true)
 
   // 2. Live switch to native mode stops the bridge AcpProcess cleanly without setting an error,
-  //    and the next turn spawns `agy acp` without `--agent` directly inside canonicalDir1.
+  //    cleans existing `dsh-bridge` state from the isolated home, and spawns `agy acp`
+  //    without `--agent` or `--override_user_agent_name`, identifying as `deepseek-harness`
+  //    directly inside canonicalDir1.
+  mkdirSync(join(home, 'agy', 'plugin_data', 'dsh-bridge'), { recursive: true })
+  writeFileSync(join(home, 'agy', 'plugin_data', 'dsh-bridge', 'state.json'), '{}')
   const statusNative = runtime.configure({ engineMode: 'native' })
   assert.equal(statusNative.engineMode, 'native')
   assert.equal(statusNative.error, undefined)
@@ -611,9 +660,13 @@ test('live configure({ engineMode }) and idle native frontCwd changes restart AC
   await collect(adapter.stream(req('u2', 'hello native')))
   assert.equal(argvs().length, 2, 'switching engineMode spawned a fresh agy acp front')
   assert.equal(argvs()[1].includes('--agent'), false)
+  assert.equal(argvs()[1].includes('--override_user_agent_name'), false)
+  assert.deepEqual(inits()[1].clientInfo, { name: 'deepseek-harness', version: expectedPluginVersion })
   assert.equal(procCwds()[1], canonicalDir1)
   assert.equal(prompts()[1].cwd, canonicalDir1)
   assert.deepEqual(prompts()[1].tools, ['todo_write', 'dsh_await_result', 'dsh_call_tool'])
+  assert.equal(existsSync(join(home, 'config', 'plugins', 'dsh-bridge')), false)
+  assert.equal(existsSync(join(home, 'agy', 'plugin_data', 'dsh-bridge')), false)
 
   // 3. Switching cwd on the sole session resets its session and restarts the idle native front in canonicalDir2.
   const projectDir2 = makeTempDir('agy-switch-proj2-')
@@ -632,13 +685,16 @@ test('live configure({ engineMode }) and idle native frontCwd changes restart AC
   assert.equal(prompts()[3].cwd, canonicalDir3)
   assert.ok(prompts()[3].system.includes(canonicalDir3))
 
-  // 5. Switching back to bridge mode restarts with `--agent dsh-bridge`.
+  // 5. Switching back to bridge mode restarts with `--agent dsh-bridge`, UA override, and `antigravity` clientInfo.
   const statusBridge = runtime.configure({ engineMode: 'bridge' })
   assert.equal(statusBridge.engineMode, 'bridge')
   assert.equal(statusBridge.error, undefined)
   await collect(adapter.stream(req('u4', 'back to bridge')))
   assert.equal(argvs().length, 4)
   assert.equal(argvs()[3].includes('--agent'), true)
+  assert.equal(argvs()[3].includes('--override_user_agent_name'), true)
+  assert.deepEqual(inits()[3].clientInfo, { name: 'antigravity', version: '1.5.5' })
+  assert.equal(existsSync(join(home, 'config', 'plugins', 'dsh-bridge', 'agents', 'dsh-bridge.md')), true)
 })
 
 test('session-index.json resumes native sessions in effectiveCwd via session/load and invalidates on engineMode or cwd change', async () => {
@@ -778,3 +834,83 @@ test('native built-in permission denial that aborts session/prompt with zero tex
   assert.match(textOf(roChunks), /Operation refused by DSH sandbox policy \(read-only\): write_file/)
 })
 
+test('changing engineMode or promptCloak mid-turn ends the in-flight step with TRANSPORT instead of hanging', { timeout: 20_000 }, async () => {
+  const { adapter, runtime } = makeRuntime({ config: { engineMode: 'bridge' } })
+  const reqFor = (sessionId, text) => ({
+    provider: 'antigravity',
+    model: 'gemini-4-argon',
+    sessionId,
+    messages: [dshSysMsg(), user(`u-${sessionId}`, text)],
+  })
+  const waitActiveTurn = async () => {
+    const deadline = Date.now() + 5_000
+    while (runtime.status().activeTurns !== 1) {
+      if (Date.now() >= deadline) throw new Error('timed out waiting for activeTurn === 1')
+      await new Promise(resolve => setTimeout(resolve, 50))
+    }
+  }
+
+  // 1. Toggling promptCloak mid-turn terminates the waiting stream promptly with TRANSPORT.
+  const startedCloak = Date.now()
+  const runCloak = collect(adapter.stream(reqFor('S-midturn-1', 'SLEEP 15000')))
+  await waitActiveTurn()
+  runtime.configure({ promptCloak: false })
+  await assert.rejects(
+    runCloak,
+    error => error?.code === 'TRANSPORT' && /prompt cloaking changed/.test(error.message),
+  )
+  assert.ok(Date.now() - startedCloak < 8_000, 'promptCloak toggle should abort in-flight turn immediately')
+
+  // 2. Switching engineMode mid-turn terminates the waiting stream promptly with TRANSPORT and recovers on the next step.
+  const startedEngine = Date.now()
+  const runEngine = collect(adapter.stream(reqFor('S-midturn-2', 'SLEEP 15000')))
+  await waitActiveTurn()
+  runtime.configure({ engineMode: 'native' })
+  await assert.rejects(
+    runEngine,
+    error => error?.code === 'TRANSPORT' && /engine mode changed/.test(error.message),
+  )
+  assert.ok(Date.now() - startedEngine < 8_000, 'engineMode switch should abort in-flight turn immediately')
+
+  const recovered = await collect(adapter.stream(reqFor('S-midturn-2', 'hello after switch')))
+  assert.equal(finishOf(recovered).reason.kind, 'stop')
+})
+
+test('isolated native account receives real OS homedir and wait_agent guidance while system account omits isolated home notice', async () => {
+  const projectDir = makeTempDir('agy-native-home-')
+  const isolatedAccountHome = makeTempDir('agy-isolated-acc-')
+  const isolated = makeRuntime({
+    config: {
+      engineMode: 'native',
+      promptCloak: false,
+      accounts: [{
+        id: 'pool-acc', displayName: '', home: isolatedAccountHome, enabled: true, env: {},
+        contextWindow: 0, system: false, visibleModels: [], priority: 1, weight: 1,
+      }],
+    },
+  })
+  const isoRes = await collect(isolated.adapter.stream({
+    provider: 'antigravity',
+    model: 'gemini-4-argon',
+    sessionId: 'S-iso-home',
+    messages: [dshSysMsg(), runtimeCtxMsg('rc-iso', { cwd: projectDir, policy: 'danger-full-access' }), user('u1', 'hi')],
+  }))
+  assert.equal(finishOf(isoRes).reason.kind, 'stop')
+  const isoSys = isolated.prompts()[0].system
+  const realHome = homedir()
+  assert.ok(isoSys.includes(`\`${realHome}\``), 'isolated account prompt names real OS home')
+  assert.ok(isoSys.includes(`\`HOME=${realHome}\``), 'isolated account prompt shows HOME override')
+  assert.match(isoSys, /`mcp_dsh_wait_agent`[\s\S]*`mcp_dsh_subagent`/)
+
+  const sysRun = makeRuntime({ config: { engineMode: 'native', promptCloak: false } })
+  const sysRes = await collect(sysRun.adapter.stream({
+    provider: 'antigravity',
+    model: 'gemini-4-argon',
+    sessionId: 'S-sys-home',
+    messages: [dshSysMsg(), runtimeCtxMsg('rc-sys', { cwd: projectDir, policy: 'danger-full-access' }), user('u1', 'hi')],
+  }))
+  assert.equal(finishOf(sysRes).reason.kind, 'stop')
+  const sysPrompt = sysRun.prompts()[0].system
+  assert.doesNotMatch(sysPrompt, /isolated account cache directory/)
+  assert.match(sysPrompt, /`mcp_dsh_wait_agent`[\s\S]*`mcp_dsh_subagent`/)
+})

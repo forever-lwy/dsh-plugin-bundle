@@ -22,6 +22,9 @@ import { AsyncQueue, deferred, type Deferred } from './util.ts'
 
 export { CALL_TOOL_NAME }
 
+/** TokenUsage carrying optional provider-measured output streaming duration in milliseconds. */
+export type TimedTokenUsage = TokenUsage & { decodeMs?: number }
+
 /** Agent-side transport retry notice streamed as message text, e.g. `⚠ API error (attempt 1): …`. */
 const AGENT_RETRY_NOTICE = /^\s*⚠\s*(?:Error:\s*)?API error \(attempt \d+\)/i
 /** Prefix of `AGENT_RETRY_NOTICE` while its opening words arrive across chunks. */
@@ -38,6 +41,8 @@ const NETWORK_ISSUE_HEAD = 'there was a network issue connecting to the server, 
 /** Terminal step error agy streams as message text when upstream rejects the turn for high traffic. */
 const HIGH_TRAFFIC_MESSAGE = 'Our servers are experiencing high traffic right now, please try again in a minute.'
 const HIGH_TRAFFIC_HEAD = 'our servers are experiencing high traffic right now, please try again in a minute'
+/** Terminal 429 overload notice agy 1.5.22+ streams as message text after exhausting its internal retries. */
+const RESOURCE_EXHAUSTED_PREFIX = 'RESOURCE_EXHAUSTED'
 
 /** Classification of a buffered `agent_message_chunk` sequence against agy's status notices. */
 export type AgentNoticeVerdict =
@@ -105,6 +110,16 @@ export function classifyAgentNotice(raw: string, final = false): AgentNoticeVerd
   if (outputLimit === 'drop') return { kind: 'drop' }
   if (outputLimit === 'hold') return final ? { kind: 'emit' } : { kind: 'hold' }
   if (AGENT_RETRY_NOTICE.test(raw)) return { kind: 'drop' }
+  const exhaustedBody = raw.trim().replace(/^⚠\s*(?:Error:\s*)?/i, '')
+  if (raw.includes('⚠') && /^RESOURCE_EXHAUSTED\b/i.test(exhaustedBody)) {
+    // agy's terminal notice after its own retry loop; hold until the line ends.
+    const lineEnded = /\n/.test(raw.slice(raw.search(/RESOURCE_EXHAUSTED/i)))
+    if (!final && !lineEnded) return { kind: 'hold' }
+    return { kind: 'error', code: 'RATE_LIMIT', message: (exhaustedBody.split('\n')[0] ?? exhaustedBody).trim() }
+  }
+  if (!final && raw.includes('⚠') && exhaustedBody.length > 0 && RESOURCE_EXHAUSTED_PREFIX.startsWith(exhaustedBody.toUpperCase())) {
+    return { kind: 'hold' }
+  }
   if (!final && (WARNING_PREFIX.test(raw) || AGENT_RETRY_PREFIX.test(raw.trim()))) {
     return { kind: 'hold' }
   }
@@ -158,6 +173,12 @@ export interface NativePermissionDenial {
   readonly tool: string
   readonly reason: string
   readonly sandboxMode: NativeSandboxMode
+}
+
+/** One MCP tool permission refusal observed during an ACP turn. */
+export interface McpPermissionDenial {
+  readonly tool: string
+  readonly reason: string
 }
 
 /** Maximum in-place continuation prompts sent per turn when `agy` ends a turn right after a native permission denial. */
@@ -226,6 +247,8 @@ export class AcpTurn {
   readonly pendingNativeDenials: NativePermissionDenial[] = []
   /** Most recent native built-in permission denial in this turn, used as visible fallback after continuation cap. */
   lastNativeDenial: NativePermissionDenial | undefined
+  /** Most recent MCP tool permission denial in this turn, so a zero-output abort surfaces PERMISSION_DENIED instead of EMPTY_RESPONSE. */
+  lastMcpDenial: McpPermissionDenial | undefined
   /** The agent ended the prompt. */
   finished = false
   /** A parked call was answered with a still-running notice and the agent has not resumed waiting yet. */
@@ -333,6 +356,15 @@ export class AcpTurn {
   }
 
   /**
+   * Record one refused MCP tool permission request so a subsequent zero-output
+   * `end_turn` surfaces `PERMISSION_DENIED` rather than retrying as `EMPTY_RESPONSE`.
+   * @param denial - the refused MCP tool details.
+   */
+  noteMcpDenial(denial: McpPermissionDenial): void {
+    this.lastMcpDenial = denial
+  }
+
+  /**
    * Register one agent tool call.
    * @param name - DSH tool name.
    * @param args - parsed arguments.
@@ -343,6 +375,7 @@ export class AcpTurn {
     if (held.length > 0 && !this.relaying) this.events.push({ kind: 'text', text: held })
     this.agentFailure = undefined
     this.pendingNativeDenials.length = 0
+    this.lastMcpDenial = undefined
     const call: ParkedCall = {
       id: ToolCallId(`agy_${this.turnTag}_${++this.nextCall}`),
       name,
@@ -414,6 +447,7 @@ export class AcpTurn {
     if (combined.trim().length > 0) {
       this.agentFailure = undefined
       this.pendingNativeDenials.length = 0
+      this.lastMcpDenial = undefined
     }
     if (!this.relaying) this.events.push({ kind: 'text', text: combined })
   }
@@ -443,6 +477,7 @@ export class AcpTurn {
     if (held.trim().length > 0) {
       this.agentFailure = undefined
       this.pendingNativeDenials.length = 0
+      this.lastMcpDenial = undefined
     }
     return this.relaying ? '' : held
   }
@@ -511,7 +546,7 @@ export interface PumpHost {
    * @param options.final - true for the step that ends the ACP turn, the only
    * point where the turn's usage is reconciled against the completed steps.
    */
-  consumeStepUsage?(options: { final: boolean }): Promise<{ usage: NonNullable<AcpPromptResult['usage']>; calls: number } | undefined>
+  consumeStepUsage?(options: { final: boolean }): Promise<{ usage: NonNullable<AcpPromptResult['usage']>; calls: number; decodeMs?: number } | undefined>
   /**
    * Verify SQLite `gen_metadata` on `end_turn` before the answer is delivered.
    * `degrade` discards the held answer and fails the step so the harness
@@ -531,9 +566,10 @@ export interface PumpHost {
  * reported and the total is their sum.
  * @param usage - the agent's step or turn usage.
  * @param calls - model calls executed inside this sample (>= 1).
+ * @param decodeMs - summed provider output streaming time in ms across the sample's model calls.
  * @returns DSH usage.
  */
-export function toTokenUsage(usage: AcpPromptResult['usage'], calls = 1): TokenUsage | undefined {
+export function toTokenUsage(usage: AcpPromptResult['usage'], calls = 1, decodeMs?: number): TimedTokenUsage | undefined {
   if (usage === undefined) return undefined
   const scale = Math.max(1, calls)
   const input = Math.max(0, Math.round((usage.inputTokens ?? 0) / scale))
@@ -549,6 +585,7 @@ export function toTokenUsage(usage: AcpPromptResult['usage'], calls = 1): TokenU
     ...usage.cachedReadTokens !== undefined || cacheRead > 0 ? { cacheReadTokens: cacheRead } : {},
     ...cacheWrite > 0 ? { cacheWriteTokens: cacheWrite } : {},
     ...reasoning !== undefined && reasoning > 0 ? { reasoningTokens: reasoning } : {},
+    ...decodeMs !== undefined && Number.isFinite(decodeMs) && decodeMs > 0 ? { decodeMs: Math.round(decodeMs) } : {},
     totalTokens: input + cacheRead + cacheWrite + output,
   }
 }
@@ -650,7 +687,7 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
         }
         const stepSample = await host.consumeStepUsage?.({ final: false })
         if (stepSample !== undefined) {
-          const usage = toTokenUsage(stepSample.usage, stepSample.calls)
+          const usage = toTokenUsage(stepSample.usage, stepSample.calls, stepSample.decodeMs)
           if (usage !== undefined) yield { type: 'usage', usage }
         }
         turn.toolSteps++
@@ -712,9 +749,9 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
         const calls = turn.toolSteps + turn.continuations + turn.permissionContinuations + 1
         host.recordUsage(event.result.usage, calls)
         const finalSample = await host.consumeStepUsage?.({ final: true })
-        let usage: TokenUsage | undefined
+        let usage: TimedTokenUsage | undefined
         if (finalSample !== undefined) {
-          usage = toTokenUsage(finalSample.usage, finalSample.calls)
+          usage = toTokenUsage(finalSample.usage, finalSample.calls, finalSample.decodeMs)
         } else if (turn.emittedCalls > 0 && event.result.usage !== undefined) {
           const total = event.result.usage
           const remInput = Math.max(0, (total.inputTokens ?? 0) - turn.emittedRaw.inputTokens)
@@ -736,6 +773,13 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
           usage = toTokenUsage(event.result.usage, calls)
         }
         if (usage !== undefined) yield { type: 'usage', usage }
+        if (stop === 'end_turn' && !turn.produced && turn.lastMcpDenial !== undefined) {
+          const d = turn.lastMcpDenial
+          throw new LlmError(
+            labeled('PERMISSION_DENIED', `Antigravity MCP tool call refused (${d.tool}: ${d.reason})`),
+            'PERMISSION_DENIED',
+          )
+        }
         if (stop === 'end_turn' && !turn.produced) {
           throw new LlmError(labeled('EMPTY_RESPONSE', 'Antigravity ended the turn without visible output'), 'EMPTY_RESPONSE')
         }

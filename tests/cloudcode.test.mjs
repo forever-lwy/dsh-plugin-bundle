@@ -15,7 +15,13 @@ import {
   parseStoredOAuthCredential,
   readAccountOAuthCredential,
 } from '../lib/cloudcode.js'
+import { PassThrough } from 'node:stream'
 import { groupForModel } from '../lib/quota.js'
+import { AcpProcess } from '../lib/acp-process.js'
+import { apply as applyAntigravity } from '../lib/index.js'
+import { McpBridge } from '../lib/mcp-bridge.js'
+import { RunFingerprintCache } from '../lib/run-fingerprint.js'
+import { slotDeniesModel, slotDisablesModel } from '../lib/slots.js'
 
 test('normalizeSubscriptionTier and parseLoadCodeAssist prioritize paidTier and never guess PRO from unknown strings', () => {
   assert.equal(normalizeSubscriptionTier('g1-ultra-tier'), 'ULTRA')
@@ -367,4 +373,282 @@ test('parseStoredOAuthCredential unwraps go-keyring-base64 with a nested token, 
   )
   assert.ok(stored)
   assert.equal(stored.accessToken, 'file-tok')
+})
+
+test('RunFingerprintCache invalidates binary digest on file update and never caches missing binaries', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-fp-'))
+  const binPath = join(root, 'agy')
+  const cache = new RunFingerprintCache()
+
+  assert.equal(await cache.binaryDigest(binPath), undefined)
+  writeFileSync(binPath, 'build-v1')
+  const first = await cache.binaryDigest(binPath)
+  assert.match(first ?? '', /^[0-9a-f]{12}$/)
+
+  writeFileSync(binPath, 'build-v2-updated-payload')
+  const second = await cache.binaryDigest(binPath)
+  assert.match(second ?? '', /^[0-9a-f]{12}$/)
+  assert.notEqual(second, first)
+  assert.match(cache.pluginDigest(), /^[0-9a-f]{12}$/)
+})
+
+test('inspectCloudCodeAccount isolates unhealthy host state per unhealthyHosts map instance', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-cc-iso-'))
+  const appDir = join(root, 'agy')
+  mkdirSync(appDir, { recursive: true })
+  writeFileSync(join(appDir, 'antigravity-oauth-token'), JSON.stringify({ access_token: 'iso-tok' }))
+  const layout = {
+    id: 'acc-iso',
+    label: '',
+    root,
+    declaredHome: '',
+    homeDir: join(root, 'home'),
+    geminiDir: root,
+    appDir,
+    workspace: join(root, 'ws'),
+    logFile: join(root, 'acp.log'),
+    env: {},
+    contextWindow: 0,
+    visibleModels: [],
+    enabled: true,
+    system: false,
+  }
+  const mapA = new Map()
+  await inspectCloudCodeAccount({
+    layout,
+    platform: 'linux',
+    unhealthyHosts: mapA,
+    runCommand: async () => ({ code: 1, stdout: '', stderr: '' }),
+    transport: async (url) => {
+      if (url.startsWith('https://daily-cloudcode-pa.googleapis.com')) return { status: 503, body: 'down' }
+      if (url.endsWith(':loadCodeAssist')) return { status: 200, body: { cloudaicompanionProject: 'p1' } }
+      return { status: 200, body: { groups: [], models: {} } }
+    },
+  })
+  assert.equal(mapA.has('https://daily-cloudcode-pa.googleapis.com'), true)
+
+  const seenFirstHostB = []
+  const mapB = new Map()
+  await inspectCloudCodeAccount({
+    layout,
+    platform: 'linux',
+    unhealthyHosts: mapB,
+    runCommand: async () => ({ code: 1, stdout: '', stderr: '' }),
+    transport: async (url) => {
+      seenFirstHostB.push(url)
+      if (url.endsWith(':loadCodeAssist')) return { status: 200, body: { cloudaicompanionProject: 'p1' } }
+      return { status: 200, body: { groups: [], models: {} } }
+    },
+  })
+  assert.ok(seenFirstHostB[0].startsWith('https://daily-cloudcode-pa.googleapis.com'))
+})
+
+test('McpBridge deduplicates concurrent start() calls and prevents resurrection after close()', async () => {
+  const bridge = new McpBridge({ listTools: () => [], callTool: async () => ({ content: [] }) }, { keepAliveMs: 5_000 })
+  await Promise.all([bridge.start(), bridge.start(), bridge.start()])
+  assert.equal(bridge.listening, true)
+  const firstUrl = bridge.url
+  await bridge.start()
+  assert.equal(bridge.url, firstUrl)
+  await bridge.close()
+  assert.equal(bridge.listening, false)
+  await assert.rejects(() => bridge.start(), /closed/)
+
+  // Closing mid-start never leaves a bound listener behind.
+  const racingBridge = new McpBridge({ listTools: () => [], callTool: async () => ({ content: [] }) }, { keepAliveMs: 5_000 })
+  const pendingStart = racingBridge.start()
+  await racingBridge.close()
+  await assert.rejects(() => pendingStart, /closed/)
+  assert.equal(racingBridge.listening, false)
+})
+
+test('AcpProcess.stop() awaits child exit and apply() withdraws adapter and remote before runtime disposal', async () => {
+  const stdin = new PassThrough()
+  const stdout = new PassThrough()
+  let releaseChildExit
+  let childExited = false
+  const exited = new Promise((resolve) => {
+    releaseChildExit = () => {
+      childExited = true
+      resolve({ code: 0, signal: null })
+    }
+  })
+
+  stdin.on('data', (chunk) => {
+    const line = chunk.toString('utf8').trim()
+    if (!line) return
+    const msg = JSON.parse(line)
+    if (msg.method === 'initialize') {
+      stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })}\n`)
+    }
+  })
+
+  const proc = new AcpProcess({
+    argv: ['fake-agy', 'acp'],
+    cwd: tmpdir(),
+    spawn: () => ({
+      stdin,
+      stdout,
+      exited,
+      terminate() {
+        setTimeout(() => releaseChildExit(), 35)
+      },
+      stderrTail: () => '',
+    }),
+    clientName: 'dsh-test',
+    clientVersion: '1.0.0',
+  })
+  await proc.start(5_000)
+  const stopPromise = proc.stop(2_000)
+  assert.equal(childExited, false, 'stop() must remain pending until the child exits')
+  await stopPromise
+  assert.equal(childExited, true)
+
+  const order = []
+  const disposers = []
+  const ctx = {
+    fiber: {},
+    logger: { info() {}, warn() {} },
+    emit() {},
+    get(key) {
+      if (key === 'subprocess') {
+        return {
+          spawn: () => ({
+            stdin: new PassThrough(),
+            stdout: new PassThrough(),
+            done: Promise.resolve({ exitCode: 0, signal: null }),
+            terminate() {},
+            collected: {},
+          }),
+        }
+      }
+      return undefined
+    },
+    llm: {
+      registerConfigurableProviders: () => () => order.push('offConfigurable'),
+      registerAdapter: () => () => order.push('offAdapter'),
+    },
+    plugin: () => ({
+      dispose: async () => {
+        order.push('offRemote')
+      },
+    }),
+    inject() {},
+    effect(fn) {
+      const iter = fn()
+      for (const d of iter) disposers.push(d)
+    },
+  }
+  applyAntigravity(ctx, {
+    provider: 'antigravity',
+    displayName: 'Antigravity',
+    command: 'agy',
+    home: mkdtempSync(join(tmpdir(), 'agy-apply-')),
+    patchScript: '',
+    autoPatch: false,
+    warmup: false,
+    maxLiveSessions: 4,
+    idleTimeoutMs: 60_000,
+    relayAfterMs: 5_000,
+    contextWindow: 0,
+    defaultEffort: 'high',
+    longDecodeContinuations: 0,
+    degradeAction: 'reanswer_truncated',
+    engineMode: 'bridge',
+    visibleModels: [],
+    modelDisplayNames: {},
+    accounts: [],
+    configVersion: 2,
+  })
+  for (const d of disposers.reverse()) {
+    await d()
+  }
+  assert.deepEqual(order, ['offAdapter', 'offConfigurable', 'offRemote'])
+})
+
+test('2026-12-02 Cloud Code lineup handles Hydrogen/Neon xhigh, tiered/sonar filtering, disabled Neon/Carbon/5.5, and skips synthetic Argon', () => {
+  const summaryGroups = [
+    {
+      displayName: 'Gemini Models',
+      description: 'Models within this group: Gemini 4 Hydrogen',
+      buckets: [
+        { id: 'gemini-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remainingFraction: 0.93, resetTime: '2026-12-09T14:16:46Z' },
+        { id: 'gemini-5h', name: 'Five Hour Limit Remaining', window: '5h', remainingFraction: 0.84, resetTime: '2026-12-02T19:16:46Z' },
+      ],
+    },
+  ]
+  const proFetchAvailable = {
+    agentModelSorts: [{
+      displayName: 'Recommended',
+      groups: [{
+        modelIds: [
+          'gemini-4-hydrogen-high',
+          'gemini-4-hydrogen-xhigh',
+          'gemini-4-hydrogen-medium',
+          'gemini-4-hydrogen-low',
+          'gemini-4-carbon-disabled',
+          'gemini-4-neon-disabled',
+          'claude-opus-5-5-disabled',
+          'claude-sonnet-5-5-disabled',
+        ],
+      }],
+    }],
+    models: {
+      'gemini-4-hydrogen-tiered-high': { displayName: 'Gemini 4 Hydrogen (High)', maxTokens: 1048576 },
+      'gemini-4-hydrogen-tiered-xhigh': { displayName: 'Gemini 4 Hydrogen (XHigh)', maxTokens: 1048576 },
+      'gemini-4-hydrogen-sonar': { maxTokens: 1048576 },
+      'gemini-4-hydrogen-low': { displayName: 'Gemini 4 Hydrogen (Low)', maxTokens: 1048576 },
+      'gemini-4-hydrogen-medium': { displayName: 'Gemini 4 Hydrogen (Medium)', maxTokens: 1048576 },
+      'gemini-4-hydrogen-high': { displayName: 'Gemini 4 Hydrogen (High)', maxTokens: 1048576 },
+      'gemini-4-hydrogen-xhigh': { displayName: 'Gemini 4 Hydrogen (XHigh)', maxTokens: 1048576 },
+      'gemini-4-carbon-disabled': { displayName: 'Gemini 4 Carbon', disabled: true, maxTokens: 1048576 },
+      'gemini-4-neon-disabled': { displayName: 'Gemini 4 Neon', disabled: true, maxTokens: 1048576 },
+      'claude-opus-5-5-disabled': { displayName: 'Claude Opus 5.5', disabled: true, maxTokens: 1000000 },
+      'claude-sonnet-5-5-disabled': { displayName: 'Claude Sonnet 5.5', disabled: true, maxTokens: 1000000 },
+    },
+  }
+  const proDerived = deriveAccountModels(proFetchAvailable, summaryGroups, 'PRO')
+  assert.deepEqual(proDerived.models.map(m => m.id), ['gemini-4-hydrogen'])
+  assert.deepEqual(proDerived.effortsByModel['gemini-4-hydrogen'], ['low', 'medium', 'high', 'xhigh'])
+  assert.deepEqual(proDerived.disabledModels, ['gemini-4-carbon', 'gemini-4-neon', 'claude-opus-5-5', 'claude-sonnet-5-5'])
+  const proSlot = { disabledModels: proDerived.disabledModels, availableModels: proDerived.models }
+  assert.equal(slotDisablesModel(proSlot, 'gemini-4-neon'), true)
+  assert.equal(slotDeniesModel(proSlot, 'gemini-4-neon'), true)
+  assert.equal(slotDeniesModel(proSlot, 'gemini-4-carbon'), true)
+  assert.equal(slotDeniesModel(proSlot, 'claude-opus-5-5'), true)
+  assert.equal(slotDeniesModel(proSlot, 'claude-sonnet-5-5'), true)
+  assert.equal(slotDeniesModel(proSlot, 'gemini-4-hydrogen'), false)
+
+  const ultraFetchAvailable = {
+    agentModelSorts: [{
+      groups: [{
+        modelIds: [
+          'gemini-4-hydrogen-xhigh', 'gemini-4-hydrogen-high', 'gemini-4-hydrogen-medium', 'gemini-4-hydrogen-low',
+          'gemini-4-neon-xhigh', 'gemini-4-neon-high', 'gemini-4-neon-medium', 'gemini-4-neon-low',
+          'claude-opus-5-5-max', 'claude-opus-5-5-high', 'claude-opus-5-5-medium', 'claude-opus-5-5-low',
+        ],
+      }],
+    }],
+    models: {
+      'gemini-4-hydrogen-low': { displayName: 'Gemini 4 Hydrogen (Low)', maxTokens: 1048576 },
+      'gemini-4-hydrogen-medium': { displayName: 'Gemini 4 Hydrogen (Medium)', maxTokens: 1048576 },
+      'gemini-4-hydrogen-high': { displayName: 'Gemini 4 Hydrogen (High)', maxTokens: 1048576 },
+      'gemini-4-hydrogen-xhigh': { displayName: 'Gemini 4 Hydrogen (XHigh)', maxTokens: 1048576 },
+      'gemini-4-neon-low': { displayName: 'Gemini 4 Neon (Low)', maxTokens: 1048576 },
+      'gemini-4-neon-medium': { displayName: 'Gemini 4 Neon (Medium)', maxTokens: 1048576 },
+      'gemini-4-neon-high': { displayName: 'Gemini 4 Neon (High)', maxTokens: 1048576 },
+      'gemini-4-neon-xhigh': { displayName: 'Gemini 4 Neon (XHigh)', maxTokens: 1048576 },
+      'claude-opus-5-5-low': { displayName: 'Claude Opus 5.5 (Low)', maxTokens: 1000000 },
+      'claude-opus-5-5-medium': { displayName: 'Claude Opus 5.5 (Medium)', maxTokens: 1000000 },
+      'claude-opus-5-5-high': { displayName: 'Claude Opus 5.5 (High)', maxTokens: 1000000 },
+      'claude-opus-5-5-max': { displayName: 'Claude Opus 5.5 (Max)', maxTokens: 1000000 },
+    },
+  }
+  const ultraDerived = deriveAccountModels(ultraFetchAvailable, summaryGroups, 'ULTRA')
+  assert.deepEqual(ultraDerived.models.map(m => m.id), ['gemini-4-hydrogen', 'gemini-4-neon', 'claude-opus-5-5'])
+  assert.deepEqual(ultraDerived.effortsByModel['gemini-4-hydrogen'], ['low', 'medium', 'high', 'xhigh'])
+  assert.deepEqual(ultraDerived.effortsByModel['gemini-4-neon'], ['low', 'medium', 'high', 'xhigh'])
+  assert.deepEqual(ultraDerived.effortsByModel['claude-opus-5-5'], ['low', 'medium', 'high', 'max'])
+  const ultraGroups = normalizeCloudCodeQuotaGroups(summaryGroups, ultraDerived.models, ultraDerived.rawModels, 'ULTRA', ultraDerived.argonEligible)
+  assert.equal(ultraGroups.groups[0].name, 'Gemini 4 Hydrogen / Neon')
 })

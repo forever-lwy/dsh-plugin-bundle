@@ -108,7 +108,7 @@ function makeAccount(id, { withToken = true } = {}) {
   }
 }
 
-function makeRuntime({ accounts = [], verifyAccounts = [], cloudCodeTransport } = {}) {
+function makeRuntime({ accounts = [], verifyAccounts = [], cloudCodeTransport, quotaSource = 'cloudcode' } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'agy-verify-runtime-'))
   const verifyHomes = new Set(verifyAccounts.map(entry => entry.homeDir))
   const warnings = []
@@ -117,7 +117,7 @@ function makeRuntime({ accounts = [], verifyAccounts = [], cloudCodeTransport } 
     accounts: accounts.map(entry => entry.profile),
     contextWindow: 0, defaultEffort: 'high', autoPatch: false, patchScript: join(home, 'missing.py'),
     maxLiveSessions: 16, idleSessionTtlMs: 600_000, parkSettleMs: 80, keepAliveMs: 1_000,
-    longDecodeContinuations: 3, warmup: false, quotaTtlMs: 60_000,
+    longDecodeContinuations: 3, warmup: false, quotaTtlMs: 60_000, quotaSource,
   }
   const runtime = new AntigravityRuntime({
     config,
@@ -216,14 +216,14 @@ test('QuotaReader reports verification demand instead of falling back to agy /us
   let agyRan = false
   const run = async () => { agyRan = true; return { code: 0, stdout: '{}', stderr: '' } }
   const layout = accountLayout()
-  const pending = new QuotaReader(() => '/usr/bin/agy', run, 60_000, transport(true))
+  const pending = new QuotaReader(() => '/usr/bin/agy', run, 60_000, transport(true), () => 'cloudcode')
   const snapshot = await withPlatform('linux', () => pending.readFor('acc-1', {}, true, layout))
   assert.equal(snapshot.status, 'error')
   assert.equal(snapshot.verificationRequired, true)
   assert.equal(snapshot.verificationUrl, VERIFY_URL)
   assert.equal(agyRan, false)
 
-  const fine = new QuotaReader(() => '/usr/bin/agy', run, 60_000, transport(false))
+  const fine = new QuotaReader(() => '/usr/bin/agy', run, 60_000, transport(false), () => 'cloudcode')
   const ok = await withPlatform('linux', () => fine.readFor('acc-1', {}, true, layout))
   assert.equal(ok.status, 'ok')
   assert.equal(ok.verificationRequired, undefined)
@@ -367,6 +367,114 @@ test('single-account runtime throws AUTH when verification is required and auto-
   assert.equal(recovered.at(-1).reason.kind, 'stop')
   assert.equal(prompts(a).length, 2)
   assert.equal(runtime.accounts().find(row => row.id === 'solo')?.verificationRequired, undefined)
+})
+
+test('runtime defaults quotaSource to cli (agy /usage only) and live-switches to cloudcode and back', async () => {
+  const acc = makeAccount('cli-acc')
+  const home = mkdtempSync(join(tmpdir(), 'agy-quota-source-'))
+  let cloudCodeCalls = 0
+  let usageCliCalls = 0
+  const cliUsagePayload = JSON.stringify({
+    command: {
+      data: {
+        groups: [{
+          name: 'Gemini Models',
+          description: 'Gemini quota',
+          buckets: [{
+            id: 'gemini-weekly',
+            name: 'Weekly',
+            window: 'weekly',
+            remaining_fraction: 0.93,
+            reset_time: '2026-12-09T14:16:46Z',
+          }],
+        }],
+      },
+    },
+  })
+  const runtime = new AntigravityRuntime({
+    config: {
+      provider: 'antigravity', displayName: 'Antigravity', command: fake, home,
+      accounts: [acc.profile],
+      contextWindow: 0, defaultEffort: 'high', autoPatch: false, patchScript: join(home, 'missing.py'),
+      maxLiveSessions: 16, idleSessionTtlMs: 600_000, parkSettleMs: 80, keepAliveMs: 1_000,
+      longDecodeContinuations: 3, warmup: false, quotaTtlMs: 60_000,
+    },
+    spawnAcp: () => { throw new Error('unexpected ACP spawn') },
+    runCommand: async (argv) => {
+      if (argv.includes('--version')) return { code: 0, stdout: 'fake-agy 1.5.5', stderr: '' }
+      if (argv.includes('find-generic-password')) return { code: 1, stdout: '', stderr: 'not found' }
+      if (argv.includes('/usage')) {
+        usageCliCalls += 1
+        return { code: 0, stdout: cliUsagePayload, stderr: '' }
+      }
+      return { code: 0, stdout: '{}', stderr: '' }
+    },
+    readImage: async () => ({ data: 'aW1n', mimeType: 'image/png' }),
+    canReadImages: () => true,
+    log: { info: () => undefined, warn: () => undefined },
+    onModelsChanged: () => undefined,
+    cloudCodeTransport: async (url) => {
+      cloudCodeCalls += 1
+      if (url.endsWith(':loadCodeAssist')) {
+        return { status: 200, body: { cloudaicompanionProject: 'proj-1', paidTier: { id: 'g1-pro-tier', name: 'Google AI Pro' } } }
+      }
+      if (url.endsWith(':retrieveUserQuotaSummary')) {
+        return {
+          status: 200,
+          body: {
+            groups: [{
+              displayName: 'Gemini Models',
+              buckets: [{ id: 'gemini-weekly', name: 'Weekly', window: 'weekly', remainingFraction: 0.91, resetTime: '2026-12-09T14:16:46Z' }],
+            }],
+          },
+        }
+      }
+      if (url.endsWith(':fetchAvailableModels')) return { status: 200, body: { models: {} } }
+      throw new Error(`unexpected ${url}`)
+    },
+  })
+  runtimes.push(runtime)
+
+  assert.equal(runtime.status().quotaSource, 'cli')
+  await runtime.refreshAccountEmails({ force: true })
+  assert.equal(cloudCodeCalls, 0, 'refreshAccountEmails never hits Cloud Code in default cli mode')
+  assert.equal(usageCliCalls, 0, 'refreshAccountEmails does not spawn agy /usage in cli mode')
+
+  const cliSnap = await runtime.quotaFor('cli-acc', true)
+  assert.equal(cliSnap.status, 'ok')
+  assert.equal(cliSnap.subscriptionTier, undefined)
+  assert.equal(cliSnap.subscriptionName, undefined)
+  assert.equal(cliSnap.groups[0].buckets[0].remainingFraction, 0.93)
+  assert.equal(cloudCodeCalls, 0)
+  assert.equal(usageCliCalls, 1)
+
+  const ccStatus = runtime.configure({ quotaSource: 'cloudcode' })
+  assert.equal(ccStatus.quotaSource, 'cloudcode')
+  const ccSnap = await runtime.quotaFor('cli-acc', true)
+  assert.equal(ccSnap.status, 'ok')
+  assert.equal(ccSnap.subscriptionTier, 'PRO')
+  assert.equal(ccSnap.subscriptionName, 'Google AI Pro')
+  assert.equal(ccSnap.groups[0].buckets[0].remainingFraction, 0.91)
+  assert.ok(cloudCodeCalls >= 3)
+  assert.equal(usageCliCalls, 1)
+  const ccRow = runtime.accounts().find(row => row.id === 'cli-acc')
+  assert.equal(ccRow?.subscriptionTier, 'PRO')
+  assert.equal(ccRow?.subscriptionName, 'Google AI Pro')
+
+  const cloudCallsBeforeSwitchBack = cloudCodeCalls
+  const backStatus = runtime.configure({ quotaSource: 'cli' })
+  assert.equal(backStatus.quotaSource, 'cli')
+  const backRow = runtime.accounts().find(row => row.id === 'cli-acc')
+  assert.equal(backRow?.subscriptionTier, undefined)
+  assert.equal(backRow?.subscriptionName, undefined)
+
+  const cliSnap2 = await runtime.quotaFor('cli-acc', true)
+  assert.equal(cliSnap2.status, 'ok')
+  assert.equal(cliSnap2.subscriptionTier, undefined)
+  assert.equal(cliSnap2.subscriptionName, undefined)
+  assert.equal(cliSnap2.groups[0].buckets[0].remainingFraction, 0.93)
+  assert.equal(cloudCodeCalls, cloudCallsBeforeSwitchBack, 'switching back to cli stops touching Cloud Code')
+  assert.equal(usageCliCalls, 2)
 })
 
 async function withPlatform(platform, fn) {

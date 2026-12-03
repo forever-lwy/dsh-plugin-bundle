@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url'
 import type { RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { AcpPermissionOutcome, AcpPermissionRequest, AcpSessionUpdate, AcpToolCallMeta, AcpToolLocation } from './acp-process.ts'
 import type { EngineMode } from './config.ts'
-import { AWAIT_TOOL_NAME, CALL_TOOL_NAME, type NativePermissionDenial } from './conversation.ts'
+import { AWAIT_TOOL_NAME, CALL_TOOL_NAME, type McpPermissionDenial, type NativePermissionDenial } from './conversation.ts'
 import { AGENT_TOOL_PREFIX, cloakProse, MCP_SERVER_NAME, type NativeSandboxMode } from './history.ts'
 import type { BridgeContent, BridgeTool } from './mcp-bridge.ts'
 import { digest } from './util.ts'
@@ -390,6 +390,7 @@ export function answerPermission(
     hasHandshake(tenantKey: string): boolean
     warn(message: string): void
     onNativeBuiltinRejected?(denial: NativePermissionDenial): void
+    onMcpRejected?(denial: McpPermissionDenial): void
   },
 ): AcpPermissionOutcome {
   const pick = (kind: string): AcpPermissionOutcome | undefined => {
@@ -400,12 +401,18 @@ export function answerPermission(
     port.warn(`antigravity-acp: refused permission request (${reason}): ${request.toolCall?.title ?? 'unknown'}`)
     return pick('reject_once') ?? { outcome: 'cancelled' }
   }
-  if (state.sessionId === undefined || request.sessionId !== state.sessionId) return reject('session mismatch')
+  const rejectMcp = (reason: string): AcpPermissionOutcome => {
+    const reportedName = request.toolCall?.toolCallId ? state.reportedToolCalls.get(request.toolCall.toolCallId)?.name : undefined
+    const label = nonEmpty(request.toolCall?.name) ?? nonEmpty(reportedName) ?? nonEmpty(request.toolCall?.title) ?? 'unknown'
+    port.onMcpRejected?.({ tool: label, reason })
+    return reject(reason)
+  }
+  if (state.sessionId === undefined || request.sessionId !== state.sessionId) return rejectMcp('session mismatch')
   const tenantKey = state.tenantKey
-  if (tenantKey === undefined) return reject('no MCP bridge is mounted for this session')
-  if (!state.turnLive) return reject('no live turn')
+  if (tenantKey === undefined) return rejectMcp('no MCP bridge is mounted for this session')
+  if (!state.turnLive) return rejectMcp('no live turn')
   const toolCallId = request.toolCall?.toolCallId
-  if (typeof toolCallId !== 'string' || toolCallId.length === 0) return reject('missing toolCallId')
+  if (typeof toolCallId !== 'string' || toolCallId.length === 0) return rejectMcp('missing toolCallId')
   const reported = state.reportedToolCalls.get(toolCallId)
   const claimed = extractMcpIdentity(request.toolCall)
   const engineMode = state.engineMode ?? 'bridge'
@@ -427,29 +434,29 @@ export function answerPermission(
   }
   if (reported === undefined) {
     if (claimed.conflict === true || claimed.serverName !== undefined || claimed.toolName !== undefined) {
-      return reject(`tool call ${toolCallId} was never reported by the agent`)
+      return rejectMcp(`tool call ${toolCallId} was never reported by the agent`)
     }
     if (claimed.name === undefined && request.toolCall?.kind === 'other' && isEmptyInput(request.toolCall.rawInput)) {
       if (!port.hasHandshake(tenantKey)) {
-        return reject('identity-less probe without a completed MCP handshake')
+        return rejectMcp('identity-less probe without a completed MCP handshake')
       }
       return pick('allow_once') ?? { outcome: 'cancelled' }
     }
-    return reject('missing structured tool metadata')
+    return rejectMcp('missing structured tool metadata')
   }
   if (reported.conflict === true) {
-    return reject(`reported identity of tool call ${toolCallId} conflicts across agent updates`)
+    return rejectMcp(`reported identity of tool call ${toolCallId} conflicts across agent updates`)
   }
   if (claimed.conflict === true) {
-    return reject(`permission request for tool call ${toolCallId} carries conflicting MCP metadata`)
+    return rejectMcp(`permission request for tool call ${toolCallId} carries conflicting MCP metadata`)
   }
-  if (claimed.serverName !== undefined && claimed.serverName !== reported.serverName) return reject('MCP server name conflict')
-  if (claimed.toolName !== undefined && claimed.toolName !== reported.toolName) return reject('tool name conflict')
-  if (claimed.name !== undefined && reported.name !== undefined && claimed.name !== reported.name) return reject('tool name conflict')
-  if (reported.serverName !== MCP_SERVER_NAME) return reject(`unknown MCP server ${reported.serverName ?? '(none)'}`)
+  if (claimed.serverName !== undefined && claimed.serverName !== reported.serverName) return rejectMcp('MCP server name conflict')
+  if (claimed.toolName !== undefined && claimed.toolName !== reported.toolName) return rejectMcp('tool name conflict')
+  if (claimed.name !== undefined && reported.name !== undefined && claimed.name !== reported.name) return rejectMcp('tool name conflict')
+  if (reported.serverName !== MCP_SERVER_NAME) return rejectMcp(`unknown MCP server ${reported.serverName ?? '(none)'}`)
   const allowedTools = new Set([...state.advertisedToolNames, AWAIT_TOOL_NAME, CALL_TOOL_NAME])
   if (reported.toolName === undefined || !allowedTools.has(reported.toolName)) {
-    return reject(`tool is not offered to this session: ${reported.toolName ?? '(none)'}`)
+    return rejectMcp(`tool is not offered to this session: ${reported.toolName ?? '(none)'}`)
   }
   return pick('allow_once') ?? { outcome: 'cancelled' }
 }
@@ -576,13 +583,6 @@ export function resolveActiveToolSchemas(
   return [...active.values()]
 }
 
-/**
- * Turn active tool schemas into the compacted descriptors advertised on the bridge.
- * The `read` descriptor also states the per-call MCP result ceiling, so the agent
- * pages large files instead of expecting one call to return them whole.
- * @param tools - active tool schemas.
- * @returns bridge descriptors, defaults expanded to an object schema.
- */
 function cloakSchemaDescriptions(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(item => cloakSchemaDescriptions(item))
   if (value === null || typeof value !== 'object') return value
@@ -593,15 +593,23 @@ function cloakSchemaDescriptions(value: unknown): unknown {
   return out
 }
 
-export function toBridgeTools(tools: readonly ToolSchema[] | undefined): BridgeTool[] {
+/**
+ * Turn active tool schemas into the compacted descriptors advertised on the bridge.
+ * The `read` descriptor also states the per-call MCP result ceiling, so the agent
+ * pages large files instead of expecting one call to return them whole.
+ * @param tools - active tool schemas.
+ * @param cloak - whether to insert zero-width spaces into tool and parameter descriptions.
+ * @returns bridge descriptors, defaults expanded to an object schema.
+ */
+export function toBridgeTools(tools: readonly ToolSchema[] | undefined, cloak = false): BridgeTool[] {
   return (tools ?? []).filter(t => t.deferLoading !== true).map((t) => {
     const parameters = t.parameters.type === undefined ? { type: 'object', ...t.parameters } : t.parameters
     const tool: BridgeTool = {
       name: t.name,
-      description: cloakProse(t.description),
-      inputSchema: cloakSchemaDescriptions(parameters) as Record<string, unknown>,
+      description: cloak ? cloakProse(t.description) : t.description,
+      inputSchema: (cloak ? cloakSchemaDescriptions(parameters) : parameters) as Record<string, unknown>,
     }
-    return t.name === 'read' ? withReadPagingNote(tool) : compactBridgeTool(tool)
+    return t.name === 'read' ? withReadPagingNote(tool, cloak) : compactBridgeTool(tool)
   })
 }
 
@@ -616,10 +624,10 @@ const HEAD_SHARE = 0.7
 /** Widest number any notice renders, used to reserve notice bytes before the real counts are known. */
 const NOTICE_NUMBER_RESERVE = 9_999_999_999
 
-function withReadPagingNote(tool: BridgeTool): BridgeTool {
+function withReadPagingNote(tool: BridgeTool, cloak = false): BridgeTool {
   const withNote = (description: string): string => {
     const trimmed = description.trimEnd()
-    const note = cloakProse(READ_PAGING_NOTE)
+    const note = cloak ? cloakProse(READ_PAGING_NOTE) : READ_PAGING_NOTE
     return trimmed.length > 0 ? `${trimmed} ${note}` : note
   }
   const compacted = compactBridgeTool({ ...tool, description: withNote(tool.description) })

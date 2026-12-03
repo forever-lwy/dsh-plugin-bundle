@@ -108,12 +108,24 @@ if (tsc.status !== 0) process.exit(tsc.status ?? 1)
 // defines a factory (`createModelSelection`), so concatenation keeps it out of
 // any runtime require path while letting every ACP provider ship the same
 // selection UI verbatim instead of drifting copies.
-const modelSelectionSource = join(root, 'src', 'model-selection.js')
-const clientComposed = existsSync(modelSelectionSource)
-  ? `${readFileSync(modelSelectionSource, 'utf8')}\n${readFileSync(join(root, 'src', 'client.js'), 'utf8')}`
-  : readFileSync(join(root, 'src', 'client.js'), 'utf8')
-writeFileSync(join(root, 'lib', 'client.js'), `;(() => {\n${clientComposed}\n})();\n`)
+function composeClientBundle() {
+  const modelSelectionSource = join(root, 'src', 'model-selection.js')
+  const clientComposed = existsSync(modelSelectionSource)
+    ? `${readFileSync(modelSelectionSource, 'utf8')}\n${readFileSync(join(root, 'src', 'client.js'), 'utf8')}`
+    : readFileSync(join(root, 'src', 'client.js'), 'utf8')
+  return `;(() => {\n${clientComposed}\n})();\n`
+}
+
+const clientTarget = join(root, 'lib', 'client.js')
+writeFileSync(clientTarget, composeClientBundle())
 console.log('dsh-llm-antigravity-acp: built lib/')
+// Gate: the browser bundle on disk must equal what this package's composition
+// rule produces from `src/`, so a stale or hand-edited lib/client.js fails loud.
+if (readFileSync(clientTarget, 'utf8') !== composeClientBundle()) {
+  console.error(`gate: ${relative(root, clientTarget)} does not match the build composition rule`)
+  process.exit(1)
+}
+console.log('gate: ok')
 
 function isLink(path) {
   try { return lstatSync(path).isSymbolicLink() } catch { return false }

@@ -1,9 +1,9 @@
 /**
  * Route health of one conversation: the shadow-degradation fingerprint that
- * decides whether a degraded Gemini 4 flagship (Argon or Carbon) answer is refused and re-asked, the per-turn
- * marks it accumulates, and the numbers the quota pill reads. Everything lives
- * in one object so a reset is a single replacement instead of a field-by-field
- * sweep.
+ * decides whether a degraded Gemini 4 flagship (Hydrogen, Neon, Carbon, or Argon)
+ * answer is refused and re-asked, the per-turn marks it accumulates, and the
+ * numbers the quota pill reads. Everything lives in one object so a reset is a
+ * single replacement instead of a field-by-field sweep.
  * @module dsh-llm-antigravity-acp/route-health
  */
 
@@ -11,7 +11,7 @@ import type { Effort } from './config.ts'
 import {
   evaluateDegradeFingerprint, isGemini4Flagship,
   type DegradeFingerprintInput, type DegradeFingerprintResult, type DegradeSignal,
-  type GenUsageBatch, type StepUsageBatch,
+  type FastDecodeCeilings, type GenUsageBatch, type StepUsageBatch,
 } from './usage-db.ts'
 
 /** One recorded verdict together with the model and time that produced it. */
@@ -72,8 +72,10 @@ export class RouteHealth {
   /**
    * @param main - whether this is the DSH session's main conversation, the only
    * one whose live degradation state is published.
+   * @param ceilings - reads the current per-family `fast_decode` ceilings on
+   * every evaluation; an empty table uses the defaults.
    */
-  constructor(readonly main: boolean) {}
+  constructor(readonly main: boolean, private readonly ceilings: () => FastDecodeCeilings = () => ({})) {}
 
   /**
    * Clear the per-turn marks at the start of one ACP turn; session-wide rolling
@@ -86,13 +88,13 @@ export class RouteHealth {
   }
 
   /**
-   * A fresh object with the same `main` flag.
+   * A fresh object with the same `main` flag and ceiling source.
    * @param options - fields carried over instead of cleared; callers that keep
    * a process's history of refused answers pass them here.
    * @returns the replacement state.
    */
   reset(options: { keep?: readonly RouteHealthKeptField[] } = {}): RouteHealth {
-    const next = new RouteHealth(this.main)
+    const next = new RouteHealth(this.main, this.ceilings)
     if (options.keep?.includes('interceptedSteps') === true) next.interceptedSteps = this.interceptedSteps
     if (options.keep?.includes('lastInterceptedState') === true) next.lastInterceptedState = this.lastInterceptedState
     return next
@@ -113,6 +115,7 @@ export class RouteHealth {
       ...(this.prevCacheRead !== undefined ? { prevCacheRead: this.prevCacheRead } : {}),
       ...(this.prevTotalInput !== undefined ? { prevTotalInput: this.prevTotalInput } : {}),
       priorBlockAlignedCount: this.consecutiveBlockAlignedCache,
+      fastDecodeWallTps: this.ceilings(),
     })
     if (!verdict.evaluated) return verdict
     if (verdict.contextTokens > 0) this.lastContextTokens = verdict.contextTokens

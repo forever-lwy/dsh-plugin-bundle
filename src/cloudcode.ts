@@ -89,9 +89,7 @@ export interface CloudCodeInspection {
   argonSharedWithGemini: boolean
 }
 
-const unhealthyUntil = new Map<string, number>()
-
-function orderedHosts(now = Date.now()): string[] {
+function orderedHosts(unhealthyUntil: Map<string, number>, now = Date.now()): string[] {
   const healthy: string[] = []
   const degraded: string[] = []
   for (const host of CLOUD_CODE_HOSTS) {
@@ -105,11 +103,11 @@ function orderedHosts(now = Date.now()): string[] {
   return [...healthy, ...degraded]
 }
 
-function markHostFailure(host: string, now = Date.now()): void {
+function markHostFailure(unhealthyUntil: Map<string, number>, host: string, now = Date.now()): void {
   unhealthyUntil.set(host, now + ENDPOINT_UNHEALTHY_TTL_MS)
 }
 
-function markHostSuccess(host: string): void {
+function markHostSuccess(unhealthyUntil: Map<string, number>, host: string): void {
   unhealthyUntil.delete(host)
 }
 
@@ -417,6 +415,8 @@ function isCompliantAgentModel(id: string): boolean {
     || lower.includes('-exp')
     || lower.endsWith('-agent')
     || lower.endsWith('-tiered')
+    || lower.includes('-tiered-')
+    || lower.endsWith('-sonar')
     || lower.endsWith('-image')
     || lower === 'gemini-3-flash'
     || lower.startsWith('gemini-2.')
@@ -428,13 +428,15 @@ function isCompliantAgentModel(id: string): boolean {
   return true
 }
 
-const EFFORT_VARIANT_SUFFIX = /^(.+)-(low|medium|high)$/
+const EFFORT_VARIANT_SUFFIX = /^(.+)-(low|medium|high|xhigh|max)$/
 
 function stripEffortLabel(displayName: string): string {
-  return displayName.replace(/\s*\((Low|Medium|High)\)\s*$/i, '').trim()
+  return displayName.replace(/\s*\((Low|Medium|High|XHigh|Extra|Max)\)\s*$/i, '').trim()
 }
 
 const DEFAULT_FAMILY_DISPLAY_NAMES: Record<string, string> = {
+  'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
+  'gemini-4-neon': 'Gemini 4 Neon',
   'gemini-4-carbon': 'Gemini 4 Carbon',
   'gemini-4-argon': 'Gemini 4 Argon',
   'gemini-3.8-flash': 'Gemini 3.8 Flash',
@@ -579,8 +581,9 @@ export function deriveAccountModels(
 
   // If upstream granted Argon via a dedicated Pro group or Ultra tier without
   // listing split Argon entries in `models`, inject `gemini-4-argon` (matching
-  // Antigravity-Manager lines 715-791).
-  if (argonEligible && !models.some(m => /argon/i.test(m.id)) && rawModels.length > 0) {
+  // Antigravity-Manager lines 715-791) unless the account already lists newer Gemini 4 models.
+  const hasNewerGemini4 = models.some(m => /hydrogen|neon/i.test(m.id))
+  if (argonEligible && !models.some(m => /argon/i.test(m.id)) && rawModels.length > 0 && (summaryGroups.some(isGroupArgon) || !hasNewerGemini4)) {
     models.unshift({ id: 'gemini-4-argon', name: 'Gemini 4 Argon' })
     effortsByModel['gemini-4-argon'] = ['low', 'medium', 'high']
     maxTokensByModel['gemini-4-argon'] = 1_048_576
@@ -618,14 +621,19 @@ function summarizeClaudeGptLabel(models: readonly CatalogModel[]): string {
 }
 
 function summarizeGeminiLabel(models: readonly CatalogModel[], includeArgon: boolean): string {
-  const hasFlash38 = models.some(m => m.id.toLowerCase().startsWith('gemini-3.8'))
-  // Carbon ships on the same shared Ultra pool as Argon; a pool that serves it
-  // names it first, matching the upstream Recommended ordering.
+  const hasHydrogen = models.some(m => m.id.toLowerCase().startsWith('gemini-4-hydrogen'))
+  const hasNeon = models.some(m => m.id.toLowerCase().startsWith('gemini-4-neon'))
   const hasCarbon = models.some(m => m.id.toLowerCase().startsWith('gemini-4-carbon'))
-  if (includeArgon && hasCarbon && hasFlash38) return 'Gemini 4 Carbon / Argon / 3.8'
-  if (includeArgon && hasCarbon) return 'Gemini 4 Carbon / Argon'
-  if (includeArgon && hasFlash38) return 'Gemini 4 Argon / 3.8'
-  if (includeArgon) return 'Gemini 4 Argon'
+  const hasArgon = models.some(m => m.id.toLowerCase().startsWith('gemini-4-argon'))
+  const hasFlash38 = models.some(m => m.id.toLowerCase().startsWith('gemini-3.8'))
+  const g4: string[] = []
+  if (hasHydrogen) g4.push('Hydrogen')
+  if (hasNeon) g4.push('Neon')
+  if (hasCarbon) g4.push('Carbon')
+  if (includeArgon && (hasArgon || (!hasHydrogen && !hasNeon))) g4.push('Argon')
+  if (g4.length > 0) {
+    return hasFlash38 ? `Gemini 4 ${g4.join(' / ')} / 3.8` : `Gemini 4 ${g4.join(' / ')}`
+  }
   if (hasFlash38) return 'Gemini 3.8 Flash'
   return 'Gemini'
 }
@@ -806,6 +814,7 @@ async function postWithFallback(
   accessToken: string,
   payload: Record<string, unknown>,
   transport: CloudCodeTransport,
+  unhealthyUntil: Map<string, number>,
   env?: NodeJS.ProcessEnv,
 ): Promise<CloudCodeHttpResponse> {
   const headers = {
@@ -814,24 +823,24 @@ async function postWithFallback(
     'user-agent': OFFICIAL_HUB_USER_AGENT,
   }
   const body = JSON.stringify(payload)
-  const hosts = orderedHosts()
+  const hosts = orderedHosts(unhealthyUntil)
   let lastResponse: CloudCodeHttpResponse = { status: 0, body: undefined }
   for (const [index, host] of hosts.entries()) {
     try {
       const res = await transport(`${host}${path}`, headers, body, env)
       if (res.status >= 200 && res.status < 300) {
-        markHostSuccess(host)
+        markHostSuccess(unhealthyUntil, host)
         return res
       }
       // 401/403 is an account auth/entitlement result, not a host outage.
       if (res.status === 401 || res.status === 403) {
         return res
       }
-      markHostFailure(host)
+      markHostFailure(unhealthyUntil, host)
       lastResponse = res
       if (index + 1 < hosts.length) continue
     } catch (error) {
-      markHostFailure(host)
+      markHostFailure(unhealthyUntil, host)
       lastResponse = { status: 0, body: error instanceof Error ? error.message : String(error) }
     }
   }
@@ -920,10 +929,12 @@ export async function inspectCloudCodeAccount(options: {
   runCommand: CommandRunner
   transport?: CloudCodeTransport
   platform?: NodeJS.Platform
+  unhealthyHosts?: Map<string, number>
 }): Promise<CloudCodeInspection | undefined> {
   const cred = await readAccountOAuthCredential(options.layout, options.runCommand, options.platform)
   if (cred === undefined) return undefined
 
+  const unhealthyHosts = options.unhealthyHosts ?? new Map<string, number>()
   const transport = options.transport ?? createCloudCodeTransport(options.runCommand)
   let accessToken = cred.accessToken
   const needsRefresh = accessToken.length === 0
@@ -939,6 +950,7 @@ export async function inspectCloudCodeAccount(options: {
     accessToken,
     { metadata: { ideType: 'ANTIGRAVITY' } },
     transport,
+    unhealthyHosts,
     options.env,
   )
   // Retry once on 401 if a refresh token is available.
@@ -951,6 +963,7 @@ export async function inspectCloudCodeAccount(options: {
         accessToken,
         { metadata: { ideType: 'ANTIGRAVITY' } },
         transport,
+        unhealthyHosts,
         options.env,
       )
     }
@@ -968,8 +981,8 @@ export async function inspectCloudCodeAccount(options: {
     : {}
 
   const [summaryRes, modelsRes] = await Promise.all([
-    postWithFallback('/v1internal:retrieveUserQuotaSummary', accessToken, projectPayload, transport, options.env),
-    postWithFallback('/v1internal:fetchAvailableModels', accessToken, projectPayload, transport, options.env),
+    postWithFallback('/v1internal:retrieveUserQuotaSummary', accessToken, projectPayload, transport, unhealthyHosts, options.env),
+    postWithFallback('/v1internal:fetchAvailableModels', accessToken, projectPayload, transport, unhealthyHosts, options.env),
   ])
 
   // A verification demand shows up on `retrieveUserQuotaSummary` (and sometimes

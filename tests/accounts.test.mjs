@@ -95,6 +95,11 @@ test('accountEnv isolates HOME and never lets a profile override it', () => {
   const linux = accountEnv(work, 'linux')
   assert.equal(linux.HOME, '/base/accounts/work/home')
   assert.equal(linux.DBUS_SESSION_BUS_ADDRESS, 'unix:path=/base/accounts/work/.no-dbus-session')
+  const win = accountEnv(work, 'win32')
+  assert.equal(win.HOME, '/base/accounts/work/home')
+  assert.equal(win.USERPROFILE, '/base/accounts/work/home')
+  assert.equal(win.APPDATA, join('/base/accounts/work/home', 'AppData', 'Roaming'))
+  assert.equal(win.LOCALAPPDATA, join('/base/accounts/work/home', 'AppData', 'Local'))
 })
 
 test('cliEnv lists the Windows profile variables explicitly and keeps credentials out', () => {
@@ -179,12 +184,17 @@ test('ensureLoginKeychain surfaces a creation failure instead of pretending succ
   await assert.rejects(() => ensureLoginKeychain(work, run), /could not create the isolated keychain/)
 })
 
-test('ensureLayout prepares the bridge home and skips the keychain for the machine account', async () => {
+test('ensureLayout prepares the isolated home by mode and skips the keychain for the machine account', async () => {
   const root = mkdtempSync(join(tmpdir(), 'agy-accounts-'))
   const [system, work] = buildLayouts({ home: join(root, 'base'), accounts: [systemAccount(), profile('work')] })
   const machine = recorder()
   assert.equal(await ensureLayout(system, machine.run, 'darwin'), false)
   assert.equal(machine.calls.length, 0)
+  // Seed legacy bridge directories on `work` to verify default `native` mode cleans them up.
+  mkdirSync(join(work.geminiDir, 'config', 'plugins', 'dsh-bridge', 'agents'), { recursive: true })
+  writeFileSync(join(work.geminiDir, 'config', 'plugins', 'dsh-bridge', 'agents', 'dsh-bridge.md'), 'legacy')
+  mkdirSync(join(work.geminiDir, 'agy', 'plugin_data', 'dsh-bridge'), { recursive: true })
+  writeFileSync(join(work.geminiDir, 'agy', 'plugin_data', 'dsh-bridge', 'state.json'), '{}')
   const sandboxed = recorder((argv) => {
     if (argv[1] !== 'create-keychain') return
     mkdirSync(join(work.homeDir, 'Library', 'Keychains'), { recursive: true })
@@ -192,6 +202,10 @@ test('ensureLayout prepares the bridge home and skips the keychain for the machi
   })
   assert.equal(await ensureLayout(work, sandboxed.run, 'darwin'), true)
   assert.ok(existsSync(join(work.homeDir, 'Library', 'Keychains', 'login.keychain-db')))
+  assert.equal(existsSync(join(work.geminiDir, 'config', 'plugins', 'dsh-bridge')), false)
+  assert.equal(existsSync(join(work.geminiDir, 'agy', 'plugin_data', 'dsh-bridge')), false)
+  // Passing `'bridge'` writes `dsh-bridge.md` again.
+  await ensureLayout(work, sandboxed.run, 'darwin', 'bridge')
   assert.ok(existsSync(join(work.geminiDir, 'config', 'plugins', 'dsh-bridge', 'agents', 'dsh-bridge.md')))
   // Linux never creates a keychain: the broken session bus forces the file store.
   const linux = recorder()

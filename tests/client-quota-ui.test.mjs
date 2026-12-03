@@ -184,6 +184,71 @@ function findOne(node, predicate) {
   return findAll(node, predicate)[0] || null
 }
 
+function vnodeText(node) {
+  if (node === null || node === undefined || typeof node === 'boolean') return ''
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(vnodeText).join('')
+  const children = node.children || (node.props && node.props.children) || []
+  return children.map(vnodeText).join('')
+}
+
+function findVNodes(node, predicate, acc = []) {
+  if (node === null || node === undefined || typeof node === 'boolean' || typeof node === 'string' || typeof node === 'number') {
+    return acc
+  }
+  if (Array.isArray(node)) {
+    for (const item of node) findVNodes(item, predicate, acc)
+    return acc
+  }
+  if (predicate(node)) acc.push(node)
+  const children = node.children || (node.props && node.props.children) || []
+  for (const child of children) findVNodes(child, predicate, acc)
+  return acc
+}
+
+function assertRichTooltip(row, { maxWidth, boxCount, expectedCmds, requireKv, patterns }) {
+  const wrapper = findOne(row, (node) => node.props && node.props['data-tooltip'] !== undefined)
+  assert.ok(wrapper, 'row renders Tooltip wrapper')
+  assert.equal(wrapper.props['data-tooltip-max-width'], maxWidth)
+  assert.equal(typeof row.props['aria-description'], 'string')
+  const tip = wrapper.props['data-tooltip']
+  assert.equal(findVNodes(tip, (n) => n.props && n.props.className === 'dsh-agy-tip').length, 1)
+  assert.equal(findVNodes(tip, (n) => n.props && String(n.props.className || '').includes('dsh-agy-tip-box')).length, boxCount)
+  if (expectedCmds !== undefined) {
+    assert.deepEqual(
+      findVNodes(tip, (n) => n.props && n.props.className === 'dsh-agy-tip-cmd').map(vnodeText),
+      expectedCmds,
+    )
+  }
+  if (requireKv) {
+    assert.equal(findVNodes(tip, (n) => n.props && n.props.className === 'dsh-agy-tip-kv').length, 1)
+  }
+  assert.equal(findVNodes(tip, (n) => n.type === 'div' || n.type === 'p' || n.type === 'pre').length, 0)
+  const fullText = vnodeText(tip)
+  for (const pattern of patterns) {
+    assert.match(fullText, pattern)
+  }
+}
+
+function assertEngineModeTooltip(row, patterns) {
+  assertRichTooltip(row, {
+    maxWidth: 560,
+    boxCount: 2,
+    expectedCmds: ['agy acp', 'agy acp --agent dsh-bridge'],
+    requireKv: false,
+    patterns,
+  })
+}
+
+function assertOptionTooltip(row, patterns) {
+  assertRichTooltip(row, {
+    maxWidth: 420,
+    boxCount: 1,
+    requireKv: true,
+    patterns,
+  })
+}
+
 const flush = async () => {
   await new Promise((resolve) => setTimeout(resolve, 0))
 }
@@ -271,9 +336,12 @@ function loadClientPlugin({ language = 'zh-CN', remoteService, sessions, uiWorks
           }, props.children)
         },
         // The real primitive clones its anchor and portals a bubble; the
-        // settings tests only need the label to travel with the anchor.
+        // settings tests only need the label and maxWidth to travel with the anchor.
         Tooltip(props) {
-          return React.createElement('span', { 'data-tooltip': props.label }, props.children)
+          return React.createElement('span', {
+            'data-tooltip': props.label,
+            'data-tooltip-max-width': props.maxWidth,
+          }, props.children)
         },
       }
     }
@@ -405,12 +473,12 @@ test('QuotaPill (zh-CN) prioritizes weekly bucket over preceding 5h bucket in co
   assert.ok(!textOf(btn).includes('95%'), 'collapsed pill must not render 5h percentage')
   assert.equal(btn.props.title, 'Gemini 每周额度 68%（2天14小时后重置） · 5 小时 95%')
 
-  // Check progress bar inside collapsed button reflects 68% and green threshold (#2e9e6a)
+  // Check progress bar inside collapsed button reflects 68% and green token
   const barTrack = findOne(btn, (n) => n.tag === 'span' && n.props['aria-hidden'] === 'true')
   assert.ok(barTrack)
   const barFill = barTrack.children[0]
   assert.equal(barFill.props.style.width, '68%')
-  assert.equal(barFill.props.style.background, '#2e9e6a')
+  assert.equal(barFill.props.style.background, 'var(--dsw-alias-state-success-primary)')
 
   view.unmount()
 })
@@ -449,8 +517,9 @@ test('QuotaPill (en-US) matches weekly by id/name regex, renders Wk prefix, and 
 
   const dialog = findOne(view.tree, (n) => n.props && n.props.role === 'dialog')
   assert.ok(dialog, 'clicking QuotaPill should open role="dialog" popover')
-  assert.match(dialog.props.style.background, /var\(--dsw-alias-surface-overlay/)
-  assert.match(dialog.props.style.border, /color-mix\(in srgb/)
+  assert.equal(dialog.props['data-menu-material'], 'translucent')
+  assert.match(dialog.props.style.background, /var\(--dsw-specific-menu\)/)
+  assert.equal(dialog.props.style.border, 0)
 
   // Verify bucket order: weekly primary card first, 5h secondary row second
   const bucketNodes = findAll(dialog, (n) => n.props && 'data-bucket-role' in n.props)
@@ -505,7 +574,7 @@ test('QuotaPill bar color thresholds, error state, non-weekly fallback, and prov
   const view = mount(slot.Component, slot.meta.inject('session-colors'))
   await flush()
 
-  // Weekly 10% (< 0.15) -> red (#d9534f); 5h 25% (< 0.35) -> amber (#e0a800)
+  // Weekly 10% (< 0.15) -> red token; 5h 25% (< 0.35) -> amber token
   const pillBtn = findOne(view.tree, (n) => n.tag === 'button')
   assert.equal(textOf(pillBtn), '周 10%')
   pillBtn.props.onClick()
@@ -516,9 +585,9 @@ test('QuotaPill bar color thresholds, error state, non-weekly fallback, and prov
   const primaryFill = findOne(primaryNode, (n) => n.tag === 'span' && n.props['aria-hidden'] === 'true').children[0]
   const secondaryFill = findOne(secondaryNode, (n) => n.tag === 'span' && n.props['aria-hidden'] === 'true').children[0]
   assert.equal(primaryFill.props.style.width, '10%')
-  assert.equal(primaryFill.props.style.background, '#d9534f')
+  assert.equal(primaryFill.props.style.background, 'var(--dsw-alias-state-error-primary)')
   assert.equal(secondaryFill.props.style.width, '25%')
-  assert.equal(secondaryFill.props.style.background, '#e0a800')
+  assert.equal(secondaryFill.props.style.background, 'var(--dsw-alias-state-warn-primary)')
 
   // Fallback to buckets[0] when plan has no weekly bucket
   snapshot = {
@@ -727,7 +796,7 @@ test('QuotaPill follows the selected family: Claude and GPT use their own weekly
   view.unmount()
 })
 
-function recordingService(windowValue = 0, decodeValue = 3, degradeValue = 'truncation', engineValue = 'bridge') {
+function recordingService(windowValue = 0, decodeValue = 3, degradeValue = 'truncation', engineValue = 'native', cloakValue = true, quotaSourceValue = 'cli') {
   const patches = []
   const service = {
     status: async () => ({
@@ -739,6 +808,8 @@ function recordingService(windowValue = 0, decodeValue = 3, degradeValue = 'trun
       longDecodeContinuations: decodeValue,
       degradeAction: degradeValue,
       engineMode: engineValue,
+      promptCloak: cloakValue,
+      quotaSource: quotaSourceValue,
       unlock: { status: 'unlocked' },
     }),
     quota: async () => ({ status: 'ok', updatedAt: new Date(FIXED_NOW).toISOString(), groups: [] }),
@@ -749,6 +820,8 @@ function recordingService(windowValue = 0, decodeValue = 3, degradeValue = 'trun
       if ('longDecodeContinuations' in patch) decodeValue = patch.longDecodeContinuations
       if ('degradeAction' in patch) degradeValue = patch.degradeAction
       if ('engineMode' in patch) engineValue = patch.engineMode
+      if ('promptCloak' in patch) cloakValue = patch.promptCloak
+      if ('quotaSource' in patch) quotaSourceValue = patch.quotaSource
       return service.status()
     },
   }
@@ -810,22 +883,30 @@ test('SettingsCard renders live settings as value rows that apply the chosen opt
 
   const rows = findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)
   assert.deepEqual(rows.map(textOf), [
+    '工具执行方Antigravity',
     '上下文窗口自动 (1M)',
-    '默认思考High',
     '超长续写3 段',
     '降智处理128K截断重答',
-    '引擎模式DSH 工具桥接',
+    '额度查询官方 CLI',
   ])
+  assert.equal(rows.some((row) => textOf(row).startsWith('默认思考')), false)
+  assert.equal(rows.some((row) => textOf(row).startsWith('提示词混淆')), false)
   assert.equal(rows.every((row) => row.props.disabled === false), true)
   const hint = (row) => findOne(row, (node) => node.props && node.props.className === 'dsh-agy-hint')
-  const hintText = (row) => findOne(row, (node) => node.props && node.props['data-tooltip'] !== undefined).props['data-tooltip']
+  assertEngineModeTooltip(rows[0], [
+    /Antigravity 执行/,
+    /DSH 执行/,
+    /excludeDefaultComponents: true/,
+    /read_file \/ edit_file \/ write_file \/ run_command/,
+    /切换后从下一条消息起生效/,
+  ])
   assert.ok(hint(rows[2]), 'the label carries the hint glyph')
-  assert.match(hintText(rows[2]), /自动接着写/)
-  assert.match(hintText(rows[3]), /128K截断重答/)
-  assert.match(hintText(rows[4]), /谁来读文件/)
+  assertOptionTooltip(rows[2], [/自动继续生成的次数/, /写满上限直接停下/, /最多续写 3 次或 8 次/])
+  assertOptionTooltip(rows[3], [/低配线路或截断上下文/, /128K截断重答/, /全量降智拦截重答/, /只在额度胶囊上标记/])
+  assertOptionTooltip(rows[4], [/选择插件读取套餐剩余额度的方式/, /官方 CLI/, /直接调用本机 agy 命令查询/, /Cloud Code 直连/, /Pro \/ Ultra/])
 
   // The row opens the choice list inline; the current value carries the check.
-  rows[0].props.onClick()
+  rows[1].props.onClick()
   await flush()
   const options = findAll(view.tree, (node) => node.tag === 'button' && node.props['aria-checked'] !== undefined)
   assert.deepEqual(options.map(textOf), ['自动 (1M)', '900K', '512K', '256K'])
@@ -834,7 +915,7 @@ test('SettingsCard renders live settings as value rows that apply the chosen opt
   options[2].props.onClick()
   await flush()
   assert.deepEqual(JSON.parse(JSON.stringify(patches)), [{ contextWindow: 512000 }])
-  assert.match(textOf(findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)[0]), /上下文窗口512K/)
+  assert.match(textOf(findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)[1]), /上下文窗口512K/)
 
   // The list collapses after a choice and the next row applies its own patch.
   assert.equal(findAll(view.tree, (node) => node.props['aria-checked'] !== undefined).length, 0)
@@ -846,7 +927,7 @@ test('SettingsCard renders live settings as value rows that apply the chosen opt
   view.unmount()
 })
 
-test('composer parameter rows expose the same live settings for Antigravity only', async () => {
+test('composer parameter rows expose only Context for Antigravity', async () => {
   const { service, patches } = recordingService()
   const { registered, mount, store } = loadClientPlugin({ language: 'zh-CN', remoteService: service })
   const slot = registered.get('conversation.input.model.parameters')
@@ -856,7 +937,8 @@ test('composer parameter rows expose the same live settings for Antigravity only
   await flush()
 
   const rows = findAll(view.tree, (node) => node.props && node.props.role === 'menuitem')
-  assert.deepEqual(rows.map(textOf), ['上下文自动 (1M)', '超长续写3 段'])
+  assert.deepEqual(rows.map(textOf), ['上下文自动 (1M)'])
+  assert.equal(rows.some((row) => textOf(row).includes('超长续写')), false)
 
   rows[0].props.onClick()
   await flush()
@@ -887,31 +969,35 @@ test('composer parameter rows expose the same live settings for Antigravity only
   other.unmount()
 })
 
-test('ModelParameterRows keeps the two panels mutually exclusive (accordion)', async () => {
+test('ModelParameterRows toggles Context expansion and collapses when locked', async () => {
   const { service } = recordingService()
   const { registered, mount } = loadClientPlugin({ language: 'zh-CN', remoteService: service })
   const slot = registered.get('conversation.input.model.parameters')
   const owner = { locked: false, dismiss() {}, reportFailure() {} }
-  const view = mount(slot.Component, { ...slot.meta.inject('session-accordion'), ...owner })
+  const view = mount(slot.Component, { ...slot.meta.inject('session-toggle'), ...owner })
   await flush()
 
   const menuRows = () => findAll(view.tree, (node) => node.props && node.props.role === 'menuitem')
   const radios = () => findAll(view.tree, (node) => node.props && node.props.role === 'menuitemradio')
 
-  // Opening "上下文" renders its 4 choices and leaves "超长续写" collapsed.
+  assert.deepEqual(menuRows().map(textOf), ['上下文自动 (1M)'])
   menuRows()[0].props.onClick()
   await flush()
   assert.equal(radios().length, 4)
   assert.equal(menuRows()[0].props['aria-expanded'], true)
-  assert.equal(menuRows()[1].props['aria-expanded'], false)
 
-  // Clicking "超长续写" folds "上下文" away; only the 3 decode choices remain.
-  menuRows()[1].props.onClick()
+  menuRows()[0].props.onClick()
   await flush()
+  assert.equal(radios().length, 0)
   assert.equal(menuRows()[0].props['aria-expanded'], false)
-  assert.equal(menuRows()[1].props['aria-expanded'], true)
-  assert.equal(radios().length, 3)
-  assert.deepEqual(radios().map(textOf), ['关闭', '3 段', '8 段'])
+
+  menuRows()[0].props.onClick()
+  await flush()
+  assert.equal(radios().length, 4)
+  view.rerender({ ...slot.meta.inject('session-toggle'), ...owner, locked: true })
+  await flush()
+  assert.equal(radios().length, 0)
+  assert.equal(menuRows()[0].props['aria-expanded'], false)
 
   view.unmount()
 })
@@ -937,9 +1023,9 @@ test('ModelParameterRows collapses on outside pointerdown and on the first Escap
 
   // The first Escape collapses the sub-list AND stops propagation so the
   // enclosing model menu stays open (it closes only on a second Escape).
-  menuRows()[1].props.onClick()
+  menuRows()[0].props.onClick()
   await flush()
-  assert.equal(radios().length, 3)
+  assert.equal(radios().length, 4)
   let prevented = 0
   let stopped = 0
   view.tree.props.onKeyDown({
@@ -950,7 +1036,7 @@ test('ModelParameterRows collapses on outside pointerdown and on the first Escap
   assert.equal(prevented, 1, 'first Escape calls preventDefault')
   assert.equal(stopped, 1, 'first Escape calls stopPropagation')
   assert.equal(radios().length, 0)
-  assert.equal(menuRows()[1].props['aria-expanded'], false)
+  assert.equal(menuRows()[0].props['aria-expanded'], false)
 
   // With no sub-list open, a second Escape no longer stops propagation: the
   // event is free to reach the model menu and close it.
@@ -982,8 +1068,8 @@ test('ModelParameterRows collapses on outside pointerdown and on the first Escap
   view.unmount()
 })
 
-test('SettingsCard keeps its four choice rows mutually exclusive', async () => {
-  const { service } = recordingService()
+test('SettingsCard keeps its choice rows mutually exclusive', async () => {
+  const { service } = recordingService(0, 3, 'truncation', 'bridge')
   const { registered, mount } = loadClientPlugin({ language: 'zh-CN', remoteService: service })
   const slot = registered.get('settings.section')
   const view = mount(slot.Component, slot.meta.inject())
@@ -992,56 +1078,84 @@ test('SettingsCard keeps its four choice rows mutually exclusive', async () => {
   const expandedRows = () => findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)
   const choices = () => findAll(view.tree, (node) => node.tag === 'button' && node.props['aria-checked'] !== undefined)
 
-  // Open "上下文窗口" -> its 4 window choices are shown.
+  assert.equal(expandedRows().length, 6)
+  assertOptionTooltip(expandedRows()[1], [/隐藏提示词里的 DSH 文本特征/, /改写特征句并打散英文长词/, /提示词原样发送，最省 Token/, /切换后从下一条消息起生效/])
+
+  // Open "工具执行方" -> its 2 tool runners are shown with Antigravity first.
   expandedRows()[0].props.onClick()
   await flush()
-  assert.equal(choices().length, 4)
+  assert.equal(choices().length, 2)
   assert.equal(expandedRows()[0].props['aria-expanded'], true)
+  assert.deepEqual(choices().map(textOf), ['Antigravity', 'DSH'])
 
-  // Click "默认思考" -> the window panel folds away, only the 3 efforts show.
+  // Click "提示词混淆" -> the tool runner panel folds away, only the 2 cloak choices show.
   expandedRows()[1].props.onClick()
   await flush()
   assert.equal(expandedRows()[0].props['aria-expanded'], false)
   assert.equal(expandedRows()[1].props['aria-expanded'], true)
-  assert.equal(choices().length, 3)
-  assert.deepEqual(choices().map(textOf), ['Low', 'Medium', 'High'])
+  assert.deepEqual(choices().map(textOf), ['开启', '关闭'])
 
-  // Click "超长续写" -> the effort panel folds away, only the 3 decodes show.
+  // Click "上下文窗口" -> the cloak panel folds away, all 4 window choices show.
   expandedRows()[2].props.onClick()
   await flush()
   assert.equal(expandedRows()[1].props['aria-expanded'], false)
   assert.equal(expandedRows()[2].props['aria-expanded'], true)
-  assert.equal(choices().length, 3)
-  assert.deepEqual(choices().map(textOf), ['关闭', '3 段', '8 段'])
+  assert.equal(choices().length, 4)
 
-  // Click "降智处理" -> the decode panel folds away, only the 3 levels show.
+  // Click "超长续写" -> the window panel folds away, only the 3 decodes show.
   expandedRows()[3].props.onClick()
   await flush()
   assert.equal(expandedRows()[2].props['aria-expanded'], false)
   assert.equal(expandedRows()[3].props['aria-expanded'], true)
-  assert.deepEqual(choices().map(textOf), ['128K截断重答', '全量降智拦截重答', '仅监测提示'])
+  assert.equal(choices().length, 3)
+  assert.deepEqual(choices().map(textOf), ['关闭', '3 段', '8 段'])
 
-  // Click "引擎模式" -> the degrade panel folds away, only the 2 engine modes show.
+  // Click "降智处理" -> the decode panel folds away, only the 3 levels show.
   expandedRows()[4].props.onClick()
   await flush()
   assert.equal(expandedRows()[3].props['aria-expanded'], false)
   assert.equal(expandedRows()[4].props['aria-expanded'], true)
-  assert.deepEqual(choices().map(textOf), ['DSH 工具桥接', '原生 Agent（满血）'])
+  assert.deepEqual(choices().map(textOf), ['128K截断重答', '全量降智拦截重答', '仅监测提示'])
+
+  // Click "额度查询" -> the degrade panel folds away, only the 2 quota source choices show.
+  expandedRows()[5].props.onClick()
+  await flush()
+  assert.equal(expandedRows()[4].props['aria-expanded'], false)
+  assert.equal(expandedRows()[5].props['aria-expanded'], true)
+  assert.deepEqual(choices().map(textOf), ['官方 CLI', 'Cloud Code 直连'])
 
   view.unmount()
 })
 
-test('SettingsCard switches the degraded-route level and engine mode live through configure', async () => {
+test('SettingsCard switches the degraded-route level, engine mode, prompt cloaking, and quota source live through configure', async () => {
   const { service, patches } = recordingService()
   const { registered, mount } = loadClientPlugin({ language: 'en-US', remoteService: service })
   const slot = registered.get('settings.section')
   const view = mount(slot.Component, slot.meta.inject())
   await flush()
 
-  const degradeRow = () => findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)[3]
-  const engineRow = () => findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)[4]
+  const choiceRows = () => findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)
+  const engineRow = () => choiceRows()[0]
+  const cloakRow = () => choiceRows()[1]
+  const degradeRow = () => choiceRows().at(-2)
+  const quotaSourceRow = () => choiceRows().at(-1)
+  assert.equal(choiceRows().length, 5, 'Prompt cloaking row is hidden in default native mode')
+  assert.equal(choiceRows().some((node) => textOf(node).startsWith('Default effort')), false)
+  assert.equal(choiceRows().some((node) => textOf(node).startsWith('Prompt cloaking')), false)
   assert.equal(textOf(degradeRow()), 'Degraded routeRe-answer on 128K truncation')
-  assert.equal(textOf(engineRow()), 'Engine modeDSH tool bridge')
+  assert.equal(textOf(engineRow()), 'Tools run byAntigravity')
+  assertEngineModeTooltip(engineRow(), [
+    /Run by Antigravity/,
+    /Run by DSH/,
+    /excludeDefaultComponents: true/,
+    /read_file \/ edit_file \/ write_file \/ run_command/,
+    /Takes effect from the next message/,
+  ])
+  assertOptionTooltip(choiceRows()[2], [/auto-continues when cut off/, /Stops immediately at the output limit/, /up to 3 or 8 times/])
+  assertOptionTooltip(degradeRow(), [/suspected downgraded routes/, /128K truncation/, /Any flag/, /Observe only/])
+  assertOptionTooltip(quotaSourceRow(), [/reads remaining plan quota/, /Queries local agy CLI/, /Pro \/ Ultra badges/])
+  assert.equal(textOf(quotaSourceRow()), 'Quota sourceOfficial CLI')
+
   degradeRow().props.onClick()
   await flush()
   const options = findAll(view.tree, (node) => node.tag === 'button' && node.props['aria-checked'] !== undefined)
@@ -1052,15 +1166,55 @@ test('SettingsCard switches the degraded-route level and engine mode live throug
   assert.deepEqual(JSON.parse(JSON.stringify(patches)), [{ degradeAction: 'observe' }])
   assert.equal(textOf(degradeRow()), 'Degraded routeObserve only')
 
+  quotaSourceRow().props.onClick()
+  await flush()
+  const quotaSourceChoices = findAll(view.tree, (node) => node.tag === 'button' && node.props['aria-checked'] !== undefined)
+  assert.deepEqual(quotaSourceChoices.map(textOf), ['Official CLI', 'Cloud Code API'])
+  assert.equal(quotaSourceChoices[0].props['aria-checked'], true)
+  quotaSourceChoices[1].props.onClick()
+  await flush()
+  assert.deepEqual(JSON.parse(JSON.stringify(patches)), [{ degradeAction: 'observe' }, { quotaSource: 'cloudcode' }])
+  assert.equal(textOf(quotaSourceRow()), 'Quota sourceCloud Code API')
+
+  // Switching to DSH (bridge) reveals the Prompt cloaking row.
   engineRow().props.onClick()
   await flush()
   const engineChoices = findAll(view.tree, (node) => node.tag === 'button' && node.props['aria-checked'] !== undefined)
-  assert.deepEqual(engineChoices.map(textOf), ['DSH tool bridge', 'Native agent (full strength)'])
+  assert.deepEqual(engineChoices.map(textOf), ['Antigravity', 'DSH'])
   assert.equal(engineChoices[0].props['aria-checked'], true)
   engineChoices[1].props.onClick()
   await flush()
-  assert.deepEqual(JSON.parse(JSON.stringify(patches)), [{ degradeAction: 'observe' }, { engineMode: 'native' }])
-  assert.equal(textOf(engineRow()), 'Engine modeNative agent (full strength)')
+  assert.deepEqual(JSON.parse(JSON.stringify(patches)), [{ degradeAction: 'observe' }, { quotaSource: 'cloudcode' }, { engineMode: 'bridge' }])
+  assert.equal(textOf(engineRow()), 'Tools run byDSH')
+  assert.equal(choiceRows().length, 6)
+  assert.equal(textOf(cloakRow()), 'Prompt cloakingOn')
+  assertOptionTooltip(cloakRow(), [/Hides DSH wording in prompts/, /splits long English words/, /verbatim with no extra token cost/])
+
+  cloakRow().props.onClick()
+  await flush()
+  const cloakChoices = findAll(view.tree, (node) => node.tag === 'button' && node.props['aria-checked'] !== undefined)
+  assert.deepEqual(cloakChoices.map(textOf), ['On', 'Off'])
+  assert.equal(cloakChoices[0].props['aria-checked'], true)
+  cloakChoices[1].props.onClick()
+  await flush()
+  assert.deepEqual(JSON.parse(JSON.stringify(patches)), [{ degradeAction: 'observe' }, { quotaSource: 'cloudcode' }, { engineMode: 'bridge' }, { promptCloak: false }])
+  assert.equal(textOf(cloakRow()), 'Prompt cloakingOff')
+
+  // Switching back to Antigravity (native) hides the Prompt cloaking row again.
+  engineRow().props.onClick()
+  await flush()
+  findAll(view.tree, (node) => node.tag === 'button' && node.props['aria-checked'] !== undefined)[0].props.onClick()
+  await flush()
+  assert.equal(choiceRows().length, 5)
+  assert.equal(choiceRows().some((node) => textOf(node).startsWith('Prompt cloaking')), false)
+
+  // Switching back to DSH (bridge) restores the Prompt cloaking row with its remembered Off state.
+  engineRow().props.onClick()
+  await flush()
+  findAll(view.tree, (node) => node.tag === 'button' && node.props['aria-checked'] !== undefined)[1].props.onClick()
+  await flush()
+  assert.equal(choiceRows().length, 6)
+  assert.equal(textOf(cloakRow()), 'Prompt cloakingOff')
   view.unmount()
 })
 
@@ -1092,13 +1246,13 @@ test('SettingsCard paints status with interactive choice rows while quota is sti
   // The status half is already on screen ...
   assert.match(textOf(view.tree), /已连接/)
   const rows = findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)
-  assert.equal(rows.length, 5, 'all five choice rows render before quota resolves')
+  assert.equal(rows.length, 5, 'all five default native choice rows render before quota resolves')
   assert.deepEqual(rows.map(textOf), [
+    '工具执行方Antigravity',
     '上下文窗口自动 (1M)',
-    '默认思考High',
     '超长续写3 段',
     '降智处理128K截断重答',
-    '引擎模式DSH 工具桥接',
+    '额度查询官方 CLI',
   ])
   assert.equal(rows.every((row) => row.props.disabled === false), true,
     'a slow quota read must never disable or fade out the choice rows')
@@ -1178,7 +1332,7 @@ test('AccountsPanel renders account cards, forwards SmallButton style, and suppo
   assert.ok(dangerBtn, 'a declared account keeps its delete button')
   assert.equal(textOf(dangerBtn), '删除')
   assert.equal(dangerBtn.props.style.padding, '4px 10px', 'SmallButton must forward props.style')
-  assert.equal(dangerBtn.props.style.color, '#d9534f')
+  assert.equal(dangerBtn.props.style.color, 'var(--dsw-alias-state-error-primary)')
 
   // The add row is pixel-level equal height (34px) for input and button.
   const remarkInput = findOne(view.tree, (n) => n.tag === 'input' && n.props.placeholder === '备注名称（可选）')

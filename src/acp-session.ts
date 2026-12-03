@@ -14,7 +14,8 @@ import { randomBytes } from 'node:crypto'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { RequestMessage } from '@deepseek-ai/dsh-llm'
 import type { AcpConfigOption, AcpPermissionOutcome, AcpPermissionRequest, AcpProcess, AcpSessionListener } from './acp-process.ts'
-import type { Effort, EngineMode } from './config.ts'
+import { nearestEffort } from './catalog.ts'
+import { EFFORTS, type Effort, type EngineMode } from './config.ts'
 import type { AcpTurn } from './conversation.ts'
 import { bridgeSystemPrompt, MCP_SERVER_NAME, nativeBridgeSystemPrompt, type AcpPromptBlock, type NativeSandboxMode } from './history.ts'
 import { labeled } from './labels.ts'
@@ -30,6 +31,7 @@ export const MAIN_PURPOSE = 'main'
 export interface Conversation {
   readonly key: string
   readonly dshSessionId: string | undefined
+  readonly isSubagent?: boolean
   readonly purpose: string
   readonly tag: string
   /** Account this conversation is pinned to; kept across steps for prompt-cache affinity. */
@@ -41,6 +43,8 @@ export interface Conversation {
   process: AcpProcess | undefined
   /** Engine mode this ACP session was opened with (`'bridge'` or `'native'`). */
   engineMode: EngineMode | undefined
+  /** Whether this ACP session was opened with prompt cloaking enabled. */
+  promptCloak: boolean | undefined
   /** Working directory this ACP session was bound to on `session/new` or `session/load`. */
   sessionCwd: string | undefined
   /** File sandbox mode extracted from `runtime-context` for native built-in tool checks. */
@@ -239,10 +243,14 @@ export interface BridgeMountPort {
   bridgeUrl: string
   /** Active ACP engine mode (`'bridge'` or `'native'`). */
   engineMode?: EngineMode
+  /** Whether prompt sentence rewriting and zero-width spacing are enabled. */
+  promptCloak?: boolean
   /** Request system text (full DSH system prompt in `bridge`, lifted `rulesText` in `native`). */
   system: string
   /** Rendered tool contracts appended to the agent system prompt. */
   toolContracts: string
+  /** Real OS user home directory when the account runs under an isolated `$HOME`, omitted for the system account. */
+  userHome?: string
   registerTenant(tenantKey: string, conv: Conversation): void
   observeConfigOptions(options: AcpConfigOption[]): void
   permission(request: AcpPermissionRequest): AcpPermissionOutcome | undefined
@@ -282,9 +290,10 @@ export function mountBridge(conv: Conversation, port: BridgeMountPort): BridgeMo
     onPermission: request => port.permission(request),
   }
   const mode = port.engineMode ?? conv.engineMode ?? 'bridge'
+  const cloak = port.promptCloak ?? conv.promptCloak ?? false
   const systemAppend = mode === 'native'
-    ? nativeBridgeSystemPrompt(port.system, port.toolContracts, conv.sessionCwd)
-    : bridgeSystemPrompt(port.system, port.toolContracts)
+    ? nativeBridgeSystemPrompt(port.system, port.toolContracts, conv.sessionCwd, cloak, port.userHome)
+    : bridgeSystemPrompt(port.system, port.toolContracts, cloak)
   return { mcpServers, systemAppend, listener }
 }
 
@@ -387,10 +396,17 @@ export async function applyModelAndEffort(
   const levelOption = configOption(conv.configOptions, 'thought_level')
   const selectable = port.selectableEfforts(model)
   let levelSwitched = false
+  let effectiveEffort = effort
   if (selectable.length > 0 && levelOption !== undefined) {
-    levelSwitched = await confirmConfigOption(conv, proc, sessionId, 'thought_level', effort, conv.effort, levelOption.id, port)
+    const offered = levelOption.options
+      ?.map(o => o.value)
+      .filter((v): v is Effort => (EFFORTS as readonly string[]).includes(v)) ?? []
+    effectiveEffort = offered.length > 0 && !offered.includes(effort)
+      ? nearestEffort(effort, offered)
+      : effort
+    levelSwitched = await confirmConfigOption(conv, proc, sessionId, 'thought_level', effectiveEffort, conv.effort, levelOption.id, port)
   }
   conv.model = model
-  conv.effort = effort
+  conv.effort = effectiveEffort
   return modelSwitched || levelSwitched
 }
