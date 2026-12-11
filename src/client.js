@@ -39,8 +39,8 @@ window.__ModuleLoader__.load({
       return Math.min(max, Math.max(min, Math.round(num)))
     }
 
-    /** Display label the Host gives the machine account when it has no remark. */
-    const SYSTEM_ACCOUNT_LABEL = 'This Mac'
+    /** Whether a label is one of the default machine labels (`This Mac` / `This PC`) rather than a custom remark. */
+    const isDefaultSystemLabel = (label) => label === 'This Mac' || label === 'This PC'
     /** Key the Host gives the machine account when it has none of its own. */
     const SYSTEM_ACCOUNT_ID = 'default'
 
@@ -63,7 +63,7 @@ window.__ModuleLoader__.load({
      */
     const storedDisplayName = (row) => {
       const label = typeof row.label === 'string' ? row.label.trim() : ''
-      return row.system === true && label === SYSTEM_ACCOUNT_LABEL ? '' : label
+      return row.system === true && isDefaultSystemLabel(label) ? '' : label
     }
 
     /** One account profile as the configure request spells it, `system` included. */
@@ -304,6 +304,15 @@ window.__ModuleLoader__.load({
         ? t(` · 5h ${pct(short.remainingFraction)}`, ` · 5 小时 ${pct(short.remainingFraction)}`)
         : ''
       return `${head}${resetPart}${shortPart}`
+    }
+    const formatQuotaError = (quota, fallbackError) => {
+      if (quota && quota.notSignedIn === true) {
+        return t(
+          'Account is not signed in to Antigravity. Sign in again in Settings → Antigravity.',
+          '当前账号未登录 Antigravity（本地凭据缺失或已被清理），请前往设置页重新登录。',
+        )
+      }
+      return (quota && quota.error) || fallbackError || ''
     }
 
     const toneColor = (fraction) => (fraction < 0.15 ? 'var(--dsw-alias-state-error-primary)' : fraction < 0.35 ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-state-success-primary)')
@@ -916,7 +925,11 @@ window.__ModuleLoader__.load({
     const accountTitle = (row) => {
       if (row.system === true) {
         const custom = remarkOf(row)
-        return custom && custom !== 'This Mac' ? custom : t('This Mac', '本机')
+        if (custom && !isDefaultSystemLabel(custom)) return custom
+        const fallback = custom === 'This PC' || (custom !== 'This Mac' && typeof navigator !== 'undefined' && !/Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || ''))
+          ? 'This PC'
+          : 'This Mac'
+        return t(fallback, '本机')
       }
       return remarkOf(row) || (signedIn(row) ? row.email : t('Untitled', '未命名'))
     }
@@ -1032,7 +1045,7 @@ window.__ModuleLoader__.load({
         !quota && loading
           ? h('div', { className: 'dsh-agy-quota-loading' }, t('Loading…', '读取中…'))
           : quota && quota.status === 'error' && groups.length === 0
-            ? h('div', { className: 'dsh-agy-quota-error' }, quota.error || t('Quota is unavailable', '额度不可用'))
+            ? h('div', { className: 'dsh-agy-quota-error' }, formatQuotaError(quota, t('Quota is unavailable', '额度不可用')))
             : h('div', { className: 'dsh-agy-list' },
               ...groups.map((group, idx) => h('div', { key: `${group.kind || 'g'}-${idx}` }, quotaRow(group, quotaGroupLabel(group)))),
               entitled.length > 0
@@ -1516,7 +1529,7 @@ window.__ModuleLoader__.load({
         }
         remember(setRowErrors, row.id, null)
         if (remark === storedDisplayName(row)) return
-        const displayName = row.system === true && remark === SYSTEM_ACCOUNT_LABEL ? '' : remark
+        const displayName = row.system === true && isDefaultSystemLabel(remark) ? '' : remark
         const next = profiles().map((profile) => profile.id === row.id ? { ...profile, displayName } : profile)
         void apply(row.id, 'rename', next)
       }
@@ -1651,7 +1664,7 @@ window.__ModuleLoader__.load({
         // The machine row is one entry of the same list: its edit and a
         // declared account's edit both travel through `accounts`, so saving
         // never splits the list across two wire fields.
-        const displayName = row.system === true && remark === SYSTEM_ACCOUNT_LABEL ? '' : remark
+        const displayName = row.system === true && isDefaultSystemLabel(remark) ? '' : remark
         const next = profiles().map((profile) => profile.id === row.id ? { ...profile, displayName, env, contextWindow, visibleModels, priority, weight } : profile)
         const saved = await apply(row.id, 'save', next)
         if (saved) setEditorId(null)
@@ -1860,7 +1873,7 @@ window.__ModuleLoader__.load({
         setQuota(null)
         setError(null)
         void refresh(false)
-        const quotaTimer = setInterval(() => { void refresh(false) }, 180_000)
+        const quotaTimer = setInterval(() => { void refresh(false) }, 30_000)
         return () => {
           clearInterval(quotaTimer)
         }
@@ -1923,11 +1936,16 @@ window.__ModuleLoader__.load({
       const primary = rawBuckets.find(isWeeklyBucket) || rawBuckets[0]
       const short = buckets.find((b) => isShortBucket(b) && !bucketPaused(b))
       const secondary = primary ? buckets.filter((b) => b !== primary) : []
-      const pillPrefix = !primary ? (unavailable ? familyShort : t('Wk', '周')) : (isWeeklyBucket(primary) ? t('Wk', '周') : windowLabel(primary))
-      const pillValue = primary ? pct(primary.remainingFraction) : unavailable ? t('n/a', '未开通') : error ? '!' : '…'
+      const pillBucket = short && (
+        short.remainingFraction <= 0.005
+        || (short.remainingFraction < 0.15 && (!primary || short.remainingFraction < primary.remainingFraction))
+      ) ? short : primary
+      const pillPrefix = !pillBucket ? (unavailable ? familyShort : t('Wk', '周')) : (isWeeklyBucket(pillBucket) ? t('Wk', '周') : windowLabel(pillBucket))
+      const pillValue = pillBucket ? pct(pillBucket.remainingFraction) : unavailable ? t('n/a', '未开通') : error ? '!' : '…'
+      const displayError = formatQuotaError(quota, error)
       const baseTooltip = unavailable
         ? `${family}${t(' is not included in this account', ' 未包含在当前账号的订阅中')}${attribution ? ` · ${attribution}` : ''}`
-        : pillTitle(primary, short, error, family)
+        : pillTitle(primary, short, displayError, family)
       // Name the account behind the number: two signed-in plans must never look
       // like one shared quota.
       const tooltipBase = !unavailable && primary && attribution.length > 0
@@ -1950,7 +1968,7 @@ window.__ModuleLoader__.load({
           'data-agy-quota-entitled': unavailable ? 'false' : primary ? 'true' : 'pending',
           onClick: () => { setOpen(!open); if (!open) void refresh(false) },
         },
-          primary ? bar(primary.remainingFraction, 24, 4) : null,
+          pillBucket ? bar(pillBucket.remainingFraction, 24, 4) : null,
           h('span', { style: { display: 'inline-flex', alignItems: 'baseline', gap: 3, fontVariantNumeric: 'tabular-nums' } },
             h('span', null, pillPrefix),
             ' ',
@@ -2011,7 +2029,7 @@ window.__ModuleLoader__.load({
               t(`${family} is not included in this account${planText ? ` (${planText})` : ''}`, `${family} 未包含在此账号的订阅中${planText ? `（${planText}）` : ''}`),
               h('div', { style: { marginTop: 4, opacity: 0.72 } },
                 t('Switch to an account that offers it, or pick another model.', '请切换到有该权限的账号，或改选其他模型。')))
-            : !primary ? h('div', { style: { opacity: 0.68, whiteSpace: 'normal' } }, error || t('Loading…', '读取中…')) : null,
+            : !primary ? h('div', { style: { opacity: 0.68, whiteSpace: 'normal' } }, displayError || t('Loading…', '读取中…')) : null,
           primary ? h('div', {
             key: primary.id || 'primary',
             'data-bucket-window': primary.window || primary.id,
@@ -2065,7 +2083,14 @@ window.__ModuleLoader__.load({
             },
               h('span', { style: { opacity: 0.76 } }, windowLabel(b)),
               paused ? h('span') : bar(b.remainingFraction, 44, 4),
-              h('span', { style: { fontVariantNumeric: 'tabular-nums', fontWeight: 500, textAlign: 'right' } }, paused ? t('n/a', '不适用') : pct(b.remainingFraction)),
+              h('span', {
+                style: {
+                  fontVariantNumeric: 'tabular-nums',
+                  fontWeight: 500,
+                  textAlign: 'right',
+                  color: !paused && b.remainingFraction < 0.15 ? 'var(--dsw-alias-state-error-primary)' : 'inherit',
+                },
+              }, paused ? t('n/a', '不适用') : pct(b.remainingFraction)),
               h('span', { style: { opacity: 0.55, textAlign: 'right', fontSize: 11, fontVariantNumeric: 'tabular-nums' } }, paused ? '' : resetLabel(b.resetTime)))
           })) : null,
           attribution ? h('div', {
@@ -2226,15 +2251,32 @@ window.__ModuleLoader__.load({
       zh: {
         lead: '选择插件读取套餐剩余额度的方式',
         rows: [
-          ['官方 CLI', '直接调用本机 agy 命令查询，最安全合规，不显示套餐档位'],
-          ['Cloud Code 直连', '用本地登录凭据直连接口，多显示 Pro / Ultra 档位和模型权限'],
+          ['官方 CLI', '额度仍然走本机 agy；套餐档位向官方核对一次后会一直显示'],
+          ['Cloud Code 直连', '额度和套餐都走官方接口，同时显示档位和模型权限'],
         ],
       },
       en: {
         lead: 'How the plugin reads remaining plan quota',
         rows: [
-          ['Official CLI', 'Queries local agy CLI; safest and policy-aligned, no plan badge'],
-          ['Cloud Code API', 'Calls Google Cloud Code with local credentials; adds Pro / Ultra badges and model entitlements'],
+          ['Official CLI', 'Quota stays on local agy. The plan badge is checked once, then kept'],
+          ['Cloud Code API', 'Quota and plan both come from Cloud Code, including model entitlements'],
+        ],
+      },
+    })
+
+    const quotaSwitchHintProps = () => optionHintProps({
+      zh: {
+        lead: '识别每周与 5 小时窗口额度，低余量或耗尽时自动轮询切换到其他可用账号',
+        rows: [
+          ['≤ 5% / 10% / 20%', '5 小时或每周任一窗口低于阈值且存在更充裕账号时提前切换，避开中途报错'],
+          ['仅耗尽时切号', '保留会话缓存亲和，直到 5 小时或每周归零或上游报错再切号'],
+        ],
+      },
+      en: {
+        lead: 'Monitors both weekly and 5-hour quota windows and rotates to another healthy account when low or exhausted',
+        rows: [
+          ['≤ 5% / 10% / 20%', 'Proactively rotates before hitting 0% whenever another healthier account is available'],
+          ['Exhausted only', 'Keeps session cache affinity until a window hits 0% or upstream reports quota reached'],
         ],
       },
     })
@@ -2319,6 +2361,13 @@ window.__ModuleLoader__.load({
     const quotaSourceOptions = () => [
       { value: 'cli', label: t('Official CLI', '官方 CLI') },
       { value: 'cloudcode', label: t('Cloud Code API', 'Cloud Code 直连') },
+    ]
+
+    const quotaSwitchOptions = () => [
+      { value: 5, label: t('≤ 5% auto-switch', '≤ 5% 自动切号') },
+      { value: 10, label: t('≤ 10% auto-switch', '≤ 10% 自动切号') },
+      { value: 20, label: t('≤ 20% auto-switch', '≤ 20% 自动切号') },
+      { value: 0, label: t('Exhausted only', '仅耗尽时切号') },
     ]
 
     /** Long-decode choices: Antigravity's control over how far one reply may run. */
@@ -2547,6 +2596,16 @@ window.__ModuleLoader__.load({
               open: openKey === 'quotaSource',
               onToggle: (next) => setOpenKey(next ? 'quotaSource' : null),
               onChange: (v) => void applyPatch({ quotaSource: v }),
+            }),
+            h(ChoiceRow, {
+              label: t('Quota rotation', '额度切号'),
+              ...quotaSwitchHintProps(),
+              options: quotaSwitchOptions(),
+              value: typeof status.quotaSwitchThreshold === 'number' ? status.quotaSwitchThreshold : 5,
+              disabled: busy,
+              open: openKey === 'quotaSwitch',
+              onToggle: (next) => setOpenKey(next ? 'quotaSwitch' : null),
+              onChange: (v) => void applyPatch({ quotaSwitchThreshold: v }),
             }))
             : null,
           status ? h(DisplayAliases, { status, client: props.client, onStatus: adoptStatus }) : null,

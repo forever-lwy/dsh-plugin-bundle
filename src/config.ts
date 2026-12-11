@@ -84,6 +84,9 @@ export const QUOTA_SOURCES = ['cli', 'cloudcode'] as const
 /** One quota query source mode. */
 export type QuotaSource = typeof QUOTA_SOURCES[number]
 
+/** Default proactive rotation threshold, in percent of remaining quota. */
+export const DEFAULT_QUOTA_SWITCH_THRESHOLD = 5
+
 /** Validated plugin configuration. */
 export interface Config {
   /** Provider route id shown in the model picker. */
@@ -94,7 +97,7 @@ export interface Config {
   modelDisplayNames: Volatile<Record<string, string>>
   /** Absolute path of the `agy` executable; empty resolves `~/.local/bin/agy`, then `agy` on PATH. */
   command: string
-  /** Isolated Antigravity home for ACP sessions; empty uses `$DSH_HOME/cache/antigravity-acp`. */
+  /** Isolated Antigravity home for ACP sessions; empty uses `$DSH_HOME/storages/antigravity-acp`. */
   home: string
   /**
    * Every account of the pool, the machine account included as the entry with
@@ -152,6 +155,8 @@ export interface Config {
   promptCloak: Volatile<boolean>
   /** How plan quota is queried (`cli` or `cloudcode`); see {@link QUOTA_SOURCES}. */
   quotaSource: Volatile<QuotaSource>
+  /** Proactive account rotation threshold in percent `0..50`; `0` switches only on hard 0% exhaustion or quota error. */
+  quotaSwitchThreshold: Volatile<number>
 }
 
 function maybeVolatile<T>(schema: T): T {
@@ -205,6 +210,7 @@ export const Config: z<Config> = z.object({
   engineMode: maybeVolatile(z.union(ENGINE_MODES).default('native')),
   promptCloak: maybeVolatile(z.boolean().default(true)),
   quotaSource: maybeVolatile(z.union(QUOTA_SOURCES).default('cli')),
+  quotaSwitchThreshold: maybeVolatile(z.number().step(1).min(0).max(50).default(DEFAULT_QUOTA_SWITCH_THRESHOLD)),
   // The published schemastery declarations type `.volatile()` fields as plain values.
 }) as unknown as z<Config>
 
@@ -254,4 +260,13 @@ export function asEngineMode(value: unknown): EngineMode | undefined {
  */
 export function asQuotaSource(value: unknown): QuotaSource | undefined {
   return typeof value === 'string' && (QUOTA_SOURCES as readonly string[]).includes(value) ? value as QuotaSource : undefined
+}
+
+/**
+ * Narrow an arbitrary value to the proactive quota rotation threshold.
+ * @param value - requested percent.
+ * @returns the integer percent in `0..50`, or undefined when it is not.
+ */
+export function asQuotaSwitchThreshold(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 50 ? value : undefined
 }

@@ -30,6 +30,13 @@ export interface CatalogAvailableModel {
   enabled: boolean
 }
 
+/** Cached model inventory of one configured account. */
+export interface AccountCatalogEntry {
+  models: CatalogModel[]
+  effortsByModel?: Record<string, Effort[]>
+  maxTokensByModel?: Record<string, number>
+}
+
 /**
  * Whether one id is offered by an allowlist that may only narrow.
  * @param id - family id.
@@ -115,6 +122,8 @@ export class ModelCatalog {
   private byModel = new Map<string, Effort[]>()
   /** Upstream max input tokens per model family, when discovered. */
   private maxTokens = new Map<string, number>()
+  /** Per-account observed model inventories, persisted alongside the union cache. */
+  private accountCatalogs = new Map<string, AccountCatalogEntry>()
   /** Latest `availableModels` snapshot, kept for later option updates. */
   private available: readonly AvailableModel[] | undefined
   /** Whether a live ACP session has reported the catalog. */
@@ -207,6 +216,82 @@ export class ModelCatalog {
   }
 
   /**
+   * Cached model inventory remembered for one account.
+   * @param accountId - account key.
+   * @returns a defensive copy of the cached inventory, or undefined when none was saved.
+   */
+  accountInventory(accountId: string): AccountCatalogEntry | undefined {
+    const entry = this.accountCatalogs.get(accountId)
+    if (entry === undefined) return undefined
+    return cloneAccountEntry(entry)
+  }
+
+  /**
+   * Persist one account's observed model inventory in the catalog cache.
+   * @param accountId - account key.
+   * @param entry - observed models and metadata for that account.
+   * @param persist - whether to flush `catalog.json` immediately when the entry changed.
+   * @returns whether the cached entry changed.
+   */
+  setAccountInventory(accountId: string, entry: AccountCatalogEntry, persist = true): boolean {
+    const normalized = normalizeAccountEntry(entry)
+    if (normalized === undefined) return false
+    const prev = this.accountCatalogs.get(accountId)
+    if (prev !== undefined && JSON.stringify(prev) === JSON.stringify(normalized)) return false
+    this.accountCatalogs.set(accountId, normalized)
+    if (persist) this.save()
+    return true
+  }
+
+  /**
+   * Drop one account's cached inventory (for example after sign-out).
+   * @param accountId - account key.
+   * @param persist - whether to flush `catalog.json` immediately when an entry was removed.
+   * @returns whether an entry was removed.
+   */
+  forgetAccount(accountId: string, persist = true): boolean {
+    const removed = this.accountCatalogs.delete(accountId)
+    if (removed && persist) this.save()
+    return removed
+  }
+
+  /**
+   * Remove cached inventories belonging to accounts no longer configured.
+   * @param validIds - current account ids.
+   * @returns whether any stale entry was dropped.
+   */
+  pruneAccounts(validIds: ReadonlySet<string>): boolean {
+    let changed = false
+    for (const id of [...this.accountCatalogs.keys()]) {
+      if (!validIds.has(id)) {
+        this.accountCatalogs.delete(id)
+        changed = true
+      }
+    }
+    if (changed) this.save()
+    return changed
+  }
+
+  /**
+   * Fold `thought_level` option values into the catalog's fallback effort list
+   * without touching `advertised` models.
+   * @param options - options from `session/new`, `session/load`, or `config_option_update`.
+   * @returns whether the global effort list changed.
+   */
+  observeEffortOptions(options: readonly AcpConfigOption[] | undefined): boolean {
+    if (options === undefined) return false
+    const levelOption = options.find(o => o.id === 'thought_level' || o.category === 'thought_level')
+    if (levelOption?.options === undefined) return false
+    const offered = levelOption.options.map(o => o.value).filter((v): v is Effort => (EFFORTS as readonly string[]).includes(v))
+    if (offered.length === 0) return false
+    const next = EFFORTS.filter(e => offered.includes(e))
+    if (JSON.stringify(next) === JSON.stringify(this.efforts)) return false
+    this.efforts = next
+    this.save()
+    return true
+  }
+
+  /**
    * Merge per-account model inventories into the provider-level catalog union.
    * An account on Ultra may offer `claude-opus-5-5` + `gemini-4-argon` while a
    * promotional/student Pro account offers `claude-opus-4-6-thinking`; the
@@ -216,6 +301,8 @@ export class ModelCatalog {
    * @param effortsByModel - merged per-model efforts across accounts.
    * @param maxTokensByModel - merged per-model context windows across accounts.
    * @param visible - provider allowlist.
+   * @param preserveExisting - when true (other active accounts are still unobserved),
+   * retain previously known/cached families not yet in `inventories`.
    * @returns whether the offered list changed.
    */
   mergeAccountInventories(
@@ -223,6 +310,7 @@ export class ModelCatalog {
     effortsByModel: Readonly<Record<string, readonly Effort[]>>,
     maxTokensByModel: Readonly<Record<string, number>>,
     visible?: readonly string[],
+    preserveExisting = false,
   ): boolean {
     if (visible !== undefined) this.visible = [...visible]
     const union: CatalogModel[] = []
@@ -232,6 +320,13 @@ export class ModelCatalog {
         if (seen.has(item.id)) continue
         seen.add(item.id)
         union.push({ id: item.id, name: item.name })
+      }
+    }
+    if (preserveExisting) {
+      for (const existing of this.advertised) {
+        if (seen.has(existing.id)) continue
+        seen.add(existing.id)
+        union.push({ id: existing.id, name: existing.name })
       }
     }
     if (union.length === 0) return false
@@ -317,6 +412,10 @@ export class ModelCatalog {
 
   private save(): void {
     try {
+      const accountCatalogs: Record<string, AccountCatalogEntry> = {}
+      for (const [id, entry] of this.accountCatalogs) {
+        accountCatalogs[id] = cloneAccountEntry(entry)
+      }
       writeFileSync(this.cachePath, `${JSON.stringify({
         // Persist the advertised set, not the narrowed one: a later widen of
         // the allowlist must be able to restore families the CLI reported.
@@ -324,6 +423,7 @@ export class ModelCatalog {
         efforts: this.efforts,
         byModel: Object.fromEntries(this.byModel),
         maxTokens: Object.fromEntries(this.maxTokens),
+        ...(Object.keys(accountCatalogs).length > 0 ? { accountCatalogs } : {}),
       }, null, 2)}\n`)
     } catch (_cacheWrite) {
       // The cache only speeds up the next cold start.
@@ -338,6 +438,7 @@ export class ModelCatalog {
         efforts?: string[]
         byModel?: Record<string, string[]>
         maxTokens?: Record<string, number>
+        accountCatalogs?: Record<string, unknown>
       }
       if (Array.isArray(parsed.efforts)) {
         const efforts = parsed.efforts.filter((v): v is Effort => (EFFORTS as readonly string[]).includes(v))
@@ -353,6 +454,13 @@ export class ModelCatalog {
       if (parsed.maxTokens !== null && typeof parsed.maxTokens === 'object') {
         for (const [id, tokens] of Object.entries(parsed.maxTokens)) {
           if (typeof tokens === 'number' && tokens > 0) this.maxTokens.set(id, tokens)
+        }
+      }
+      if (parsed.accountCatalogs !== null && typeof parsed.accountCatalogs === 'object' && !Array.isArray(parsed.accountCatalogs)) {
+        for (const [accountId, rawEntry] of Object.entries(parsed.accountCatalogs)) {
+          if (accountId.trim().length === 0) continue
+          const normalized = normalizeAccountEntry(rawEntry)
+          if (normalized !== undefined) this.accountCatalogs.set(accountId, normalized)
         }
       }
       for (const id of [...this.byModel.keys()]) {
@@ -380,5 +488,62 @@ export class ModelCatalog {
       // A corrupt cache falls back to the built-in families.
       return undefined
     }
+  }
+}
+
+function normalizeAccountEntry(raw: unknown): AccountCatalogEntry | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const record = raw as {
+    models?: unknown
+    effortsByModel?: unknown
+    maxTokensByModel?: unknown
+  }
+  if (!Array.isArray(record.models)) return undefined
+  const models: CatalogModel[] = []
+  const seen = new Set<string>()
+  for (const item of record.models) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) continue
+    const id = (item as { id?: unknown }).id
+    const name = (item as { name?: unknown }).name
+    if (typeof id !== 'string' || id.trim().length === 0 || seen.has(id)) continue
+    seen.add(id)
+    models.push({ id, name: typeof name === 'string' && name.length > 0 ? name : id })
+  }
+  if (models.length === 0) return undefined
+  let effortsByModel: Record<string, Effort[]> | undefined
+  if (record.effortsByModel !== null && typeof record.effortsByModel === 'object' && !Array.isArray(record.effortsByModel)) {
+    const out: Record<string, Effort[]> = {}
+    for (const [id, values] of Object.entries(record.effortsByModel as Record<string, unknown>)) {
+      if (!Array.isArray(values)) continue
+      out[id] = EFFORTS.filter(e => values.includes(e))
+    }
+    if (Object.keys(out).length > 0) effortsByModel = out
+  }
+  let maxTokensByModel: Record<string, number> | undefined
+  if (record.maxTokensByModel !== null && typeof record.maxTokensByModel === 'object' && !Array.isArray(record.maxTokensByModel)) {
+    const out: Record<string, number> = {}
+    for (const [id, tokens] of Object.entries(record.maxTokensByModel as Record<string, unknown>)) {
+      if (typeof tokens === 'number' && Number.isFinite(tokens) && tokens > 0) out[id] = tokens
+    }
+    if (Object.keys(out).length > 0) maxTokensByModel = out
+  }
+  return {
+    models,
+    ...(effortsByModel !== undefined ? { effortsByModel } : {}),
+    ...(maxTokensByModel !== undefined ? { maxTokensByModel } : {}),
+  }
+}
+
+function cloneAccountEntry(entry: AccountCatalogEntry): AccountCatalogEntry {
+  const effortsByModel: Record<string, Effort[]> | undefined = entry.effortsByModel === undefined
+    ? undefined
+    : Object.fromEntries(Object.entries(entry.effortsByModel).map(([id, list]) => [id, [...list]]))
+  const maxTokensByModel: Record<string, number> | undefined = entry.maxTokensByModel === undefined
+    ? undefined
+    : { ...entry.maxTokensByModel }
+  return {
+    models: entry.models.map(m => ({ ...m })),
+    ...(effortsByModel !== undefined ? { effortsByModel } : {}),
+    ...(maxTokensByModel !== undefined ? { maxTokensByModel } : {}),
   }
 }

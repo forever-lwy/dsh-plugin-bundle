@@ -917,6 +917,70 @@ export function parseVerificationRequired(body: unknown): { message: string, ver
 }
 
 /**
+ * Read only the subscription plan (`loadCodeAssist`). Quota windows stay on
+ * `agy -p /usage`. The caller caches the result; this function does not.
+ * @param options - account layout, environment, command runner, and optional transport override.
+ * @returns the plan, or undefined when the account is unsigned-in or the endpoint did not answer.
+ * @throws {VerificationRequiredError} when Google demands browser verification.
+ */
+export async function readSubscriptionPlan(options: {
+  layout: AccountLayout
+  env?: NodeJS.ProcessEnv
+  runCommand: CommandRunner
+  transport?: CloudCodeTransport
+  platform?: NodeJS.Platform
+  unhealthyHosts?: Map<string, number>
+}): Promise<{ subscriptionTier: SubscriptionTier, subscriptionName?: string } | undefined> {
+  const cred = await readAccountOAuthCredential(options.layout, options.runCommand, options.platform)
+  if (cred === undefined) return undefined
+
+  const unhealthyHosts = options.unhealthyHosts ?? new Map<string, number>()
+  const transport = options.transport ?? createCloudCodeTransport(options.runCommand)
+  let accessToken = cred.accessToken
+  const needsRefresh = accessToken.length === 0
+    || (cred.expiryMs !== undefined && cred.expiryMs <= Date.now() + TOKEN_REFRESH_SKEW_MS)
+  if (needsRefresh && cred.refreshToken !== undefined) {
+    const refreshed = await refreshAccessToken(cred.refreshToken, transport, options.env)
+    if (refreshed !== undefined) accessToken = refreshed
+  }
+  if (accessToken.length === 0) return undefined
+
+  let loadRes = await postWithFallback(
+    '/v1internal:loadCodeAssist',
+    accessToken,
+    { metadata: { ideType: 'ANTIGRAVITY' } },
+    transport,
+    unhealthyHosts,
+    options.env,
+  )
+  if (loadRes.status === 401 && cred.refreshToken !== undefined) {
+    const refreshed = await refreshAccessToken(cred.refreshToken, transport, options.env)
+    if (refreshed !== undefined) {
+      accessToken = refreshed
+      loadRes = await postWithFallback(
+        '/v1internal:loadCodeAssist',
+        accessToken,
+        { metadata: { ideType: 'ANTIGRAVITY' } },
+        transport,
+        unhealthyHosts,
+        options.env,
+      )
+    }
+  }
+  if (loadRes.status === 403) {
+    const verification = parseVerificationRequired(loadRes.body)
+    if (verification !== undefined) throw new VerificationRequiredError(verification.message, verification.verificationUrl)
+    return undefined
+  }
+  if (loadRes.status < 200 || loadRes.status >= 300) return undefined
+  const tierInfo = parseLoadCodeAssist(loadRes.body)
+  return {
+    subscriptionTier: tierInfo.subscriptionTier,
+    ...(tierInfo.subscriptionName !== undefined ? { subscriptionName: tierInfo.subscriptionName } : {}),
+  }
+}
+
+/**
  * Inspect one Antigravity account directly against Cloud Code PA (`loadCodeAssist`,
  * `retrieveUserQuotaSummary`, `fetchAvailableModels`).
  * @param options - account layout, environment, command runner, and optional transport override.

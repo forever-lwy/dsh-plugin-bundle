@@ -11,7 +11,7 @@
  */
 
 import { execFileSync } from 'node:child_process'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, writeFileSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, writeFileSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import type { EngineMode } from './config.ts'
@@ -68,6 +68,20 @@ export interface ResolveBinaryOptions {
   home?: string
 }
 
+function isUsableBinary(candidate: string, platform: NodeJS.Platform): boolean {
+  try {
+    const st = statSync(candidate)
+    return st.isFile() && (platform !== 'win32' || st.size > 0)
+  } catch (_missingBinary) {
+    return false
+  }
+}
+
+function sameResolvedPath(left: string, right: string, platform: NodeJS.Platform = process.platform): boolean {
+  const a = resolve(left)
+  const b = resolve(right)
+  return platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
+}
 function splitPathDirs(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
   const raw = env.PATH ?? env.Path ?? ''
   const sep = platform === 'win32' ? ';' : delimiter
@@ -86,12 +100,12 @@ function splitPathDirs(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): strin
  * @returns the executable path.
  */
 export function resolveAgyBinary(configured: string, options: ResolveBinaryOptions = {}): string {
+  const platform = options.platform ?? process.platform
   if (configured.length > 0) {
     if (!isAbsolute(configured)) throw new Error(`antigravity-acp: command must be an absolute path, got ${configured}`)
     if (!existsSync(configured)) throw new Error(`antigravity-acp: configured agy binary not found at ${configured}`)
     return configured
   }
-  const platform = options.platform ?? process.platform
   const env = options.env ?? process.env
   const home = options.home ?? homedir()
   const exeName = platform === 'win32' ? 'agy.exe' : 'agy'
@@ -108,7 +122,7 @@ export function resolveAgyBinary(configured: string, options: ResolveBinaryOptio
   for (const dir of splitPathDirs(env, platform)) {
     candidates.push(join(dir, exeName))
   }
-  const found = candidates.find(candidate => existsSync(candidate))
+  const found = candidates.find(candidate => isUsableBinary(candidate, platform))
   if (found === undefined) {
     throw new Error('antigravity-acp: the Antigravity CLI (agy) was not found; install it from https://antigravity.google/docs/install?tab=cli and sign in once with `agy`')
   }
@@ -166,13 +180,184 @@ export function assertSupportedAgyVersion(version: string, binary: string): void
   }
 }
 
+function resolveDshHome(env: Readonly<NodeJS.ProcessEnv> = process.env): string {
+  return env.DSH_HOME && env.DSH_HOME.length > 0 ? env.DSH_HOME : join(homedir(), '.dsh')
+}
+
 /**
- * Default isolated home.
+ * Legacy default isolated home used before persistent account sandboxes moved
+ * out of the cache tree.
+ * @param env - optional environment override for tests.
  * @returns `$DSH_HOME/cache/antigravity-acp`, or `~/.dsh/cache/antigravity-acp`.
  */
-export function defaultHome(): string {
-  const dshHome = process.env.DSH_HOME && process.env.DSH_HOME.length > 0 ? process.env.DSH_HOME : join(homedir(), '.dsh')
-  return join(dshHome, 'cache', 'antigravity-acp')
+export function legacyDefaultHome(env: Readonly<NodeJS.ProcessEnv> = process.env): string {
+  return join(resolveDshHome(env), 'cache', 'antigravity-acp')
+}
+
+/**
+ * Default isolated home.
+ * @param env - optional environment override for tests.
+ * @returns `$DSH_HOME/storages/antigravity-acp`, or `~/.dsh/storages/antigravity-acp`.
+ */
+export function defaultHome(env: Readonly<NodeJS.ProcessEnv> = process.env): string {
+  return join(resolveDshHome(env), 'storages', 'antigravity-acp')
+}
+
+function isRegularFile(path: string): boolean {
+  try {
+    return lstatSync(path).isFile()
+  } catch (_unreadableFile) {
+    // Missing or unreadable entries are treated as absent.
+    return false
+  }
+}
+
+function hasRegularFile(dir: string): boolean {
+  let entries: string[]
+  try {
+    entries = readdirSync(dir)
+  } catch (_unreadableDir) {
+    // Unreadable directories carry no recoverable regular files.
+    return false
+  }
+  for (const name of entries) {
+    const entryPath = join(dir, name)
+    let st: ReturnType<typeof lstatSync>
+    try {
+      st = lstatSync(entryPath)
+    } catch (_unreadableEntry) {
+      // Skip entries that vanish or cannot be stat'd.
+      continue
+    }
+    if (st.isFile()) return true
+    if (st.isDirectory() && hasRegularFile(entryPath)) return true
+  }
+  return false
+}
+
+const CROSS_OR_LOCKED_CODES = new Set(['EXDEV', 'EPERM', 'EACCES', 'EBUSY'])
+
+function movePath(src: string, dst: string): void {
+  try {
+    renameSync(src, dst)
+    return
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code
+    if (!code || !CROSS_OR_LOCKED_CODES.has(code)) throw error
+  }
+  try {
+    cpSync(src, dst, { recursive: true, verbatimSymlinks: true })
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code
+    if (code !== 'EPERM' && code !== 'ENOTSUP' && code !== 'EACCES') throw error
+    cpSync(src, dst, {
+      recursive: true,
+      filter: (entryPath) => {
+        try {
+          return !lstatSync(entryPath).isSymbolicLink()
+        } catch (_vanishedEntry) {
+          // Skip entries that vanish during copy.
+          return false
+        }
+      },
+    })
+  }
+  try {
+    rmSync(src, { recursive: true, force: true })
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code
+    if (code !== 'EPERM' && code !== 'EACCES' && code !== 'EBUSY') throw error
+  }
+}
+
+/**
+ * Move persistent account sandboxes and catalog state from the legacy cache
+ * directory into `targetHome`, ignoring wiped skeletons that hold only empty
+ * directories or broken symlinks.
+ * @param targetHome - destination persistent home.
+ * @param legacyHome - legacy cache home to migrate from.
+ * @returns whether anything moved and the list of migrated account ids.
+ */
+export function migrateLegacyHome(
+  targetHome: string = defaultHome(),
+  legacyHome: string = legacyDefaultHome(),
+): { moved: boolean; accountsMoved: string[] } {
+  if (sameResolvedPath(targetHome, legacyHome) || !existsSync(legacyHome) || !hasRegularFile(legacyHome)) {
+    return { moved: false, accountsMoved: [] }
+  }
+  const accountsMoved: string[] = []
+  if (!existsSync(targetHome)) {
+    mkdirSync(dirname(targetHome), { recursive: true })
+    movePath(legacyHome, targetHome)
+    const targetAccounts = join(targetHome, 'accounts')
+    if (existsSync(targetAccounts)) {
+      let entries: string[]
+      try {
+        entries = readdirSync(targetAccounts)
+      } catch (_unreadableAccounts) {
+        // An unreadable target accounts directory yields no account list.
+        entries = []
+      }
+      for (const name of entries) {
+        let isDir = false
+        try {
+          isDir = lstatSync(join(targetAccounts, name)).isDirectory()
+        } catch (_unreadableAccount) {
+          // Skip entries that vanish between readdir and lstat.
+          isDir = false
+        }
+        if (isDir) accountsMoved.push(name)
+      }
+    }
+    return { moved: true, accountsMoved }
+  }
+  const legacyAccounts = join(legacyHome, 'accounts')
+  const targetAccounts = join(targetHome, 'accounts')
+  if (existsSync(legacyAccounts)) {
+    let entries: string[]
+    try {
+      entries = readdirSync(legacyAccounts)
+    } catch (_unreadableLegacyAccounts) {
+      // Unreadable legacy accounts dir cannot be enumerated.
+      entries = []
+    }
+    for (const name of entries) {
+      const src = join(legacyAccounts, name)
+      const dst = join(targetAccounts, name)
+      let isDir = false
+      try {
+        isDir = lstatSync(src).isDirectory()
+      } catch (_unreadableLegacyAccount) {
+        // Skip entries that vanish between readdir and lstat.
+        isDir = false
+      }
+      if (!isDir || !hasRegularFile(src)) continue
+      if (existsSync(dst)) {
+        let dstIsEmptyDir = false
+        try {
+          dstIsEmptyDir = lstatSync(dst).isDirectory() && !hasRegularFile(dst)
+        } catch (_unreadableDst) {
+          // Leave unreadable existing targets untouched.
+          dstIsEmptyDir = false
+        }
+        if (!dstIsEmptyDir) continue
+        rmSync(dst, { recursive: true, force: true })
+      }
+      mkdirSync(targetAccounts, { recursive: true })
+      movePath(src, dst)
+      accountsMoved.push(name)
+    }
+  }
+  let movedTopLevel = false
+  for (const name of ['catalog.json', 'session-index.json']) {
+    const src = join(legacyHome, name)
+    const dst = join(targetHome, name)
+    if (!existsSync(dst) && isRegularFile(src)) {
+      movePath(src, dst)
+      movedTopLevel = true
+    }
+  }
+  return { moved: accountsMoved.length > 0 || movedTopLevel, accountsMoved }
 }
 
 /**
@@ -183,37 +368,79 @@ export function defaultHome(): string {
  * @param home - isolated `--gemini-dir` root.
  * @param userHome - user home owning the source token file.
  */
-export function syncOAuthToken(home: string, userHome: string = homedir()): void {
+export function syncOAuthToken(home: string, userHome: string = homedir(), mirrorToCli = false): void {
   const appData = join(home, 'agy')
   const dst = join(appData, 'antigravity-oauth-token')
+  const cliDir = join(userHome, '.gemini', 'antigravity-cli')
+  const cliTok = join(cliDir, 'antigravity-oauth-token')
   const sources = [
-    join(userHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+    cliTok,
     join(userHome, '.gemini', 'antigravity', 'antigravity-oauth-token'),
   ]
-  let newestSrc: { path: string; mtimeMs: number } | undefined
+  let newestSrc: { path: string; mtimeMs: number; atime: Date; mtime: Date } | undefined
   for (const candidate of sources) {
     try {
       const st = statSync(candidate)
       if (st.size > 0 && (newestSrc === undefined || st.mtimeMs > newestSrc.mtimeMs)) {
-        newestSrc = { path: candidate, mtimeMs: st.mtimeMs }
+        newestSrc = { path: candidate, mtimeMs: st.mtimeMs, atime: st.atime, mtime: st.mtime }
       }
     } catch (_missingSrc) {
       // Source token file does not exist.
     }
   }
-  if (newestSrc === undefined) return
+  let dstStat: ReturnType<typeof statSync> | undefined
   try {
-    const dstStat = statSync(dst)
-    if (dstStat.size > 0 && dstStat.mtimeMs >= newestSrc.mtimeMs) return
+    const st = statSync(dst)
+    if (st.size > 0) dstStat = st
   } catch (_missingDst) {
     // Destination token file does not exist yet.
   }
-  mkdirSync(appData, { recursive: true })
-  copyFileSync(newestSrc.path, dst)
-  try {
-    chmodSync(dst, 0o600)
-  } catch (_advisoryMode) {
-    // Mode bits are advisory on Windows.
+  if (newestSrc !== undefined && (dstStat === undefined || newestSrc.mtimeMs > dstStat.mtimeMs)) {
+    mkdirSync(appData, { recursive: true })
+    copyFileSync(newestSrc.path, dst)
+    try {
+      chmodSync(dst, 0o600)
+    } catch (_advisoryMode) {
+      // Mode bits are advisory on Windows.
+    }
+    try {
+      utimesSync(dst, newestSrc.atime, newestSrc.mtime)
+    } catch (_advisoryTime) {
+      // Best-effort timestamp preservation.
+    }
+    try {
+      const st = statSync(dst)
+      if (st.size > 0) dstStat = st
+    } catch (_unreadableDst) {
+      // Ignore if unreadable immediately after write.
+    }
+  }
+  // On file-backed hosts (Windows / headless Linux), mirror a newer or pre-seeded
+  // `agy/antigravity-oauth-token` back to `<userHome>/.gemini/antigravity-cli`
+  // so `agy -p /usage` (which reads `%USERPROFILE%/.gemini/antigravity-cli`) stays
+  // aligned with `agy acp --gemini-dir <home> --app-data-dir agy`.
+  if (mirrorToCli && dstStat !== undefined && !sameResolvedPath(userHome, homedir())) {
+    let cliStat: ReturnType<typeof statSync> | undefined
+    try {
+      const st = statSync(cliTok)
+      if (st.size > 0) cliStat = st
+    } catch (_missingCli) {
+      // CLI token file does not exist yet.
+    }
+    if (cliStat === undefined || dstStat.mtimeMs > cliStat.mtimeMs) {
+      mkdirSync(cliDir, { recursive: true })
+      copyFileSync(dst, cliTok)
+      try {
+        chmodSync(cliTok, 0o600)
+      } catch (_advisoryMode) {
+        // Mode bits are advisory on Windows.
+      }
+      try {
+        utimesSync(cliTok, dstStat.atime, dstStat.mtime)
+      } catch (_advisoryTime) {
+        // Best-effort timestamp preservation.
+      }
+    }
   }
 }
 

@@ -5,7 +5,7 @@
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -437,44 +437,109 @@ test('runtime defaults quotaSource to cli (agy /usage only) and live-switches to
 
   assert.equal(runtime.status().quotaSource, 'cli')
   await runtime.refreshAccountEmails({ force: true })
-  assert.equal(cloudCodeCalls, 0, 'refreshAccountEmails never hits Cloud Code in default cli mode')
+  assert.equal(cloudCodeCalls, 1, 'a signed-in cli account learns its plan once from loadCodeAssist')
   assert.equal(usageCliCalls, 0, 'refreshAccountEmails does not spawn agy /usage in cli mode')
+  assert.equal(runtime.accounts().find(row => row.id === 'cli-acc')?.subscriptionTier, 'PRO')
 
   const cliSnap = await runtime.quotaFor('cli-acc', true)
   assert.equal(cliSnap.status, 'ok')
-  assert.equal(cliSnap.subscriptionTier, undefined)
-  assert.equal(cliSnap.subscriptionName, undefined)
+  assert.equal(cliSnap.subscriptionTier, 'PRO')
+  assert.equal(cliSnap.subscriptionName, 'Google AI Pro')
   assert.equal(cliSnap.groups[0].buckets[0].remainingFraction, 0.93)
-  assert.equal(cloudCodeCalls, 0)
+  assert.equal(cloudCodeCalls, 1, 'cli quota reuses the remembered plan')
   assert.equal(usageCliCalls, 1)
+  assert.equal(runtime.accounts().find(row => row.id === 'cli-acc')?.subscriptionTier, 'PRO')
+
+  const cliSnapCached = await runtime.quotaFor('cli-acc', true)
+  assert.equal(cliSnapCached.subscriptionTier, 'PRO')
+  assert.equal(cliSnapCached.groups[0].buckets[0].remainingFraction, 0.93)
+  assert.equal(cloudCodeCalls, 1, 'a later cli quota read reuses the remembered plan')
+  assert.equal(usageCliCalls, 2)
 
   const ccStatus = runtime.configure({ quotaSource: 'cloudcode' })
   assert.equal(ccStatus.quotaSource, 'cloudcode')
+  await runtime.refreshAccountEmails()
   const ccSnap = await runtime.quotaFor('cli-acc', true)
   assert.equal(ccSnap.status, 'ok')
   assert.equal(ccSnap.subscriptionTier, 'PRO')
   assert.equal(ccSnap.subscriptionName, 'Google AI Pro')
   assert.equal(ccSnap.groups[0].buckets[0].remainingFraction, 0.91)
-  assert.ok(cloudCodeCalls >= 3)
-  assert.equal(usageCliCalls, 1)
+  assert.ok(cloudCodeCalls >= 4)
+  assert.equal(usageCliCalls, 2)
   const ccRow = runtime.accounts().find(row => row.id === 'cli-acc')
   assert.equal(ccRow?.subscriptionTier, 'PRO')
   assert.equal(ccRow?.subscriptionName, 'Google AI Pro')
 
   const cloudCallsBeforeSwitchBack = cloudCodeCalls
   const backStatus = runtime.configure({ quotaSource: 'cli' })
+  await runtime.refreshAccountEmails()
   assert.equal(backStatus.quotaSource, 'cli')
   const backRow = runtime.accounts().find(row => row.id === 'cli-acc')
-  assert.equal(backRow?.subscriptionTier, undefined)
-  assert.equal(backRow?.subscriptionName, undefined)
+  assert.equal(backRow?.subscriptionTier, 'PRO')
+  assert.equal(backRow?.subscriptionName, 'Google AI Pro')
 
   const cliSnap2 = await runtime.quotaFor('cli-acc', true)
   assert.equal(cliSnap2.status, 'ok')
-  assert.equal(cliSnap2.subscriptionTier, undefined)
-  assert.equal(cliSnap2.subscriptionName, undefined)
+  assert.equal(cliSnap2.subscriptionTier, 'PRO')
+  assert.equal(cliSnap2.subscriptionName, 'Google AI Pro')
   assert.equal(cliSnap2.groups[0].buckets[0].remainingFraction, 0.93)
   assert.equal(cloudCodeCalls, cloudCallsBeforeSwitchBack, 'switching back to cli stops touching Cloud Code')
-  assert.equal(usageCliCalls, 2)
+  assert.equal(usageCliCalls, 3)
+})
+
+test('unsigned-in or disabled accounts never spawn agy -p /usage in cli or cloudcode mode', async () => {
+  const unsigned = makeAccount('unsigned-acc', { withToken: false })
+  const disabled = makeAccount('disabled-acc', { withToken: false })
+  disabled.profile.enabled = false
+  const home = mkdtempSync(join(tmpdir(), 'agy-unsigned-quota-'))
+  let usageCliCalls = 0
+
+  const runtime = new AntigravityRuntime({
+    config: {
+      provider: 'antigravity', displayName: 'Antigravity', command: fake, home,
+      accounts: [unsigned.profile, disabled.profile],
+      contextWindow: 0, defaultEffort: 'high', autoPatch: false, patchScript: join(home, 'missing.py'),
+      maxLiveSessions: 16, idleSessionTtlMs: 600_000, parkSettleMs: 80, keepAliveMs: 1_000,
+      longDecodeContinuations: 3, warmup: false, quotaTtlMs: 60_000, quotaSource: 'cli',
+    },
+    spawnAcp: () => { throw new Error('unexpected ACP spawn') },
+    runCommand: async (argv) => {
+      if (argv.includes('--version')) return { code: 0, stdout: 'fake-agy 1.5.26', stderr: '' }
+      if (argv.includes('find-generic-password')) return { code: 44, stdout: '', stderr: 'not found' }
+      if (argv.includes('/usage')) {
+        usageCliCalls += 1
+        return { code: 0, stdout: '{}', stderr: '' }
+      }
+      return { code: 0, stdout: '', stderr: '' }
+    },
+    readImage: async () => ({ data: 'aW1n', mimeType: 'image/png' }),
+    canReadImages: () => true,
+    log: { info: () => undefined, warn: () => undefined },
+    onModelsChanged: () => undefined,
+  })
+  runtimes.push(runtime)
+
+  const cliModelSnap = await runtime.quotaForModel('gemini-4-hydrogen', true)
+  assert.equal(cliModelSnap.status, 'error')
+  assert.match(cliModelSnap.error ?? '', /not signed in/i)
+  assert.equal(usageCliCalls, 0, 'cli quota read must not spawn agy /usage for an unsigned-in account')
+
+  runtime.configure({ quotaSource: 'cloudcode' })
+  const ccModelSnap = await runtime.quotaForModel('gemini-4-hydrogen', true)
+  assert.equal(ccModelSnap.status, 'error')
+  assert.match(ccModelSnap.error ?? '', /not signed in/i)
+  assert.equal(usageCliCalls, 0, 'cloudcode quota read must not fall back to agy /usage for an unsigned-in account')
+
+  // When every account is disabled, quotaForModel / quotaFor must not fall back to host machine agy /usage.
+  runtime.configure({ accounts: [{ ...unsigned.profile, enabled: false }, disabled.profile], quotaSource: 'cli' })
+  const noneSnap = await runtime.quotaForModel('gemini-4-hydrogen', true)
+  assert.equal(noneSnap.status, 'error')
+  assert.match(noneSnap.error ?? '', /no enabled/i)
+  assert.equal(usageCliCalls, 0, 'disabled pool must not probe host machine via agy /usage')
+
+  const defaultSnap = await runtime.quotaFor(undefined, true)
+  assert.equal(defaultSnap.status, 'error')
+  assert.equal(usageCliCalls, 0)
 })
 
 async function withPlatform(platform, fn) {
@@ -486,3 +551,100 @@ async function withPlatform(platform, fn) {
     Object.defineProperty(process, 'platform', original)
   }
 }
+
+test('losing stored credentials clears cached slot.email, plan metadata, and quota in cloudcode and cli modes', async () => {
+  const accRoot = mkdtempSync(join(tmpdir(), 'agy-lost-cred-'))
+  const home = mkdtempSync(join(tmpdir(), 'agy-lost-cred-home-'))
+  const appDir = join(accRoot, 'gemini', 'agy')
+  const tokenFile = join(appDir, 'antigravity-oauth-token')
+  writeTokenFile(appDir, 'lost@example.com', 'tok-lost')
+
+  const runtime = new AntigravityRuntime({
+    config: {
+      provider: 'antigravity', displayName: 'Antigravity', command: fake, home,
+      accounts: [{ id: 'lost-acc', displayName: '', home: accRoot, enabled: true, env: {} }],
+      contextWindow: 0, defaultEffort: 'high', autoPatch: false, patchScript: join(home, 'missing.py'),
+      maxLiveSessions: 16, idleSessionTtlMs: 600_000, parkSettleMs: 80, keepAliveMs: 1_000,
+      longDecodeContinuations: 3, warmup: false, quotaTtlMs: 60_000, quotaSource: 'cloudcode',
+    },
+    spawnAcp: () => { throw new Error('unexpected ACP spawn') },
+    runCommand: async (argv) => {
+      if (argv.includes('--version')) return { code: 0, stdout: 'fake-agy 1.5.26', stderr: '' }
+      if (argv.includes('find-generic-password')) return { code: 44, stdout: '', stderr: 'not found' }
+      return { code: 0, stdout: '{}', stderr: '' }
+    },
+    readImage: async () => ({ data: 'aW1n', mimeType: 'image/png' }),
+    canReadImages: () => true,
+    log: { info: () => undefined, warn: () => undefined },
+    onModelsChanged: () => undefined,
+    cloudCodeTransport: async (url) => {
+      if (url.endsWith(':loadCodeAssist')) return { status: 200, body: { cloudaicompanionProject: 'proj-lost', paidTier: { id: 'pro', name: 'Google AI Pro' } } }
+      if (url.endsWith(':retrieveUserQuotaSummary')) {
+        return {
+          status: 200,
+          body: {
+            groups: [{
+              displayName: 'Gemini Models',
+              buckets: [{ bucketId: 'gemini-weekly', displayName: 'Weekly', window: 'weekly', remainingFraction: 0.85, resetTime: '2026-12-15T00:00:00Z' }],
+            }],
+          },
+        }
+      }
+      if (url.endsWith(':fetchAvailableModels')) {
+        return {
+          status: 200,
+          body: {
+            models: { 'gemini-4-neon': { displayName: 'Gemini 4 Neon', maxTokens: 1_048_576 } },
+            agentModelSorts: [{ groups: [{ modelIds: ['gemini-4-neon'] }] }],
+          },
+        }
+      }
+      throw new Error(`unexpected ${url}`)
+    },
+  })
+  runtimes.push(runtime)
+
+  try {
+    await runtime.refreshAccountEmails({ force: true })
+    assert.equal(runtime.accounts()[0]?.email, 'lost@example.com')
+    assert.equal(runtime.accounts()[0]?.subscriptionName, 'Google AI Pro')
+
+    const okSnap = await runtime.quotaForModel('gemini-4-neon', true)
+    assert.equal(okSnap.status, 'ok')
+    assert.equal(okSnap.accountLabel, 'lost@example.com')
+    assert.equal(okSnap.subscriptionName, 'Google AI Pro')
+
+    // Simulate cache cleaner deleting the on-disk credential while the runtime is alive.
+    rmSync(tokenFile, { force: true })
+
+    const ccLost = await runtime.quotaForModel('gemini-4-neon', true)
+    assert.equal(ccLost.status, 'error')
+    assert.equal(ccLost.notSignedIn, true)
+    assert.match(ccLost.error ?? '', /not signed in/i)
+    assert.equal(ccLost.accountLabel, 'lost-acc', 'stale email must not appear alongside not-signed-in error')
+    assert.equal(ccLost.subscriptionName, undefined)
+    assert.equal(runtime.accounts()[0]?.email, undefined)
+    assert.equal(runtime.accounts()[0]?.subscriptionName, undefined)
+
+    // Non-forced read immediately after must not return the old cached ok snapshot.
+    const ccCached = await runtime.quotaForModel('gemini-4-neon', false)
+    assert.equal(ccCached.status, 'error')
+    assert.equal(ccCached.notSignedIn, true)
+
+    // Repeat the check under cli quotaSource.
+    writeTokenFile(appDir, 'lost@example.com', 'tok-lost')
+    await runtime.refreshAccountEmails({ force: true })
+    assert.equal(runtime.accounts()[0]?.email, 'lost@example.com')
+
+    runtime.configure({ quotaSource: 'cli' })
+    rmSync(tokenFile, { force: true })
+    const cliLost = await runtime.quotaForModel('gemini-4-neon', true)
+    assert.equal(cliLost.status, 'error')
+    assert.equal(cliLost.notSignedIn, true)
+    assert.equal(cliLost.accountLabel, 'lost-acc')
+    assert.equal(runtime.accounts()[0]?.email, undefined)
+  } finally {
+    rmSync(accRoot, { recursive: true, force: true })
+    rmSync(home, { recursive: true, force: true })
+  }
+})

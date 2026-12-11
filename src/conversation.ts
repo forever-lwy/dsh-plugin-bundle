@@ -26,11 +26,11 @@ export { CALL_TOOL_NAME }
 export type TimedTokenUsage = TokenUsage & { decodeMs?: number }
 
 /** Agent-side transport retry notice streamed as message text, e.g. `⚠ API error (attempt 1): …`. */
-const AGENT_RETRY_NOTICE = /^\s*⚠\s*(?:Error:\s*)?API error \(attempt \d+\)/i
+const AGENT_RETRY_NOTICE = /^\s*⚠\ufe0f?\s*(?:Error:\s*)?API error \(attempt \d+\)/i
 /** Prefix of `AGENT_RETRY_NOTICE` while its opening words arrive across chunks. */
-const AGENT_RETRY_PREFIX = /^\s*⚠\s*(?:e(?:r(?:r(?:o(?:r:?)?)?)?)?\s*)?(?:a(?:p(?:i(?:\s+e(?:r(?:r(?:o(?:r(?:\s*\((?:a(?:t(?:t(?:e(?:m(?:p(?:t(?:\s*\d*)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?$/i
-/** Lone warning prefix (`⚠` or `⚠ Error:`) before the notice body arrives. */
-const WARNING_PREFIX = /^\s*⚠(?:\s*e(?:r(?:r(?:o(?:r:?)?)?)?)?)?\s*$/i
+const AGENT_RETRY_PREFIX = /^\s*⚠\ufe0f?\s*(?:e(?:r(?:r(?:o(?:r:?)?)?)?)?\s*)?(?:a(?:p(?:i(?:\s+e(?:r(?:r(?:o(?:r(?:\s*\((?:a(?:t(?:t(?:e(?:m(?:p(?:t(?:\s*\d*)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?$/i
+/** Lone warning prefix (`⚠`, `⚠️`, or `⚠ Error:`) before the notice body arrives. */
+const WARNING_PREFIX = /^\s*⚠\ufe0f?(?:\s*e(?:r(?:r(?:o(?:r:?)?)?)?)?)?\s*$/i
 /** First sentence of the notice agy inserts when one generation hits its own output cap. */
 const OUTPUT_LIMIT_HEAD = 'your previous response was cut off because it exceeded the output token limit'
 /** Second sentence of that same notice. */
@@ -43,17 +43,97 @@ const HIGH_TRAFFIC_MESSAGE = 'Our servers are experiencing high traffic right no
 const HIGH_TRAFFIC_HEAD = 'our servers are experiencing high traffic right now, please try again in a minute'
 /** Terminal 429 overload notice agy 1.5.22+ streams as message text after exhausting its internal retries. */
 const RESOURCE_EXHAUSTED_PREFIX = 'RESOURCE_EXHAUSTED'
+/**
+ * Quota notices agy streams behind a warning mark. Each entry is a complete
+ * opening; a shorter buffer that is still a prefix of one of them is held.
+ */
+const QUOTA_NOTICE_PHRASES = [
+  'individual quota reached',
+  'quota exceeded',
+  'quota limit',
+  'quota reached',
+  'model quota',
+  'weekly limit',
+  'five hour limit',
+  'five-hour limit',
+  '5-hour limit',
+  '5 hour limit',
+  'usage limit',
+  'you have reached your',
+  'you have exceeded your',
+  "you've reached your",
+  "you've exceeded your",
+  'insufficient quota',
+  'insufficient credits',
+] as const
+/** Personal or window exhaustion inside an otherwise generic 429 notice. */
+const QUOTA_WINDOW_SEMANTIC = /individual quota|quota (?:reached|limit|exceeded)|weekly limit|(?:five|5)[- ]?hour limit|upgrade your subscription|exceeded your|resets?\s+(?:in|after|at|on)\b/i
+/** Unmarked prose that is exactly agy's individual-quota sentence, optionally followed by a reset clause. */
+const UNMARKED_QUOTA_HEAD = 'individual quota reached. please upgrade your subscription to increase your limits.'
 
 /** Classification of a buffered `agent_message_chunk` sequence against agy's status notices. */
 export type AgentNoticeVerdict =
   | { kind: 'emit' }
   | { kind: 'hold' }
   | { kind: 'drop' }
-  | { kind: 'error'; code: 'TRANSPORT' | 'RATE_LIMIT'; message: string }
+  | { kind: 'error'; code: 'TRANSPORT' | 'RATE_LIMIT' | 'QUOTA'; message: string }
 
 /** Collapse agy's warning mark and line breaks so the notice can be recognized across chunks. */
 function noticeText(raw: string): string {
-  return raw.replace(/⚠/g, ' ').replace(/\bError:/gi, ' ').replace(/\s+/g, ' ').trim().toLowerCase()
+  return raw.replace(/⚠\ufe0f?/g, ' ').replace(/\bError:/gi, ' ').replace(/\s+/g, ' ').trim().toLowerCase()
+}
+
+/** `hit` starts a quota notice, `prefix` may still grow into one, `none` is ordinary text. */
+function matchQuotaPhrase(body: string): 'hit' | 'prefix' | 'none' {
+  const text = body.trim().toLowerCase().replace(/\u2019/g, "'")
+  if (text.length === 0) return 'none'
+  let prefix = false
+  for (const phrase of QUOTA_NOTICE_PHRASES) {
+    if (text.startsWith(phrase)) return 'hit'
+    if (phrase.startsWith(text)) prefix = true
+  }
+  return prefix ? 'prefix' : 'none'
+}
+
+/** Whether the warning line has closed, so a reset clause cannot still be in flight. */
+function warningLineEnded(raw: string): boolean {
+  const at = raw.indexOf('⚠')
+  return at >= 0 && raw.slice(at + 1).includes('\n')
+}
+
+/**
+ * Hold a warning-prefixed quota notice until its line closes, then fail it as `QUOTA`.
+ * A buffer that is only a prefix of a quota phrase is held while the stream continues
+ * and emitted once the line ends without becoming one of those phrases.
+ */
+function classifyMarkedQuota(raw: string, exhaustedBody: string, final: boolean): AgentNoticeVerdict | undefined {
+  if (!raw.includes('⚠')) return undefined
+  const line = exhaustedBody.split('\n')[0] ?? exhaustedBody
+  const phrase = matchQuotaPhrase(line)
+  if (phrase === 'none') return undefined
+  const lineEnded = warningLineEnded(raw)
+  if (phrase === 'prefix') return !final && !lineEnded ? { kind: 'hold' } : undefined
+  if (!final && !lineEnded) return { kind: 'hold' }
+  return { kind: 'error', code: 'QUOTA', message: line.trim() }
+}
+
+/**
+ * The unmarked individual-quota sentence is `QUOTA` only when the stream has ended.
+ * Any other sentence that merely mentions the words is model text.
+ */
+function classifyUnmarkedQuota(raw: string, text: string, final: boolean): AgentNoticeVerdict | undefined {
+  if (raw.includes('⚠') || text.length === 0) return undefined
+  if (text.startsWith(UNMARKED_QUOTA_HEAD)) {
+    const tail = text.slice(UNMARKED_QUOTA_HEAD.length).trimStart()
+    const exact = tail.length === 0 || /^resets\b/.test(tail)
+    if (exact) {
+      return final ? { kind: 'error', code: 'QUOTA', message: raw.trim() } : { kind: 'hold' }
+    }
+    if (!final && 'resets'.startsWith(tail.trim())) return { kind: 'hold' }
+    return undefined
+  }
+  if (!final && UNMARKED_QUOTA_HEAD.startsWith(text)) return { kind: 'hold' }
+  return undefined
 }
 
 function matchTerminalNotice(
@@ -106,29 +186,36 @@ export function classifyOutputLimitNotice(raw: string): 'drop' | 'hold' | 'emit'
  * @returns how the turn should handle `raw`.
  */
 export function classifyAgentNotice(raw: string, final = false): AgentNoticeVerdict {
-  const outputLimit = classifyOutputLimitNotice(raw)
+  const normalized = raw.replace(/⚠\ufe0f/g, '⚠')
+  const outputLimit = classifyOutputLimitNotice(normalized)
   if (outputLimit === 'drop') return { kind: 'drop' }
   if (outputLimit === 'hold') return final ? { kind: 'emit' } : { kind: 'hold' }
-  if (AGENT_RETRY_NOTICE.test(raw)) return { kind: 'drop' }
-  const exhaustedBody = raw.trim().replace(/^⚠\s*(?:Error:\s*)?/i, '')
-  if (raw.includes('⚠') && /^RESOURCE_EXHAUSTED\b/i.test(exhaustedBody)) {
+  if (AGENT_RETRY_NOTICE.test(normalized)) return { kind: 'drop' }
+  const exhaustedBody = normalized.trim().replace(/^⚠\ufe0f?\s*(?:Error:\s*)?/i, '')
+  if (normalized.includes('⚠') && /^RESOURCE_EXHAUSTED\b/i.test(exhaustedBody)) {
     // agy's terminal notice after its own retry loop; hold until the line ends.
-    const lineEnded = /\n/.test(raw.slice(raw.search(/RESOURCE_EXHAUSTED/i)))
+    const lineEnded = /\n/.test(normalized.slice(normalized.search(/RESOURCE_EXHAUSTED/i)))
     if (!final && !lineEnded) return { kind: 'hold' }
-    return { kind: 'error', code: 'RATE_LIMIT', message: (exhaustedBody.split('\n')[0] ?? exhaustedBody).trim() }
+    const message = (exhaustedBody.split('\n')[0] ?? exhaustedBody).trim()
+    const code = QUOTA_WINDOW_SEMANTIC.test(exhaustedBody) ? 'QUOTA' : 'RATE_LIMIT'
+    return { kind: 'error', code, message }
   }
-  if (!final && raw.includes('⚠') && exhaustedBody.length > 0 && RESOURCE_EXHAUSTED_PREFIX.startsWith(exhaustedBody.toUpperCase())) {
+  if (!final && normalized.includes('⚠') && exhaustedBody.length > 0 && RESOURCE_EXHAUSTED_PREFIX.startsWith(exhaustedBody.toUpperCase())) {
     return { kind: 'hold' }
   }
-  if (!final && (WARNING_PREFIX.test(raw) || AGENT_RETRY_PREFIX.test(raw.trim()))) {
+  const markedQuota = classifyMarkedQuota(normalized, exhaustedBody, final)
+  if (markedQuota !== undefined) return markedQuota
+  if (!final && (WARNING_PREFIX.test(normalized) || AGENT_RETRY_PREFIX.test(normalized.trim()))) {
     return { kind: 'hold' }
   }
-  const text = noticeText(raw)
+  const text = noticeText(normalized)
   if (text.length === 0) return { kind: 'emit' }
-  const network = matchTerminalNotice(raw, text, NETWORK_ISSUE_HEAD, 'TRANSPORT', NETWORK_ISSUE_MESSAGE, final)
+  const network = matchTerminalNotice(normalized, text, NETWORK_ISSUE_HEAD, 'TRANSPORT', NETWORK_ISSUE_MESSAGE, final)
   if (network !== undefined) return network
-  const traffic = matchTerminalNotice(raw, text, HIGH_TRAFFIC_HEAD, 'RATE_LIMIT', HIGH_TRAFFIC_MESSAGE, final)
+  const traffic = matchTerminalNotice(normalized, text, HIGH_TRAFFIC_HEAD, 'RATE_LIMIT', HIGH_TRAFFIC_MESSAGE, final)
   if (traffic !== undefined) return traffic
+  const unmarkedQuota = classifyUnmarkedQuota(normalized, text, final)
+  if (unmarkedQuota !== undefined) return unmarkedQuota
   return { kind: 'emit' }
 }
 
@@ -199,11 +286,11 @@ export type TurnEvent =
  * @returns the tagged failure with the harness retry hint.
  */
 export function degradedRouteError(): LlmError {
-  return new LlmError(
-    labeled('DEGRADED_ROUTE', '上游把这次回答分到了降级线路，已在原会话重新生成。'),
-    'DEGRADED_ROUTE',
-    { providerRetryAfterMs: 1_000 },
-  )
+  return LlmError.fromFailure({
+    message: labeled('DEGRADED_ROUTE', '上游把这次回答分到了降级线路，已在原会话重新生成。'),
+    code: 'DEGRADED_ROUTE',
+    providerRetryAfterMs: 1_000,
+  })
 }
 
 /**
@@ -212,10 +299,10 @@ export function degradedRouteError(): LlmError {
  * @returns the terminal failure.
  */
 export function degradedExhaustedError(): LlmError {
-  return new LlmError(
-    labeled('DEGRADED_ROUTE_EXHAUSTED', '上游连续把这次回答分到了降级线路；本次工具调用没有执行，请稍后重试。'),
-    'DEGRADED_ROUTE_EXHAUSTED',
-  )
+  return LlmError.fromFailure({
+    message: labeled('DEGRADED_ROUTE_EXHAUSTED', '上游连续把这次回答分到了降级线路；本次工具调用没有执行，请稍后重试。'),
+    code: 'DEGRADED_ROUTE_EXHAUSTED',
+  })
 }
 
 /**
@@ -775,10 +862,10 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
         if (usage !== undefined) yield { type: 'usage', usage }
         if (stop === 'end_turn' && !turn.produced && turn.lastMcpDenial !== undefined) {
           const d = turn.lastMcpDenial
-          throw new LlmError(
-            labeled('PERMISSION_DENIED', `Antigravity MCP tool call refused (${d.tool}: ${d.reason})`),
-            'PERMISSION_DENIED',
-          )
+          throw LlmError.fromFailure({
+            message: labeled('PERMISSION_DENIED', `Antigravity MCP tool call refused (${d.tool}: ${d.reason})`),
+            code: 'PERMISSION_DENIED',
+          })
         }
         if (stop === 'end_turn' && !turn.produced) {
           throw new LlmError(labeled('EMPTY_RESPONSE', 'Antigravity ended the turn without visible output'), 'EMPTY_RESPONSE')

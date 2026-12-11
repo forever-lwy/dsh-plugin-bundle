@@ -1516,6 +1516,49 @@ test('the context window is a global default narrowed by every account that can 
   assert.equal(windows(), 900_000, 'an account that cannot serve the model never narrows its window')
 })
 
+test('configured contextWindow > 256K caps at 256K when preflight reports unknown/locked and keeps 900K when unlocked', async () => {
+  const lockedWarnings = []
+  const lockedRuntime = makeRuntime({
+    config: { contextWindow: 900_000 },
+    host: { log: { info: () => undefined, warn: msg => { lockedWarnings.push(msg) } } },
+  })
+  assert.equal(lockedRuntime.runtime.contextWindow(), 900_000, 'before preflight, configured window stays visible')
+  await collect(lockedRuntime.adapter.stream({
+    provider: 'antigravity',
+    model: 'gemini-4-argon',
+    sessionId: 'S-cap-locked',
+    messages: [sys, user('u1', 'hi')],
+  }))
+  assert.equal(lockedRuntime.runtime.status().unlock?.status, 'unknown')
+  assert.equal(lockedRuntime.runtime.status().configuredContextWindow, 900_000)
+  assert.equal(lockedRuntime.runtime.contextWindow(), 256_000, 'unverified unlock caps effective contextWindow at 256K')
+  assert.equal(lockedRuntime.runtime.contextWindowFor('gemini-4-argon'), 256_000)
+  assert.ok(lockedWarnings.some(w => /contextWindow 900000 capped at 256000/.test(w)))
+
+  const unlockedRoot = mkdtempSync(join(tmpdir(), 'agy-unlocked-win-'))
+  const unlockedScript = join(unlockedRoot, 'agy-patch.py')
+  writeFileSync(unlockedScript, 'print("[=] all gates already unlocked; nothing to write")\n')
+  const unlockedRuntime = makeRuntime({
+    config: { contextWindow: 900_000, autoPatch: false, patchScript: unlockedScript },
+    host: {
+      runCommand: async (argv) => {
+        if (argv.includes('--version')) return { code: 0, stdout: 'fake-agy 1.5.28', stderr: '' }
+        if (argv.includes('--dry-run')) return { code: 0, stdout: '[=] all gates already unlocked; nothing to write\n', stderr: '' }
+        return { code: 0, stdout: '{}', stderr: '' }
+      },
+    },
+  })
+  await collect(unlockedRuntime.adapter.stream({
+    provider: 'antigravity',
+    model: 'gemini-4-argon',
+    sessionId: 'S-keep-unlocked',
+    messages: [sys, user('u1', 'hi')],
+  }))
+  assert.equal(unlockedRuntime.runtime.status().unlock?.status, 'unlocked')
+  assert.equal(unlockedRuntime.runtime.contextWindow(), 900_000, 'verified unlock preserves configured 900K')
+  assert.equal(unlockedRuntime.runtime.contextWindowFor('gemini-4-argon'), 900_000)
+})
+
 test('Windows preflight locates agy.exe in LOCALAPPDATA and PATH while skipping IDE shims and WindowsApps stubs', async () => {
   const root = mkdtempSync(join(tmpdir(), 'agy-win-preflight-'))
   const ideBin = join(root, 'Programs', 'Antigravity', 'bin')
@@ -1523,9 +1566,14 @@ test('Windows preflight locates agy.exe in LOCALAPPDATA and PATH while skipping 
   const localAppData = join(root, 'AppData', 'Local')
   mkdirSync(ideBin, { recursive: true })
   mkdirSync(pathBin, { recursive: true })
-  // Extensionless IDE shell shim and .cmd wrapper must not match on win32.
+  // Extensionless IDE shell shim, .cmd wrapper, directories, and zero-byte stubs must not match on win32.
   writeFileSync(join(ideBin, 'agy'), '#!/bin/sh\n')
   writeFileSync(join(ideBin, 'agy.cmd'), '@echo off\r\n')
+  const zeroStubDir = join(root, 'stub-bin')
+  mkdirSync(join(zeroStubDir, 'agy.exe'), { recursive: true })
+  const zeroFileDir = join(root, 'zero-file-bin')
+  mkdirSync(zeroFileDir, { recursive: true })
+  writeFileSync(join(zeroFileDir, 'agy.exe'), '')
   const pathAgyExe = join(pathBin, 'agy.exe')
   writeFileSync(pathAgyExe, 'MZ')
 
@@ -1533,7 +1581,7 @@ test('Windows preflight locates agy.exe in LOCALAPPDATA and PATH while skipping 
     resolveAgyBinary('', {
       platform: 'win32',
       home: root,
-      env: { LOCALAPPDATA: localAppData, Path: `${ideBin};"${pathBin}"` },
+      env: { LOCALAPPDATA: localAppData, Path: `${ideBin};${zeroStubDir};${zeroFileDir};"${pathBin}"` },
     }),
     pathAgyExe,
   )
@@ -1613,11 +1661,14 @@ test('Windows preflight locates agy.exe in LOCALAPPDATA and PATH while skipping 
   prepareHome(isolatedHome, root)
   assert.equal(readFileSync(dstToken, 'utf8'), 'token-v1')
 
-  // Newer refreshed token in isolated home is preserved over older CLI token.
+  // Newer refreshed token in isolated home is preserved over older CLI token; with mirrorToCli it also updates sandboxed CLI home.
   writeFileSync(dstToken, 'token-refreshed')
   utimesSync(dstToken, 1_700_000_200, 1_700_000_200)
   syncOAuthToken(isolatedHome, root)
   assert.equal(readFileSync(dstToken, 'utf8'), 'token-refreshed')
+  assert.equal(readFileSync(srcToken, 'utf8'), 'token-v1')
+  syncOAuthToken(isolatedHome, root, true)
+  assert.equal(readFileSync(srcToken, 'utf8'), 'token-refreshed')
 
   // Fresh terminal `agy` sign-in updates isolated home when source mtime advances.
   writeFileSync(srcToken, 'token-v3')

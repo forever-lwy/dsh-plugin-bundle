@@ -21,7 +21,8 @@ import {
   type SubscriptionTier,
 } from './cloudcode.ts'
 import type { Effort, QuotaSource } from './config.ts'
-import type { CommandRunner } from './preflight.ts'
+import { readStoredCredentialRaw } from './credential.ts'
+import { syncOAuthToken, type CommandRunner } from './preflight.ts'
 
 /** One quota window. */
 export interface QuotaBucket {
@@ -34,6 +35,9 @@ export interface QuotaBucket {
   disabled?: boolean
 }
 
+/** Remaining fraction at or below which an active quota window is treated as exhausted (`<= 0.5%`, displays as `0%`). */
+export const QUOTA_EXHAUSTED_FRACTION = 0.005
+
 /**
  * Whether one window is the weekly (7-day) bucket. Upstream either names the
  * window `weekly` or encodes it in the bucket id (`gemini-weekly`, `3p-7d`), so
@@ -44,6 +48,101 @@ export interface QuotaBucket {
  */
 export function isWeeklyBucket(bucket: Pick<QuotaBucket, 'id' | 'window'>): boolean {
   return /week|7d/i.test(`${bucket.window} ${bucket.id}`)
+}
+
+/**
+ * Whether one window is the short rolling (5-hour) bucket.
+ * @param bucket - quota window.
+ * @returns true when the bucket represents the 5-hour rolling cap.
+ */
+export function isShortBucket(bucket: Pick<QuotaBucket, 'id' | 'window' | 'name'>): boolean {
+  if (bucket.window === '5h') return true
+  return /\b5\s*h\b|five[-_\s]*hour|5\s*小时/i.test(`${bucket.window} ${bucket.id} ${bucket.name}`)
+}
+
+/**
+ * Whether a quota bucket is actively constraining traffic at `now`.
+ * Disabled buckets (e.g. a 5h window paused once the weekly window hits 0%)
+ * and buckets whose `resetTime` has already elapsed are inactive.
+ * @param bucket - quota window.
+ * @param now - current epoch ms.
+ * @returns true when the bucket is active.
+ */
+export function isBucketActive(bucket: QuotaBucket, now = Date.now()): boolean {
+  if (bucket.disabled === true) return false
+  if (bucket.resetTime.trim().length > 0) {
+    const resetMs = Date.parse(bucket.resetTime)
+    if (Number.isFinite(resetMs) && resetMs <= now) return false
+  }
+  return true
+}
+
+/** Active bucket whose remaining fraction is at or below a threshold. */
+export interface ExhaustedBucket {
+  bucket: QuotaBucket
+  kind: 'weekly' | 'short'
+  resetMs: number | undefined
+}
+
+/**
+ * Return the active bucket (weekly, 5-hour, or other rolling window) that
+ * blocks traffic for `group` at `now` because its remaining fraction is at or
+ * below `threshold`. When multiple buckets are blocked, picks the one that
+ * stays blocked the longest (preferring weekly on ties).
+ * @param group - model quota group.
+ * @param now - current epoch ms.
+ * @param threshold - remaining fraction ceiling (default `QUOTA_EXHAUSTED_FRACTION`).
+ * @returns the blocking bucket, or undefined when every active bucket is above `threshold`.
+ */
+export function blockingExhaustedBucket(
+  group: QuotaGroup | undefined,
+  now = Date.now(),
+  threshold = QUOTA_EXHAUSTED_FRACTION,
+): ExhaustedBucket | undefined {
+  if (group === undefined) return undefined
+  let best: ExhaustedBucket | undefined
+  for (const bucket of group.buckets) {
+    if (!isBucketActive(bucket, now)) continue
+    if (bucket.remainingFraction > threshold) continue
+    const parsedReset = bucket.resetTime.trim().length > 0 ? Date.parse(bucket.resetTime) : Number.NaN
+    const candidate: ExhaustedBucket = {
+      bucket,
+      kind: isWeeklyBucket(bucket) ? 'weekly' : 'short',
+      resetMs: Number.isFinite(parsedReset) ? parsedReset : undefined,
+    }
+    if (best === undefined) {
+      best = candidate
+      continue
+    }
+    if (candidate.resetMs !== undefined && best.resetMs !== undefined) {
+      if (candidate.resetMs > best.resetMs || (candidate.resetMs === best.resetMs && candidate.kind === 'weekly' && best.kind !== 'weekly')) {
+        best = candidate
+      }
+    } else if (candidate.kind === 'weekly' && best.kind !== 'weekly') {
+      best = candidate
+    } else if (candidate.kind === best.kind && candidate.resetMs !== undefined && best.resetMs === undefined) {
+      best = candidate
+    }
+  }
+  return best
+}
+
+/**
+ * Effective remaining fraction of one quota group at `now`: the tightest
+ * (minimum) remaining fraction across all active windows (weekly, 5h, etc.).
+ * @param group - model quota group.
+ * @param now - current epoch ms.
+ * @returns clamped fraction in `[0, 1]`, or undefined when no active bucket exists.
+ */
+export function effectiveRemainingFraction(group: QuotaGroup | undefined, now = Date.now()): number | undefined {
+  if (group === undefined) return undefined
+  let min: number | undefined
+  for (const bucket of group.buckets) {
+    if (!isBucketActive(bucket, now)) continue
+    const fraction = Math.max(0, Math.min(1, bucket.remainingFraction))
+    if (min === undefined || fraction < min) min = fraction
+  }
+  return min
 }
 
 /** One model group sharing its windows. */
@@ -60,6 +159,8 @@ export interface QuotaSnapshot {
   updatedAt: string
   groups: QuotaGroup[]
   error?: string
+  /** Stored OAuth credential was not found for this account in its keychain or token file. */
+  notSignedIn?: boolean
   /** Google asks the owner to verify this account (Cloud Code 403 `VALIDATION_REQUIRED`). */
   verificationRequired?: boolean
   /** Browser link that clears the verification, when upstream gave one. */
@@ -123,9 +224,22 @@ export interface ModelQuotaFocus {
  * @returns the quota groups.
  */
 export function parseUsage(stdout: string): QuotaGroup[] {
-  const parsed = JSON.parse(stdout) as { command?: { data?: { groups?: unknown[] } } }
+  const parsed = JSON.parse(stdout) as {
+    status?: unknown
+    response?: unknown
+    error?: unknown
+    command?: { name?: unknown; data?: { groups?: unknown; error?: unknown } }
+  }
+  const explicitError = extractUsageError(parsed)
+  if (explicitError !== undefined) throw new Error(`agy /usage failed: ${explicitError}`)
   const groups = parsed.command?.data?.groups
-  if (!Array.isArray(groups)) throw new Error('agy /usage returned no quota groups')
+  if (groups === null && parsed.status === 'SUCCESS' && parsed.command?.name === 'usage') return []
+  if (!Array.isArray(groups)) {
+    const response = typeof parsed.response === 'string' && parsed.response.trim().length > 0 && parsed.status !== 'SUCCESS'
+      ? parsed.response.trim()
+      : undefined
+    throw new Error(response !== undefined ? `agy /usage failed: ${response}` : 'agy /usage returned no quota groups')
+  }
   return groups.map((raw) => {
     const group = raw as { name?: string; description?: string; buckets?: unknown[] }
     const name = String(group.name ?? '')
@@ -187,7 +301,7 @@ export function quotaFamilyFor(model: string): QuotaFamily {
 }
 
 /** Kind of one group, deriving it from the name when upstream omitted it. */
-function groupKindOf(group: QuotaGroup): QuotaFamily {
+export function groupKindOf(group: QuotaGroup): QuotaFamily {
   return group.kind ?? (/argon/i.test(group.name) ? 'argon' : (/claude|gpt|3p/i.test(group.name) ? 'claude' : 'gemini'))
 }
 
@@ -285,6 +399,17 @@ export class QuotaReader {
   }
 
   /**
+   * Age in milliseconds of one account's cached snapshot, or undefined when absent.
+   * @param accountId - account key.
+   * @param now - current epoch ms.
+   * @returns age in ms, or undefined.
+   */
+  ageMsFor(accountId: string, now = Date.now()): number | undefined {
+    const hit = this.cached.get(accountId)
+    return hit === undefined ? undefined : Math.max(0, now - hit.at)
+  }
+
+  /**
    * Read the quota and entitlement snapshot of one account.
    * @param accountId - account the snapshot belongs to.
    * @param env - environment that selects that account's credential store.
@@ -376,6 +501,31 @@ export class QuotaReader {
 
     const binary = this.binary()
     if (binary === undefined) return { status: 'error', updatedAt: new Date().toISOString(), groups: [], error: 'agy binary not resolved yet' }
+    if (layout !== undefined) {
+      // Running `agy -p /usage` against an account with no stored OAuth credential
+      // triggers interactive browser sign-in (`Print mode: triggering interactive OAuth`)
+      // and blocks until the 45s timeout kills the subprocess. Check stored credentials
+      // first so unsigned-in accounts fail fast without opening a browser window.
+      const stored = await readStoredCredentialRaw(
+        layout,
+        this.run,
+        process.platform,
+        raw => raw.trim().length > 0,
+      ).catch(() => undefined)
+      if (stored === undefined) {
+        this.cached.delete(accountId)
+        return {
+          status: 'error',
+          updatedAt: new Date().toISOString(),
+          groups: [],
+          error: 'Account is not signed in to Antigravity.',
+          notSignedIn: true,
+        }
+      }
+      if (!layout.system && process.platform !== 'darwin') {
+        syncOAuthToken(layout.geminiDir, layout.homeDir, true)
+      }
+    }
     try {
       const result = await this.run([binary, '-p', '/usage', '--output-format', 'json'], 45_000, env)
       if (result.code !== null && result.code !== 0 && result.stdout.trim().length === 0) {
@@ -385,7 +535,16 @@ export class QuotaReader {
       const snapshot: QuotaSnapshot = {
         status: 'ok',
         updatedAt: new Date().toISOString(),
-        groups: parseUsage(result.stdout),
+        groups: (() => {
+          try {
+            return parseUsage(result.stdout)
+          } catch (parseError) {
+            if (result.code !== null && result.code !== 0 && result.stderr.trim().length > 0) {
+              throw new Error(`${parseError instanceof Error ? parseError.message : String(parseError)} (${result.stderr.trim()})`)
+            }
+            throw parseError
+          }
+        })(),
         ...(useCloudCode && previous?.subscriptionTier !== undefined ? { subscriptionTier: previous.subscriptionTier } : {}),
         ...(useCloudCode && previous?.subscriptionName !== undefined ? { subscriptionName: previous.subscriptionName } : {}),
         ...(useCloudCode && previous?.availableModels !== undefined ? { availableModels: previous.availableModels } : {}),
@@ -402,4 +561,25 @@ export class QuotaReader {
       }
     }
   }
+}
+
+function extractUsageError(parsed: {
+  status?: unknown
+  response?: unknown
+  error?: unknown
+  command?: { name?: unknown; data?: { groups?: unknown; error?: unknown } }
+}): string | undefined {
+  const candidates = [
+    parsed.command?.data?.error,
+    parsed.error,
+    parsed.status === 'ERROR' ? parsed.response : undefined,
+  ]
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) return candidate.trim()
+    if (candidate !== null && typeof candidate === 'object' && !Array.isArray(candidate)) {
+      const message = (candidate as { message?: unknown }).message
+      if (typeof message === 'string' && message.trim().length > 0) return message.trim()
+    }
+  }
+  return undefined
 }

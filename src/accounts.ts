@@ -22,8 +22,24 @@ import { defaultHome, prepareHome, type CommandRunner } from './preflight.ts'
 
 /** Id of the implicit account that reuses this machine's own login. */
 export const SYSTEM_ACCOUNT_ID = 'default'
+/**
+ * Default display label of the machine account for `platform` until the user names it.
+ * @param platform - host platform, injectable for tests.
+ * @returns `'This Mac'` on macOS and `'This PC'` on Windows/Linux.
+ */
+export function systemAccountLabel(platform: NodeJS.Platform = process.platform): string {
+  return platform === 'darwin' ? 'This Mac' : 'This PC'
+}
 /** Remark shown for the machine account until the user names it. */
-export const SYSTEM_ACCOUNT_LABEL = 'This Mac'
+export const SYSTEM_ACCOUNT_LABEL = systemAccountLabel()
+/**
+ * Whether a remark equals one of the default machine labels rather than a user-chosen name.
+ * @param label - candidate display label.
+ * @returns true when the label is `'This Mac'` or `'This PC'`.
+ */
+export function isDefaultSystemLabel(label: string): boolean {
+  return label === 'This Mac' || label === 'This PC'
+}
 /** Directory under the plugin home holding one directory per declared account. */
 export const POOL_DIR = 'accounts'
 /** Cooldown applied when a window is reported exhausted without a reset time. */
@@ -223,7 +239,7 @@ export interface AccountAdmin {
 
 /** Options that decide which accounts exist. */
 export interface LayoutOptions {
-  /** Plugin `home` config; empty uses `$DSH_HOME/cache/antigravity-acp`. */
+  /** Plugin `home` config; empty uses `$DSH_HOME/storages/antigravity-acp`. */
   home: string
   /** Every account, the machine account included as the entry with `system: true`. */
   accounts: readonly AccountProfile[]
@@ -466,7 +482,7 @@ export function accountWeight(value: number | undefined): number {
 export function accountProfileOf(layout: AccountLayout, declaredDisplayName?: string): AccountProfile {
   const displayName = declaredDisplayName !== undefined
     ? declaredDisplayName.trim()
-    : layout.system && layout.label === SYSTEM_ACCOUNT_LABEL ? '' : layout.label
+    : layout.system && isDefaultSystemLabel(layout.label) ? '' : layout.label
   return {
     id: layout.id,
     displayName,
@@ -497,6 +513,11 @@ export function accountEnv(layout: AccountLayout, platform: NodeJS.Platform = pr
       env.USERPROFILE = layout.homeDir
       env.APPDATA = join(layout.homeDir, 'AppData', 'Roaming')
       env.LOCALAPPDATA = join(layout.homeDir, 'AppData', 'Local')
+      // Windows Credential Manager (`wincred`) is scoped per OS user rather than
+      // per `%USERPROFILE%`, so forcing file-backed storage keeps each pooled
+      // account on its own `antigravity-oauth-token` file instead of colliding
+      // on the single user-wide `gemini:antigravity` credential entry.
+      env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = '1'
     }
     // Without a session bus the keyring implementation cannot reach a desktop
     // secret service and falls back to the account's own credential file.
@@ -537,6 +558,12 @@ export function cliEnv(
     for (const [key, value] of Object.entries(parent)) {
       if (value !== undefined && WINDOWS_PROFILE_ENV.has(key.toUpperCase())) base[key] = value
     }
+    if (overlay !== undefined) {
+      const overrideUpper = new Set(Object.keys(overlay).map(key => key.toUpperCase()))
+      for (const key of Object.keys(base)) {
+        if (overrideUpper.has(key.toUpperCase())) delete base[key]
+      }
+    }
   }
   return overlay === undefined ? { ...base, HOME: homedir() } : { ...base, ...overlay }
 }
@@ -545,15 +572,25 @@ export function cliEnv(
  * Shell command that signs one account in from a terminal.
  * @param layout - account layout.
  * @param binary - `agy` executable path.
+ * @param platform - target platform, injectable for tests.
  * @returns a copy-pasteable command.
  */
-export function loginCommand(layout: AccountLayout, binary: string): string {
+export function loginCommand(layout: AccountLayout, binary: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform === 'win32') {
+    const cmd = `& ${psQuote(binary)} acp --login`
+    if (layout.system) return cmd
+    return `$env:USERPROFILE=${psQuote(layout.homeDir)}; $env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE='1'; ${cmd}`
+  }
   const prefix = layout.system ? '' : `HOME=${shellQuote(layout.homeDir)} `
   return `${prefix}${shellQuote(binary)} acp --login`
 }
 
 function shellQuote(value: string): string {
   return /^[A-Za-z0-9_./-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`
+}
+
+function psQuote(value: string): string {
+  return `'${value.replace(/'/g, `''`)}'`
 }
 
 /**
@@ -635,7 +672,8 @@ interface PoolEntry {
  * 2. Keeps a conversation sticky to one account while usable (prompt-cache affinity).
  * 3. Selects the lowest numeric `priority` tier (`1` beats `2`).
  * 4. Balances within that tier by active session ratio (`activeLoad / weight`),
- *    proportional weighted round-robin (`picks / weight`), and `lastUsed` LRU.
+ *    proportional weighted round-robin (`picks / effectiveWeight`), and `lastUsed` LRU.
+ *    `effectiveWeight` stays `weight` unless `choose` is given `quotaRemaining`.
  */
 export class AccountPool {
   private entries = new Map<string, PoolEntry>()
@@ -802,6 +840,9 @@ export class AccountPool {
    * @param now - clock injection for tests.
    * @param accept - optional per-model eligibility gate (per-account model catalog, allowlist, Argon cooldown).
    * @param activeLoad - optional live session count per account id.
+   * @param quotaRemaining - optional remaining fraction per account (`0..1`). When supplied,
+   *   weighted round-robin uses `weight * clamp(remaining, 0.1, 1)`, and an equal score
+   *   prefers the account whose known remaining fraction is higher.
    * @returns the chosen layout, or undefined when every account is parked or disabled.
    */
   choose(
@@ -810,6 +851,7 @@ export class AccountPool {
     now = Date.now(),
     accept?: (layout: AccountLayout) => boolean,
     activeLoad?: (id: string) => number,
+    quotaRemaining?: (id: string) => number | undefined,
   ): AccountLayout | undefined {
     const usable = this.list().filter(layout =>
       layout.enabled
@@ -827,8 +869,14 @@ export class AccountPool {
 
     const activeScore = (layout: AccountLayout): number =>
       activeLoad === undefined ? 0 : activeLoad(layout.id) / layout.weight
-    const pickScore = (layout: AccountLayout): number =>
-      (this.entries.get(layout.id)?.picks ?? 0) / layout.weight
+    const pickScore = (layout: AccountLayout): number => {
+      const picks = this.entries.get(layout.id)?.picks ?? 0
+      if (quotaRemaining === undefined) return picks / layout.weight
+      const remaining = quotaRemaining(layout.id)
+      const scale = remaining !== undefined && Number.isFinite(remaining) ? Math.max(0.1, Math.min(1, remaining)) : 1
+      const effectiveWeight = layout.weight * scale
+      return picks / effectiveWeight
+    }
 
     return tier.reduce((best, candidate) => {
       const candActive = activeScore(candidate)
@@ -840,6 +888,16 @@ export class AccountPool {
       const bestPick = pickScore(best)
       if (Math.abs(candPick - bestPick) > 1e-9) {
         return candPick < bestPick ? candidate : best
+      }
+      if (quotaRemaining !== undefined) {
+        const candQuota = quotaRemaining(candidate.id)
+        const bestQuota = quotaRemaining(best.id)
+        if (
+          candQuota !== undefined && bestQuota !== undefined
+          && Math.abs(candQuota - bestQuota) > 1e-6
+        ) {
+          return candQuota > bestQuota ? candidate : best
+        }
       }
       return this.lastUsed(candidate.id) < this.lastUsed(best.id) ? candidate : best
     })

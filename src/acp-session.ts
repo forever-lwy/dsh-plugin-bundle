@@ -363,10 +363,10 @@ async function confirmConfigOption(
     if (option?.id !== undefined) id = option.id
   }
   const actual = option?.currentValue === undefined ? 'undefined' : option.currentValue
-  throw new LlmError(
-    labeled('INVALID_MODEL_CONFIG', `Antigravity kept ${kind} at "${actual}" after switching to "${target}"`),
-    'INVALID_MODEL_CONFIG',
-  )
+  throw LlmError.fromFailure({
+    message: labeled('INVALID_MODEL_CONFIG', `Antigravity kept ${kind} at "${actual}" after switching to "${target}"`),
+    code: 'INVALID_MODEL_CONFIG',
+  })
 }
 
 /**

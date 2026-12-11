@@ -796,7 +796,7 @@ test('QuotaPill follows the selected family: Claude and GPT use their own weekly
   view.unmount()
 })
 
-function recordingService(windowValue = 0, decodeValue = 3, degradeValue = 'truncation', engineValue = 'native', cloakValue = true, quotaSourceValue = 'cli') {
+function recordingService(windowValue = 0, decodeValue = 3, degradeValue = 'truncation', engineValue = 'native', cloakValue = true, quotaSourceValue = 'cli', quotaSwitchValue = 5) {
   const patches = []
   const service = {
     status: async () => ({
@@ -810,6 +810,7 @@ function recordingService(windowValue = 0, decodeValue = 3, degradeValue = 'trun
       engineMode: engineValue,
       promptCloak: cloakValue,
       quotaSource: quotaSourceValue,
+      quotaSwitchThreshold: quotaSwitchValue,
       unlock: { status: 'unlocked' },
     }),
     quota: async () => ({ status: 'ok', updatedAt: new Date(FIXED_NOW).toISOString(), groups: [] }),
@@ -822,6 +823,7 @@ function recordingService(windowValue = 0, decodeValue = 3, degradeValue = 'trun
       if ('engineMode' in patch) engineValue = patch.engineMode
       if ('promptCloak' in patch) cloakValue = patch.promptCloak
       if ('quotaSource' in patch) quotaSourceValue = patch.quotaSource
+      if ('quotaSwitchThreshold' in patch) quotaSwitchValue = patch.quotaSwitchThreshold
       return service.status()
     },
   }
@@ -888,6 +890,7 @@ test('SettingsCard renders live settings as value rows that apply the chosen opt
     '超长续写3 段',
     '降智处理128K截断重答',
     '额度查询官方 CLI',
+    '额度切号≤ 5% 自动切号',
   ])
   assert.equal(rows.some((row) => textOf(row).startsWith('默认思考')), false)
   assert.equal(rows.some((row) => textOf(row).startsWith('提示词混淆')), false)
@@ -903,7 +906,8 @@ test('SettingsCard renders live settings as value rows that apply the chosen opt
   assert.ok(hint(rows[2]), 'the label carries the hint glyph')
   assertOptionTooltip(rows[2], [/自动继续生成的次数/, /写满上限直接停下/, /最多续写 3 次或 8 次/])
   assertOptionTooltip(rows[3], [/低配线路或截断上下文/, /128K截断重答/, /全量降智拦截重答/, /只在额度胶囊上标记/])
-  assertOptionTooltip(rows[4], [/选择插件读取套餐剩余额度的方式/, /官方 CLI/, /直接调用本机 agy 命令查询/, /Cloud Code 直连/, /Pro \/ Ultra/])
+  assertOptionTooltip(rows[4], [/选择插件读取套餐剩余额度的方式/, /官方 CLI/, /额度仍然走本机 agy；套餐档位向官方核对一次后会一直显示/, /Cloud Code 直连/, /同时显示档位和模型权限/])
+  assertOptionTooltip(rows[5], [/识别每周与 5 小时窗口额度/, /≤ 5% \/ 10% \/ 20%/, /仅耗尽时切号/])
 
   // The row opens the choice list inline; the current value carries the check.
   rows[1].props.onClick()
@@ -1078,7 +1082,7 @@ test('SettingsCard keeps its choice rows mutually exclusive', async () => {
   const expandedRows = () => findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)
   const choices = () => findAll(view.tree, (node) => node.tag === 'button' && node.props['aria-checked'] !== undefined)
 
-  assert.equal(expandedRows().length, 6)
+  assert.equal(expandedRows().length, 7)
   assertOptionTooltip(expandedRows()[1], [/隐藏提示词里的 DSH 文本特征/, /改写特征句并打散英文长词/, /提示词原样发送，最省 Token/, /切换后从下一条消息起生效/])
 
   // Open "工具执行方" -> its 2 tool runners are shown with Antigravity first.
@@ -1124,6 +1128,13 @@ test('SettingsCard keeps its choice rows mutually exclusive', async () => {
   assert.equal(expandedRows()[5].props['aria-expanded'], true)
   assert.deepEqual(choices().map(textOf), ['官方 CLI', 'Cloud Code 直连'])
 
+  // Click "额度切号" -> the quota source panel folds away, all 4 rotation threshold choices show.
+  expandedRows()[6].props.onClick()
+  await flush()
+  assert.equal(expandedRows()[5].props['aria-expanded'], false)
+  assert.equal(expandedRows()[6].props['aria-expanded'], true)
+  assert.deepEqual(choices().map(textOf), ['≤ 5% 自动切号', '≤ 10% 自动切号', '≤ 20% 自动切号', '仅耗尽时切号'])
+
   view.unmount()
 })
 
@@ -1137,9 +1148,10 @@ test('SettingsCard switches the degraded-route level, engine mode, prompt cloaki
   const choiceRows = () => findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)
   const engineRow = () => choiceRows()[0]
   const cloakRow = () => choiceRows()[1]
-  const degradeRow = () => choiceRows().at(-2)
-  const quotaSourceRow = () => choiceRows().at(-1)
-  assert.equal(choiceRows().length, 5, 'Prompt cloaking row is hidden in default native mode')
+  const degradeRow = () => choiceRows().at(-3)
+  const quotaSourceRow = () => choiceRows().at(-2)
+  const quotaSwitchRow = () => choiceRows().at(-1)
+  assert.equal(choiceRows().length, 6, 'Prompt cloaking row is hidden in default native mode')
   assert.equal(choiceRows().some((node) => textOf(node).startsWith('Default effort')), false)
   assert.equal(choiceRows().some((node) => textOf(node).startsWith('Prompt cloaking')), false)
   assert.equal(textOf(degradeRow()), 'Degraded routeRe-answer on 128K truncation')
@@ -1153,8 +1165,10 @@ test('SettingsCard switches the degraded-route level, engine mode, prompt cloaki
   ])
   assertOptionTooltip(choiceRows()[2], [/auto-continues when cut off/, /Stops immediately at the output limit/, /up to 3 or 8 times/])
   assertOptionTooltip(degradeRow(), [/suspected downgraded routes/, /128K truncation/, /Any flag/, /Observe only/])
-  assertOptionTooltip(quotaSourceRow(), [/reads remaining plan quota/, /Queries local agy CLI/, /Pro \/ Ultra badges/])
+  assertOptionTooltip(quotaSourceRow(), [/reads remaining plan quota/, /Quota stays on local agy/, /including model entitlements/])
+  assertOptionTooltip(quotaSwitchRow(), [/Monitors both weekly and 5-hour quota windows/, /≤ 5% \/ 10% \/ 20%/, /Exhausted only/])
   assert.equal(textOf(quotaSourceRow()), 'Quota sourceOfficial CLI')
+  assert.equal(textOf(quotaSwitchRow()), 'Quota rotation≤ 5% auto-switch')
 
   degradeRow().props.onClick()
   await flush()
@@ -1176,6 +1190,16 @@ test('SettingsCard switches the degraded-route level, engine mode, prompt cloaki
   assert.deepEqual(JSON.parse(JSON.stringify(patches)), [{ degradeAction: 'observe' }, { quotaSource: 'cloudcode' }])
   assert.equal(textOf(quotaSourceRow()), 'Quota sourceCloud Code API')
 
+  quotaSwitchRow().props.onClick()
+  await flush()
+  const quotaSwitchChoices = findAll(view.tree, (node) => node.tag === 'button' && node.props['aria-checked'] !== undefined)
+  assert.deepEqual(quotaSwitchChoices.map(textOf), ['≤ 5% auto-switch', '≤ 10% auto-switch', '≤ 20% auto-switch', 'Exhausted only'])
+  assert.equal(quotaSwitchChoices[0].props['aria-checked'], true)
+  quotaSwitchChoices[2].props.onClick()
+  await flush()
+  assert.deepEqual(JSON.parse(JSON.stringify(patches)), [{ degradeAction: 'observe' }, { quotaSource: 'cloudcode' }, { quotaSwitchThreshold: 20 }])
+  assert.equal(textOf(quotaSwitchRow()), 'Quota rotation≤ 20% auto-switch')
+
   // Switching to DSH (bridge) reveals the Prompt cloaking row.
   engineRow().props.onClick()
   await flush()
@@ -1184,9 +1208,9 @@ test('SettingsCard switches the degraded-route level, engine mode, prompt cloaki
   assert.equal(engineChoices[0].props['aria-checked'], true)
   engineChoices[1].props.onClick()
   await flush()
-  assert.deepEqual(JSON.parse(JSON.stringify(patches)), [{ degradeAction: 'observe' }, { quotaSource: 'cloudcode' }, { engineMode: 'bridge' }])
+  assert.deepEqual(JSON.parse(JSON.stringify(patches)), [{ degradeAction: 'observe' }, { quotaSource: 'cloudcode' }, { quotaSwitchThreshold: 20 }, { engineMode: 'bridge' }])
   assert.equal(textOf(engineRow()), 'Tools run byDSH')
-  assert.equal(choiceRows().length, 6)
+  assert.equal(choiceRows().length, 7)
   assert.equal(textOf(cloakRow()), 'Prompt cloakingOn')
   assertOptionTooltip(cloakRow(), [/Hides DSH wording in prompts/, /splits long English words/, /verbatim with no extra token cost/])
 
@@ -1197,7 +1221,7 @@ test('SettingsCard switches the degraded-route level, engine mode, prompt cloaki
   assert.equal(cloakChoices[0].props['aria-checked'], true)
   cloakChoices[1].props.onClick()
   await flush()
-  assert.deepEqual(JSON.parse(JSON.stringify(patches)), [{ degradeAction: 'observe' }, { quotaSource: 'cloudcode' }, { engineMode: 'bridge' }, { promptCloak: false }])
+  assert.deepEqual(JSON.parse(JSON.stringify(patches)), [{ degradeAction: 'observe' }, { quotaSource: 'cloudcode' }, { quotaSwitchThreshold: 20 }, { engineMode: 'bridge' }, { promptCloak: false }])
   assert.equal(textOf(cloakRow()), 'Prompt cloakingOff')
 
   // Switching back to Antigravity (native) hides the Prompt cloaking row again.
@@ -1205,7 +1229,7 @@ test('SettingsCard switches the degraded-route level, engine mode, prompt cloaki
   await flush()
   findAll(view.tree, (node) => node.tag === 'button' && node.props['aria-checked'] !== undefined)[0].props.onClick()
   await flush()
-  assert.equal(choiceRows().length, 5)
+  assert.equal(choiceRows().length, 6)
   assert.equal(choiceRows().some((node) => textOf(node).startsWith('Prompt cloaking')), false)
 
   // Switching back to DSH (bridge) restores the Prompt cloaking row with its remembered Off state.
@@ -1213,7 +1237,7 @@ test('SettingsCard switches the degraded-route level, engine mode, prompt cloaki
   await flush()
   findAll(view.tree, (node) => node.tag === 'button' && node.props['aria-checked'] !== undefined)[1].props.onClick()
   await flush()
-  assert.equal(choiceRows().length, 6)
+  assert.equal(choiceRows().length, 7)
   assert.equal(textOf(cloakRow()), 'Prompt cloakingOff')
   view.unmount()
 })
@@ -1246,13 +1270,14 @@ test('SettingsCard paints status with interactive choice rows while quota is sti
   // The status half is already on screen ...
   assert.match(textOf(view.tree), /已连接/)
   const rows = findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)
-  assert.equal(rows.length, 5, 'all five default native choice rows render before quota resolves')
+  assert.equal(rows.length, 6, 'all six default native choice rows render before quota resolves')
   assert.deepEqual(rows.map(textOf), [
     '工具执行方Antigravity',
     '上下文窗口自动 (1M)',
     '超长续写3 段',
     '降智处理128K截断重答',
     '额度查询官方 CLI',
+    '额度切号≤ 5% 自动切号',
   ])
   assert.equal(rows.every((row) => row.props.disabled === false), true,
     'a slow quota read must never disable or fade out the choice rows')
@@ -1546,6 +1571,21 @@ test('removing a declared account submits the list with the machine row still in
   assert.equal(patches[0].accounts[0].id, 'default')
   assert.equal(patches[0].accounts[0].system, true)
   assert.equal(patches[0].accounts[0].displayName, '', 'the machine label is not frozen into a remark')
+  view.unmount()
+})
+
+test('Windows This PC system row localizes to 本机 in zh-CN and never freezes This PC into displayName', async () => {
+  const { view, patches } = await mountAccounts([
+    accountRow('default', { label: 'This PC', system: true, state: 'ready', email: 'win@example.com' }),
+    accountRow('acc-1', { label: 'Work', email: 'work@example.com' }),
+  ])
+  const cards = accountCards(view)
+  const titleOf = (card) => textOf(findOne(card, (n) => n.props && n.props.className === 'dsh-agy-account-title'))
+  assert.equal(titleOf(cards[0]), '本机')
+  findOne(cards[1], (n) => n.tag === 'button' && textOf(n) === '删除').props.onClick()
+  await flush()
+  assert.equal(patches.length, 1)
+  assert.equal(patches[0].accounts[0].displayName, '', 'This PC must not be saved as a user remark')
   view.unmount()
 })
 
@@ -2338,5 +2378,107 @@ test('AccountCard surfaces Google verification badge, Verify action, copyable li
   const updatedCard = findOne(view.tree, (n) => n.props && n.props['data-agy-account'] === 'acc-verify')
   assert.equal(findOne(updatedCard, (n) => n.props && n.props['data-agy-verify'] === 'required'), null)
   assert.equal(findOne(updatedCard, (n) => n.props && n.props['data-agy-verify'] === 'panel'), null)
+  view.unmount()
+})
+
+test('QuotaPill and AccountQuotaDrawer render localized sign-in guidance when notSignedIn is true', async () => {
+  const { registered, mount, store } = loadClientPlugin({
+    language: 'zh-CN',
+    remoteService: {
+      status: async () => accountsStatus([accountRow('default', { system: true, label: 'This Mac', email: undefined })]),
+      accounts: async () => [accountRow('default', { system: true, label: 'This Mac', email: undefined })],
+      quota: async () => ({
+        status: 'error',
+        notSignedIn: true,
+        error: 'Account is not signed in to Antigravity.',
+        accountId: 'acc-1',
+        accountLabel: 'acc-1',
+        model: 'gemini-4-neon',
+        groups: [],
+      }),
+    },
+  })
+
+  store.setCurrent({ provider: 'antigravity', model: 'gemini-4-neon' })
+  const pillSlot = registered.get('conversation.input.right')
+  const pillView = mount(pillSlot.Component, pillSlot.meta.inject('session-lost'))
+  await flush()
+
+  const btn = findOne(pillView.tree, (n) => n.tag === 'button')
+  assert.equal(textOf(btn), '周 !')
+  assert.equal(btn.props['data-agy-quota-account'], 'acc-1')
+  assert.match(btn.props.title, /当前账号未登录 Antigravity/)
+  assert.match(btn.props.title, /请前往设置页重新登录/)
+
+  btn.props.onClick()
+  await flush()
+  const dialog = findOne(pillView.tree, (n) => n.props && n.props.role === 'dialog')
+  assert.ok(dialog)
+  const dialogText = textOf(dialog)
+  assert.match(dialogText, /当前账号未登录 Antigravity（本地凭据缺失或已被清理），请前往设置页重新登录。/)
+  assert.match(dialogText, /acc-1/)
+  assert.doesNotMatch(dialogText, /Account is not signed in to Antigravity\./)
+  pillView.unmount()
+
+  const settingsSlot = registered.get('settings.section')
+  const settingsView = mount(settingsSlot.Component, settingsSlot.meta.inject())
+  await flush()
+  const quotaBtn = findOne(settingsView.tree, (n) => n.tag === 'button' && textOf(n) === '额度')
+  assert.ok(quotaBtn)
+  quotaBtn.props.onClick()
+  await flush()
+  const drawer = findOne(settingsView.tree, (n) => n.props && n.props['data-agy-quota'] === 'default')
+  assert.ok(drawer)
+  assert.match(textOf(drawer), /当前账号未登录 Antigravity（本地凭据缺失或已被清理），请前往设置页重新登录。/)
+  settingsView.unmount()
+})
+
+test('QuotaPill surfaces an exhausted or critically low 5-hour bottleneck while keeping weekly primary in the popover', async () => {
+  const future5h = new Date(FIXED_NOW + 102 * 60_000).toISOString()
+  const futureWeek = new Date(FIXED_NOW + 6 * 86_400_000).toISOString()
+  const { registered, mount, store } = loadClientPlugin({
+    language: 'zh-CN',
+    remoteService: {
+      quota: async () => ({
+        status: 'ok',
+        updatedAt: new Date(FIXED_NOW).toISOString(),
+        accountId: 'acc-1',
+        accountLabel: 'pro@example.com',
+        subscriptionName: 'Google AI Pro',
+        model: 'gemini-4-neon',
+        groups: [{
+          kind: 'gemini',
+          name: 'Gemini',
+          description: '',
+          buckets: [
+            { id: 'gemini-weekly', name: 'Weekly', window: 'weekly', remainingFraction: 0.61, resetTime: futureWeek },
+            { id: 'gemini-5h', name: '5h', window: '5h', remainingFraction: 0, resetTime: future5h },
+          ],
+        }],
+      }),
+    },
+  })
+
+  store.setCurrent({ provider: 'antigravity', model: 'gemini-4-neon' })
+  const pillSlot = registered.get('conversation.input.right')
+  const view = mount(pillSlot.Component, pillSlot.meta.inject('session-5h-zero'))
+  await flush()
+
+  const trigger = findOne(view.tree, (n) => n.tag === 'button')
+  assert.equal(textOf(trigger), '5 小时 0%', 'collapsed pill surfaces the exhausted 5h bottleneck instead of green 周 61%')
+  const barFill = findAll(trigger, (n) => n.tag === 'span' && n.props?.style?.background === 'var(--dsw-alias-state-error-primary)')
+  assert.ok(barFill.length >= 1, 'collapsed pill progress bar uses error tone at 0%')
+
+  // Opening the popover keeps Weekly as the primary card and highlights the 0% 5h secondary row in red.
+  trigger.props.onClick()
+  await flush()
+  const dialog = findOne(view.tree, (n) => n.props && n.props.role === 'dialog')
+  assert.ok(dialog)
+  const primaryCard = findOne(dialog, (n) => n.props && n.props['data-bucket-role'] === 'primary')
+  const shortRow = findOne(dialog, (n) => n.props && n.props['data-bucket-role'] === 'secondary')
+  assert.match(textOf(primaryCard), /每周额度.*61%/)
+  assert.match(textOf(shortRow), /5 小时.*0%/)
+  const redPct = findAll(shortRow, (n) => n.tag === 'span' && textOf(n) === '0%' && n.props?.style?.color === 'var(--dsw-alias-state-error-primary)')
+  assert.equal(redPct.length, 1, 'exhausted secondary row percentage uses error color')
   view.unmount()
 })

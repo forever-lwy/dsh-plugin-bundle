@@ -11,6 +11,7 @@ import type { AcpProcess } from './acp-process.ts'
 import type { CatalogModel } from './catalog.ts'
 import type { SubscriptionTier } from './cloudcode.ts'
 import type { Effort, EngineMode } from './config.ts'
+import { readCachedPlan } from './plan-cache.ts'
 import type { PreflightResult } from './preflight.ts'
 
 /** Everything owned by one account: its sandbox, its preflight facts, and its ACP front. */
@@ -38,6 +39,8 @@ export interface AccountSlot {
   subscriptionName: string | undefined
   /** Models actually entitled on this account's endpoint (`fetchAvailableModels` or ACP `session/new`). */
   availableModels: CatalogModel[] | undefined
+  /** Whether `availableModels` was observed live in this runtime (as opposed to hydrated from disk cache). */
+  catalogObserved: boolean
   /** Per-model offered efforts discovered for this account. */
   effortsByModel: Record<string, Effort[]> | undefined
   /** Per-model context window ceiling discovered for this account. */
@@ -57,6 +60,7 @@ export interface AccountSlot {
  * @returns the new slot.
  */
 export function newSlot(layout: AccountLayout): AccountSlot {
+  const plan = readCachedPlan(layout.geminiDir)
   return {
     layout,
     env: accountEnv(layout),
@@ -70,9 +74,10 @@ export function newSlot(layout: AccountLayout): AccountSlot {
     error: undefined,
     readyAt: 0,
     email: undefined,
-    subscriptionTier: undefined,
-    subscriptionName: undefined,
+    subscriptionTier: plan?.subscriptionTier,
+    subscriptionName: plan?.subscriptionName,
     availableModels: undefined,
+    catalogObserved: false,
     effortsByModel: undefined,
     maxTokensByModel: undefined,
     disabledModels: undefined,

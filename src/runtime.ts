@@ -25,10 +25,10 @@ import {
   type CooldownKey, type Family, type LoginResult, type LoginTicket,
 } from './accounts.ts'
 import { ModelCatalog, intersectVisible, isListedModel, nearestEffort, type AvailableModel, type CatalogModel } from './catalog.ts'
-import { asDegradeAction, asEffort, asEngineMode, asQuotaSource, current, EFFORTS, type AccountProfile, type Config, type DegradeAction, type Effort, type EngineMode, type QuotaSource } from './config.ts'
+import { asDegradeAction, asEffort, asEngineMode, asQuotaSource, asQuotaSwitchThreshold, current, DEFAULT_QUOTA_SWITCH_THRESHOLD, EFFORTS, type AccountProfile, type Config, type DegradeAction, type Effort, type EngineMode, type QuotaSource } from './config.ts'
 import { AcpTurn, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, isReanswerFailure, pumpStep, relayNotice, type NativePermissionDenial, type ParkedCall } from './conversation.ts'
-import type { CloudCodeTransport } from './cloudcode.ts'
-import { unlockAccountKeychain } from './credential.ts'
+import { readSubscriptionPlan, VerificationRequiredError, type CloudCodeTransport } from './cloudcode.ts'
+import { forgetCachedPlan, readCachedPlan, writeCachedPlan } from './plan-cache.ts'
 import {
   AGENT_TOOL_PREFIX, inputPrompt, LOCKED_REPLAY_BUDGET_BYTES, prepareNativeRequest,
   renderFullToolContracts, renderTranscript, replayPrompt, splitSystem, UNLOCKED_REPLAY_BUDGET_BYTES,
@@ -39,9 +39,9 @@ import { JsonRpcClosedError, JsonRpcRemoteError } from './jsonrpc.ts'
 import { McpBridge, type BridgeCallRequest, type BridgeContent, type BridgeTool, type BridgeToolResult } from './mcp-bridge.ts'
 import {
   assertSupportedAgyVersion, BRIDGE_AGENT, checkUnlock, defaultPatchScript, GPT_OSS_CONTEXT_WINDOW, LOCKED_CONTEXT_WINDOW,
-  readVersion, resolveAgyBinary, syncBridgeAgent, syncOAuthToken, UNLOCKED_CONTEXT_WINDOW, type CommandRunner, type PreflightResult,
+  readVersion, resolveAgyBinary, syncBridgeAgent, syncOAuthToken, UNLOCKED_CONTEXT_WINDOW, type CommandRunner, type PreflightResult, type UnlockState,
 } from './preflight.ts'
-import { groupForModel, isWeeklyBucket, QuotaReader, resolveModelQuota, type QuotaSnapshot } from './quota.ts'
+import { blockingExhaustedBucket, effectiveRemainingFraction, groupKindOf, QUOTA_EXHAUSTED_FRACTION, QuotaReader, resolveModelQuota, type QuotaSnapshot } from './quota.ts'
 import { RouteHealth, type RouteHealthSnapshot } from './route-health.ts'
 import { RunFingerprintCache } from './run-fingerprint.ts'
 import { SessionStore } from './session-store.ts'
@@ -70,6 +70,14 @@ const DEFAULT_IDLE_PROCESS_TTL_MS = 180_000
 const SWEEP_INTERVAL_MS = 15_000
 const LOW_MEMORY_BYTES = 1.5 * 1024 * 1024 * 1024
 const LOW_MEMORY_IDLE_TTL_MS = 60_000
+const WARMUP_ACP_CONCURRENCY = 3
+
+function availableMemoryBytes(): number {
+  // On macOS and Linux, `os.freemem()` excludes reclaimable page cache; prefer
+  // `process.availableMemory()` so healthy hosts do not drop into 60s eviction.
+  const available = typeof process.availableMemory === 'function' ? process.availableMemory() : 0
+  return available > 0 ? available : freemem()
+}
 /** Automatic re-answers granted for one identical request before a degraded answer is delivered as it is. Matches the harness request-retry budget so the plugin never gives up while DSH would still retry. */
 const MAX_REANSWERS_PER_REQUEST = 4
 /**
@@ -91,6 +99,8 @@ const SAME_SESSION_REANSWERS = 2
  * reuses a recent pass instead of paying that again on every poll.
  */
 const EMAIL_REFRESH_TTL_MS = 60_000
+/** How long a failed plan lookup waits before `loadCodeAssist` is tried again. */
+const PLAN_LOOKUP_RETRY_MS = 10 * 60_000
 /** ACP `clientInfo.name` in `bridge` mode, matching the official Antigravity client identity. */
 const ACP_CLIENT_NAME = 'antigravity'
 /** ACP `clientInfo.name` in `native` mode, identifying DeepSeek Harness directly. */
@@ -135,6 +145,8 @@ export interface LiveOverrides {
   promptCloak?: boolean
   /** How plan quota is queried (`cli` or `cloudcode`); see {@link QuotaSource}. */
   quotaSource?: QuotaSource
+  /** Proactive low-quota rotation threshold in percent (`0..50`; `0` switches only on exhaustion). */
+  quotaSwitchThreshold?: number
   /**
    * Replace the whole account list, the machine account included as its
    * `system: true` entry. A list without one means the machine account was
@@ -177,6 +189,8 @@ export interface RuntimeStatus {
   promptCloak: boolean
   /** Live quota query source (`cli` or `cloudcode`). */
   quotaSource: QuotaSource
+  /** Live proactive low-quota rotation threshold in percent (`0..50`). */
+  quotaSwitchThreshold: number
   models: { id: string; name: string }[]
   /** Every advertised family with the visibility the current allowlist gives it. */
   availableModels: { id: string; name: string; enabled: boolean }[]
@@ -235,10 +249,21 @@ export class AntigravityRuntime implements AccountAdmin {
   private lastTurn: RuntimeStatus['lastTurn']
   private overrides: LiveOverrides = {}
   private readonly emailRefreshTasks = new Set<Promise<void>>()
+  private readonly quotaRefreshTasks = new Set<Promise<void>>()
+  private readonly quotaRefreshInFlight = new Set<string>()
+  private quotaSweepAt = 0
   /** Shared account-email pass, so concurrent callers pay for at most one round trip. */
   private emailRefreshInFlight: Promise<void> | undefined
   /** Completion time of the last account-email pass; `0` forces the next call. */
   private emailRefreshAt = 0
+  /** One in-flight `loadCodeAssist` plan lookup per account. */
+  private readonly planReads = new Map<string, Promise<void>>()
+  /** Earliest time a failed plan lookup may run again, keyed by account id. */
+  private readonly planRetryAt = new Map<string, number>()
+  /** Shared in-flight unparameterized `warmup()` pass so concurrent callers join instead of spawning duplicate ACP processes. */
+  private warmupInFlight: Promise<void> | undefined
+  /** Shared binary-level preflight (`agy --version` and unlock patch), avoiding concurrent writes to `agy.exe` on Windows. */
+  private binaryPreflight: { key: string; promise: Promise<{ binary: string; version: string; unlock: UnlockState }> } | undefined
   private disposed = false
   private disposing: Promise<void> | undefined
 
@@ -257,6 +282,10 @@ export class AntigravityRuntime implements AccountAdmin {
     this.sessions = new SessionStore(join(this.primaryHome, 'session-index.json'))
     this.catalog = new ModelCatalog(join(this.primaryHome, 'catalog.json'))
     this.catalog.applyVisibility(this.providerVisible())
+    for (const slot of this.slots.values()) {
+      this.hydrateSlotFromCache(slot)
+    }
+    this.recomputeUnionCatalog()
     this.bridge = new McpBridge({
       listTools: tenantKey => this.listTools(tenantKey),
       callTool: request => this.callTool(request),
@@ -322,14 +351,31 @@ export class AntigravityRuntime implements AccountAdmin {
     return this.overrides.contextWindow ?? current(this.host.config.contextWindow)
   }
 
+  private effectiveContextCeiling(): number {
+    return this.primaryPreflight()?.unlock.status === 'unlocked'
+      ? UNLOCKED_CONTEXT_WINDOW
+      : LOCKED_CONTEXT_WINDOW
+  }
+
+  private cappedConfiguredContextWindow(): number {
+    const configured = this.configuredContextWindow()
+    if (configured <= 0) return 0
+    const preflight = this.primaryPreflight()
+    if (preflight === undefined || preflight.unlock.status === 'unlocked') return configured
+    return Math.min(configured, LOCKED_CONTEXT_WINDOW)
+  }
+
   /**
    * Declared context window of every family.
+   * Caps explicit overrides above 256K once preflight observes that the binary
+   * is not verified unlocked (`locked` or `unknown`), preventing premature
+   * context overflow on unpatched hosts while preserving unlocked 900K/1M.
    * @returns tokens.
    */
   contextWindow(): number {
-    const configured = this.configuredContextWindow()
+    const configured = this.cappedConfiguredContextWindow()
     if (configured > 0) return configured
-    return this.primaryPreflight()?.unlock.status === 'unlocked' ? UNLOCKED_CONTEXT_WINDOW : LOCKED_CONTEXT_WINDOW
+    return this.effectiveContextCeiling()
   }
 
   /**
@@ -349,11 +395,11 @@ export class AntigravityRuntime implements AccountAdmin {
   }
 
   private baseContextWindow(model: string): number {
-    const configured = this.configuredContextWindow()
+    const configured = this.cappedConfiguredContextWindow()
     if (configured > 0) return configured
     if (model.startsWith('gpt-oss')) return GPT_OSS_CONTEXT_WINDOW
     const discovered = this.catalog.maxTokensFor(model)
-    const ceiling = this.primaryPreflight()?.unlock.status === 'unlocked' ? UNLOCKED_CONTEXT_WINDOW : LOCKED_CONTEXT_WINDOW
+    const ceiling = this.effectiveContextCeiling()
     return discovered !== undefined && discovered > 0 ? Math.min(discovered, ceiling) : ceiling
   }
 
@@ -446,6 +492,18 @@ export class AntigravityRuntime implements AccountAdmin {
       ?? 'cli'
   }
 
+  /**
+   * Proactive low-quota rotation threshold in percent (`0..50`).
+   * Accounts whose active weekly or 5-hour window falls to or below this
+   * percentage are rotated off when another healthier account can serve.
+   * @returns threshold percent (`0` switches only on hard 0% exhaustion).
+   */
+  quotaSwitchThreshold(): number {
+    return this.overrides.quotaSwitchThreshold
+      ?? asQuotaSwitchThreshold(current((this.host.config as { quotaSwitchThreshold?: unknown }).quotaSwitchThreshold))
+      ?? DEFAULT_QUOTA_SWITCH_THRESHOLD
+  }
+
   /** Provider-level model allowlist; empty offers every advertised family. */
   providerVisible(): string[] {
     return accountVisibleModels(this.overrides.visibleModels ?? current(this.host.config.visibleModels))
@@ -509,13 +567,9 @@ export class AntigravityRuntime implements AccountAdmin {
     if (prevQuotaSource !== nextQuotaSource) {
       this.quota.clear()
       if (nextQuotaSource === 'cli') {
-        for (const slot of this.slots.values()) {
-          slot.subscriptionTier = undefined
-          slot.subscriptionName = undefined
-        }
-      } else {
-        this.trackEmailRefresh(true)
+        for (const slot of this.slots.values()) this.rememberPlan(slot)
       }
+      this.trackEmailRefresh(true)
     }
     if (next.accounts !== undefined) this.applyAccounts()
     if (next.visibleModels !== undefined) this.catalog.applyVisibility(this.providerVisible())
@@ -585,7 +639,9 @@ export class AntigravityRuntime implements AccountAdmin {
     for (const layout of layouts) {
       const slot = this.slots.get(layout.id)
       if (slot === undefined) {
-        this.slots.set(layout.id, newSlot(layout))
+        const created = newSlot(layout)
+        this.hydrateSlotFromCache(created)
+        this.slots.set(layout.id, created)
         continue
       }
       if (rebaseSlot(slot, layout) && slot.process !== undefined) {
@@ -593,8 +649,47 @@ export class AntigravityRuntime implements AccountAdmin {
       }
     }
     this.quota.clear()
+    this.catalog.pruneAccounts(new Set(this.slots.keys()))
     this.recomputeUnionCatalog()
     this.trackEmailRefresh(true)
+  }
+
+  private hydrateSlotFromCache(slot: AccountSlot): void {
+    const cached = this.catalog.accountInventory(slot.layout.id)
+    if (cached === undefined || cached.models.length === 0) return
+    slot.availableModels = cached.models.map(m => ({ ...m }))
+    if (cached.effortsByModel !== undefined) {
+      slot.effortsByModel = Object.fromEntries(Object.entries(cached.effortsByModel).map(([id, list]) => [id, [...list]]))
+    }
+    if (cached.maxTokensByModel !== undefined) {
+      slot.maxTokensByModel = { ...cached.maxTokensByModel }
+    }
+  }
+
+  private syncSlotCatalogCache(slot: AccountSlot): void {
+    if (slot.availableModels === undefined || slot.availableModels.length === 0) return
+    this.catalog.setAccountInventory(slot.layout.id, {
+      models: slot.availableModels,
+      ...(slot.effortsByModel !== undefined ? { effortsByModel: slot.effortsByModel } : {}),
+      ...(slot.maxTokensByModel !== undefined ? { maxTokensByModel: slot.maxTokensByModel } : {}),
+    })
+  }
+
+  private clearSlotAuthState(slot: AccountSlot, options: { keepEmail?: boolean } = {}): boolean {
+    if (options.keepEmail !== true) slot.email = undefined
+    slot.subscriptionTier = undefined
+    slot.subscriptionName = undefined
+    slot.verification = undefined
+    slot.availableModels = undefined
+    slot.catalogObserved = false
+    slot.effortsByModel = undefined
+    slot.maxTokensByModel = undefined
+    slot.disabledModels = undefined
+    forgetCachedPlan(slot.layout.geminiDir)
+    this.planRetryAt.delete(slot.layout.id)
+    const forgot = this.catalog.forgetAccount(slot.layout.id)
+    const recomputed = this.recomputeUnionCatalog()
+    return forgot || recomputed
   }
 
   /**
@@ -611,25 +706,65 @@ export class AntigravityRuntime implements AccountAdmin {
   }
 
   private applyQuotaToSlot(slot: AccountSlot, snapshot: QuotaSnapshot): void {
-    if (snapshot.subscriptionTier !== undefined) slot.subscriptionTier = snapshot.subscriptionTier
-    if (snapshot.subscriptionName !== undefined) slot.subscriptionName = snapshot.subscriptionName
+    if (snapshot.subscriptionTier !== undefined) {
+      slot.subscriptionTier = snapshot.subscriptionTier
+      if (snapshot.subscriptionName !== undefined) slot.subscriptionName = snapshot.subscriptionName
+      writeCachedPlan(slot.layout.geminiDir, {
+        subscriptionTier: snapshot.subscriptionTier,
+        ...(snapshot.subscriptionName !== undefined ? { subscriptionName: snapshot.subscriptionName } : {}),
+      })
+    } else if (snapshot.subscriptionName !== undefined) {
+      slot.subscriptionName = snapshot.subscriptionName
+    }
     if (snapshot.disabledModels !== undefined) slot.disabledModels = [...snapshot.disabledModels]
     if (snapshot.effortsByModel !== undefined) slot.effortsByModel = { ...snapshot.effortsByModel }
     if (snapshot.maxTokensByModel !== undefined) slot.maxTokensByModel = { ...snapshot.maxTokensByModel }
     if (snapshot.availableModels !== undefined && snapshot.availableModels.length > 0) {
       slot.availableModels = snapshot.availableModels.map(m => ({ ...m }))
+      slot.catalogObserved = true
+      this.syncSlotCatalogCache(slot)
     }
+    const now = Date.now()
     for (const group of snapshot.groups) {
-      const weekly = group.buckets.find(b => isWeeklyBucket(b) && !b.disabled)
-      if (weekly !== undefined && weekly.remainingFraction <= 0.005 && weekly.resetTime.length > 0) {
-        const key: CooldownKey = group.kind === 'argon'
-          ? 'argon'
-          : (group.kind === 'claude' ? 'claude' : 'gemini')
-        this.pool.exhaustFor(slot.layout.id, key, weekly.resetTime)
-        if (key === 'claude') this.pool.exhaustFor(slot.layout.id, 'gpt-oss', weekly.resetTime)
+      const kind = groupKindOf(group)
+      const key: CooldownKey = kind === 'argon'
+        ? 'argon'
+        : (kind === 'claude' ? 'claude' : 'gemini')
+      const blocked = blockingExhaustedBucket(group, now, QUOTA_EXHAUSTED_FRACTION)
+      if (blocked !== undefined) {
+        const windowTag = blocked.kind === 'weekly' ? 'weekly' : (blocked.bucket.window || '5h')
+        const reason = `${group.name || key} ${windowTag} quota exhausted`
+        const hasReset = blocked.bucket.resetTime.trim().length > 0
+        if (hasReset || this.pool.cooldownMs(slot.layout.id, key, now) === 0) {
+          this.pool.exhaustFor(slot.layout.id, key, hasReset ? blocked.bucket.resetTime : undefined, reason)
+        }
+        if (key === 'claude' && (hasReset || this.pool.cooldownMs(slot.layout.id, 'gpt-oss', now) === 0)) {
+          this.pool.exhaustFor(slot.layout.id, 'gpt-oss', hasReset ? blocked.bucket.resetTime : undefined, reason)
+        }
+      } else {
+        const existingReason = this.pool.cooldownReason(slot.layout.id, key, now)
+        if (existingReason !== undefined && existingReason.endsWith('quota exhausted')) {
+          this.pool.clear(slot.layout.id, key)
+          if (key === 'claude') this.pool.clear(slot.layout.id, 'gpt-oss')
+        }
       }
     }
     if (this.recomputeUnionCatalog()) this.notifyModelsChanged()
+  }
+
+  private allActiveSlotsObserved(): boolean {
+    const enabled = [...this.slots.values()].filter(slot => slot.layout.enabled)
+    if (enabled.length === 0) return true
+    const signedIn = enabled.filter(slot => typeof slot.email === 'string' && slot.email.length > 0)
+    if (signedIn.length > 0) {
+      // Until the initial email pass settles, another enabled slot may still be
+      // waiting for its credential check and could hold broader entitlements.
+      if (this.emailRefreshAt === 0 && enabled.some(slot => slot.availableModels === undefined || slot.availableModels.length === 0)) {
+        return false
+      }
+      return signedIn.every(slot => slot.availableModels !== undefined && slot.availableModels.length > 0)
+    }
+    return enabled.every(slot => slot.availableModels !== undefined && slot.availableModels.length > 0)
   }
 
   private recomputeUnionCatalog(): boolean {
@@ -640,8 +775,11 @@ export class AntigravityRuntime implements AccountAdmin {
       if (!slot.layout.enabled || slot.availableModels === undefined || slot.availableModels.length === 0) continue
       inventories.push(slot.availableModels)
       for (const [id, efforts] of Object.entries(slot.effortsByModel ?? {})) {
-        if (effortsByModel[id] === undefined || efforts.length > effortsByModel[id].length) {
+        const currentEfforts = effortsByModel[id]
+        if (currentEfforts === undefined) {
           effortsByModel[id] = [...efforts]
+        } else if (efforts.length > 0) {
+          effortsByModel[id] = EFFORTS.filter(e => currentEfforts.includes(e) || efforts.includes(e))
         }
       }
       for (const [id, maxTokens] of Object.entries(slot.maxTokensByModel ?? {})) {
@@ -649,7 +787,13 @@ export class AntigravityRuntime implements AccountAdmin {
       }
     }
     if (inventories.length === 0) return false
-    return this.catalog.mergeAccountInventories(inventories, effortsByModel, maxTokensByModel, this.providerVisible())
+    return this.catalog.mergeAccountInventories(
+      inventories,
+      effortsByModel,
+      maxTokensByModel,
+      this.providerVisible(),
+      !this.allActiveSlotsObserved(),
+    )
   }
 
   private observeSlotCatalog(
@@ -657,23 +801,30 @@ export class AntigravityRuntime implements AccountAdmin {
     options: readonly AcpConfigOption[] | undefined,
     available?: readonly AvailableModel[],
   ): void {
+    const effortsUpdated = this.catalog.observeEffortOptions(options)
     const modelOption = options?.find(o => o.id === 'model' || o.category === 'model')
     if (modelOption?.options !== undefined && modelOption.options.length > 0) {
       slot.availableModels = modelOption.options.map(o => ({ id: o.value, name: o.name ?? o.value }))
+      slot.catalogObserved = true
       if (available !== undefined && available.length > 0) {
         const map: Record<string, Effort[]> = { ...(slot.effortsByModel ?? {}) }
         for (const model of slot.availableModels) {
           const offered = EFFORTS.filter(e => available.some(a => a.modelId === `${model.id}-${e}`))
-          map[model.id] = [...offered]
+          if (offered.length > 0) {
+            map[model.id] = [...offered]
+          } else if (available.some(a => a.modelId === model.id || a.modelId.startsWith(`${model.id}-`))) {
+            map[model.id] = []
+          }
         }
         slot.effortsByModel = map
       }
-      if (this.recomputeUnionCatalog()) {
+      this.syncSlotCatalogCache(slot)
+      if (this.recomputeUnionCatalog() || effortsUpdated) {
         this.notifyModelsChanged()
-        return
       }
+      return
     }
-    if (this.catalog.observe(options, available, this.providerVisible())) {
+    if (this.catalog.observe(options, available, this.providerVisible()) || effortsUpdated) {
       this.notifyModelsChanged()
     }
   }
@@ -712,16 +863,108 @@ export class AntigravityRuntime implements AccountAdmin {
       if (this.disposed) return
       const email = await readAccountEmail(slot.layout, this.host.runCommand).catch(() => undefined)
       if (this.disposed) return
+      const wasSignedIn = slot.email !== undefined && slot.email.length > 0
       slot.email = email
-      if (email !== undefined && email.length > 0 && this.quotaSource() === 'cloudcode') {
+      if (email === undefined || email.length === 0) {
+        slot.verification = undefined
+        if (wasSignedIn && this.clearSlotAuthState(slot)) {
+          this.notifyModelsChanged()
+        }
+      } else if (this.quotaSource() === 'cloudcode') {
         const snap = await this.quota.readFor(slot.layout.id, slot.env, false, slot.layout).catch(() => undefined)
         if (!this.disposed && snap !== undefined) noteVerification(slot, snap)
         if (!this.disposed && snap !== undefined && snap.status === 'ok') {
           this.applyQuotaToSlot(slot, snap)
         }
+      } else {
+        await this.ensureSubscriptionPlan(slot)
       }
     }))
     if (!this.disposed) this.emailRefreshAt = Date.now()
+  }
+
+  /**
+   * Restore the plan last written for this account. Official CLI quota reads
+   * do not carry a tier, so the disk copy is what the badge keeps showing.
+   * @param slot - account slot.
+   */
+  private rememberPlan(slot: AccountSlot): void {
+    const plan = readCachedPlan(slot.layout.geminiDir)
+    slot.subscriptionTier = plan?.subscriptionTier
+    slot.subscriptionName = plan?.subscriptionName
+  }
+
+  /**
+   * Learn the subscription plan once, then keep the cached copy.
+   * A missing cache triggers one `loadCodeAssist` call. Later quota refreshes
+   * through `agy -p /usage` reuse that result. Model lists are not used: a
+   * free account can advertise the same families as a narrow Pro account.
+   * @param slot - signed-in account slot.
+   */
+  private ensureSubscriptionPlan(slot: AccountSlot): Promise<void> {
+    if (slot.subscriptionTier !== undefined || this.disposed) return Promise.resolve()
+    const pending = this.planReads.get(slot.layout.id)
+    if (pending !== undefined) return pending
+    const task = this.readPlanOnce(slot).finally(() => {
+      if (this.planReads.get(slot.layout.id) === task) this.planReads.delete(slot.layout.id)
+    })
+    this.planReads.set(slot.layout.id, task)
+    return task
+  }
+
+  /** One plan lookup, skipped until {@link PLAN_LOOKUP_RETRY_MS} after a failure. */
+  private async readPlanOnce(slot: AccountSlot): Promise<void> {
+    if (slot.subscriptionTier !== undefined || this.disposed) return
+    const cached = readCachedPlan(slot.layout.geminiDir)
+    if (cached !== undefined) {
+      slot.subscriptionTier = cached.subscriptionTier
+      slot.subscriptionName = cached.subscriptionName
+      return
+    }
+    const retryAt = this.planRetryAt.get(slot.layout.id) ?? 0
+    if (Date.now() < retryAt) return
+    try {
+      const plan = await readSubscriptionPlan({
+        layout: slot.layout,
+        env: slot.env,
+        runCommand: this.host.runCommand,
+        ...this.host.cloudCodeTransport !== undefined ? { transport: this.host.cloudCodeTransport } : {},
+      })
+      if (this.disposed || slot.subscriptionTier !== undefined) return
+      if (plan === undefined) {
+        this.planRetryAt.set(slot.layout.id, Date.now() + PLAN_LOOKUP_RETRY_MS)
+        return
+      }
+      slot.subscriptionTier = plan.subscriptionTier
+      slot.subscriptionName = plan.subscriptionName
+      this.planRetryAt.delete(slot.layout.id)
+      writeCachedPlan(slot.layout.geminiDir, plan)
+    } catch (error) {
+      this.planRetryAt.set(slot.layout.id, Date.now() + PLAN_LOOKUP_RETRY_MS)
+      if (error instanceof VerificationRequiredError) {
+        slot.verification = {
+          message: error.message,
+          url: error.verificationUrl,
+          at: Date.now(),
+        }
+      }
+    }
+  }
+
+  /**
+   * Copy a remembered plan onto a CLI quota snapshot, which has windows only.
+   * @param slot - account the snapshot belongs to.
+   * @param snapshot - quota snapshot about to be returned.
+   * @returns the snapshot, with the plan filled in when one is known.
+   */
+  private attachKnownPlan(slot: AccountSlot, snapshot: QuotaSnapshot): QuotaSnapshot {
+    if (snapshot.notSignedIn === true || snapshot.subscriptionTier !== undefined || slot.subscriptionTier === undefined) return snapshot
+    return {
+      ...snapshot,
+      subscriptionTier: slot.subscriptionTier,
+      ...(snapshot.subscriptionName === undefined && slot.subscriptionName !== undefined
+        ? { subscriptionName: slot.subscriptionName } : {}),
+    }
   }
 
   private primaryPreflight(): PreflightResult | undefined {
@@ -763,6 +1006,7 @@ export class AntigravityRuntime implements AccountAdmin {
       engineMode: this.engineMode(),
       promptCloak: this.promptCloak(),
       quotaSource: this.quotaSource(),
+      quotaSwitchThreshold: this.quotaSwitchThreshold(),
       models: this.catalog.list().map(m => ({ ...m })),
       availableModels: this.catalog.availableModels().map(m => ({ ...m })),
       visibleModels: this.providerVisible(),
@@ -803,18 +1047,38 @@ export class AntigravityRuntime implements AccountAdmin {
    * @returns the quota snapshot.
    */
   async quotaFor(accountId: string | undefined, force = false): Promise<QuotaSnapshot> {
-    const id = accountId ?? this.lastAccount ?? SYSTEM_ACCOUNT_ID
+    const id = accountId
+      ?? this.lastAccount
+      ?? (this.slots.has(SYSTEM_ACCOUNT_ID)
+        ? SYSTEM_ACCOUNT_ID
+        : ([...this.slots.values()].find(s => s.layout.enabled)?.layout.id ?? SYSTEM_ACCOUNT_ID))
     const slot = this.slots.get(id)
     if (this.binary === undefined) {
       const target = slot ?? this.slots.get(SYSTEM_ACCOUNT_ID) ?? [...this.slots.values()][0]
       if (target !== undefined) await this.runPreflightSlot(target).catch(() => undefined)
     }
-    if (slot === undefined) return this.quota.read(force)
-    if (!slot.layout.system && process.platform === 'darwin') await unlockAccountKeychain(slot.layout, this.host.runCommand)
-    const snapshot = await this.quota.readFor(id, slot.env, force, slot.layout)
+    if (slot === undefined) {
+      return {
+        status: 'error',
+        updatedAt: new Date().toISOString(),
+        groups: [],
+        error: accountId !== undefined
+          ? `Antigravity account "${accountId}" is not configured.`
+          : 'No enabled Antigravity account is configured.',
+      }
+    }
+    const effectiveForce = force || this.hasElapsedExhaustedBucket(id, Date.now())
+    const snapshot = await this.quota.readFor(id, slot.env, effectiveForce, slot.layout)
     noteVerification(slot, snapshot)
+    if (snapshot.notSignedIn === true) {
+      const catalogChanged = this.clearSlotAuthState(slot)
+      this.emailRefreshAt = 0
+      if (catalogChanged) this.notifyModelsChanged()
+    } else if (slot.subscriptionTier === undefined) {
+      await this.ensureSubscriptionPlan(slot)
+    }
     if (snapshot.status === 'ok') this.applyQuotaToSlot(slot, snapshot)
-    return snapshot
+    return this.attachKnownPlan(slot, snapshot)
   }
 
   /**
@@ -833,19 +1097,45 @@ export class AntigravityRuntime implements AccountAdmin {
    * @returns the snapshot plus the resolved account and the governing windows.
    */
   async quotaForModel(model: string, force = false, sessionId?: string): Promise<QuotaSnapshot> {
-    const layout = this.accountForModel(model, sessionId)
-    if (layout === undefined) {
-      const snapshot = await this.quota.read(force)
-      return { ...snapshot, model, focus: resolveModelQuota(snapshot, model) }
+    const visited = new Set<string>()
+    const seen = new Map<string, { layout: AccountLayout; snapshot: QuotaSnapshot }>()
+    let layout = this.accountForModel(model, sessionId)
+    while (layout !== undefined) {
+      visited.add(layout.id)
+      const snapshot = this.withSlotEntitlements(layout.id, await this.quotaFor(layout.id, force))
+      seen.set(layout.id, { layout, snapshot })
+      const next = this.accountForModel(model, sessionId)
+      if (next !== undefined && next.id !== layout.id && this.slotCanServeModel(next.id, model, Date.now())) {
+        const cached = seen.get(next.id)
+        if (cached !== undefined) {
+          return {
+            ...cached.snapshot,
+            accountId: cached.layout.id,
+            accountLabel: this.accountLabel(cached.layout),
+            model,
+            focus: resolveModelQuota(cached.snapshot, model),
+          }
+        }
+        if (!visited.has(next.id)) {
+          layout = next
+          continue
+        }
+      }
+      return {
+        ...snapshot,
+        accountId: layout.id,
+        accountLabel: this.accountLabel(layout),
+        model,
+        focus: resolveModelQuota(snapshot, model),
+      }
     }
-    const snapshot = this.withSlotEntitlements(layout.id, await this.quotaFor(layout.id, force))
-    return {
-      ...snapshot,
-      accountId: layout.id,
-      accountLabel: this.accountLabel(layout),
-      model,
-      focus: resolveModelQuota(snapshot, model),
+    const snapshot: QuotaSnapshot = {
+      status: 'error',
+      updatedAt: new Date().toISOString(),
+      groups: [],
+      error: 'No enabled Antigravity account is configured for this model.',
     }
+    return { ...snapshot, model, focus: resolveModelQuota(snapshot, model) }
   }
 
   /**
@@ -892,10 +1182,11 @@ export class AntigravityRuntime implements AccountAdmin {
     // cannot spend it, even before any other account has announced it — the
     // state right after a restart, or before the first warm-up. Scheduling stays
     // as tolerant as before; only what the pill reports is resolved here.
-    const undenying = this.pool.choose(family, sticky, now,
-      layout => !this.accountDeniesModel(layout.id, model) && this.slotCanServeModel(layout.id, model, now))
+    const undenying = this.chooseAccountForModel(family, model, sticky, now, {
+      extraAccept: layout => !this.accountDeniesModel(layout.id, model),
+    })
     if (undenying !== undefined) return undenying
-    const ready = this.pool.choose(family, sticky, now, layout => this.slotCanServeModel(layout.id, model, now))
+    const ready = this.chooseAccountForModel(family, model, sticky, now)
     if (ready !== undefined) return ready
     const parked = this.pool.choose(family, sticky, now)
     if (parked !== undefined) return parked
@@ -955,12 +1246,13 @@ export class AntigravityRuntime implements AccountAdmin {
     return this.pool.list().map((layout) => {
       const slot = this.slots.get(layout.id)
       const ownAllow = accountVisibleModels(layout.visibleModels)
-      const slotCatalog = slot?.availableModels ?? this.catalog.availableModels().map(m => ({ id: m.id, name: m.name }))
-      const accountAvailable = slotCatalog.map(m => ({
-        id: m.id,
-        name: m.name,
-        enabled: isListedModel(m.id, ownAllow),
-      }))
+      const accountAvailable = slot?.availableModels !== undefined && slot.availableModels.length > 0
+        ? slot.availableModels.map(m => ({
+          id: m.id,
+          name: m.name,
+          enabled: isListedModel(m.id, ownAllow),
+        }))
+        : undefined
       return {
         id: layout.id,
         label: layout.label,
@@ -983,7 +1275,7 @@ export class AntigravityRuntime implements AccountAdmin {
         } : {}),
         ...(slot?.subscriptionTier !== undefined ? { subscriptionTier: slot.subscriptionTier } : {}),
         ...(slot?.subscriptionName !== undefined ? { subscriptionName: slot.subscriptionName } : {}),
-        availableModels: accountAvailable,
+        ...(accountAvailable !== undefined ? { availableModels: accountAvailable } : {}),
         ...(slot?.disabledModels !== undefined && slot.disabledModels.length > 0 ? { disabledModels: [...slot.disabledModels] } : {}),
         contextWindow: layout.contextWindow,
         visibleModels: [...layout.visibleModels],
@@ -1061,50 +1353,151 @@ export class AntigravityRuntime implements AccountAdmin {
    * @returns resolves when discovery finished.
    */
   async warmup(accountId?: string): Promise<void> {
+    if (this.disposed) return
     // Nothing to discover while the account list is empty; the provider stays
     // idle until the settings page adds an account.
     if (this.pool.list().length === 0) return
     if (accountId !== undefined) {
       const target = this.slotFor(accountId)
       target.email = await readAccountEmail(target.layout, this.host.runCommand).catch(() => undefined)
-      if (target.email !== undefined && target.email.length > 0) {
-        const snap = await this.quotaFor(target.layout.id, true)
-        if (snap.status === 'ok' && snap.availableModels !== undefined && snap.availableModels.length > 0) {
+      if (this.disposed) return
+      if (target.email !== undefined && target.email.length > 0 && this.quotaSource() === 'cloudcode') {
+        const snap = await this.quotaFor(target.layout.id, true).catch(() => undefined)
+        if (this.disposed) return
+        if (snap?.status === 'ok' && snap.availableModels !== undefined && snap.availableModels.length > 0) {
           this.lastError = undefined
           return
         }
       }
-      await this.warmupSlotViaAcp(target)
+      try {
+        await this.warmupSlotViaAcp(target)
+        if (!this.disposed) this.lastError = undefined
+      } catch (error) {
+        if (!this.disposed) this.lastError = error instanceof Error ? error.message : String(error)
+        throw error
+      }
       return
     }
 
-    await this.refreshAccountEmails({ force: true })
-    const signedIn = [...this.slots.values()].filter(c => c.layout.enabled && typeof c.email === 'string' && c.email.length > 0)
-    if (signedIn.length > 0) {
-      const snapshots = await Promise.all(signedIn.map(s => this.quotaFor(s.layout.id, true).catch(() => undefined)))
-      if (snapshots.some(s => s !== undefined && s.status === 'ok' && s.availableModels !== undefined && s.availableModels.length > 0)) {
-        this.lastError = undefined
-        return
-      }
+    while (this.warmupInFlight !== undefined) {
+      await this.warmupInFlight.catch(() => undefined)
+      if (this.disposed) return
+      const stillMissing = [...this.slots.values()].some(
+        slot => slot.layout.enabled && typeof slot.email === 'string' && slot.email.length > 0 && !slot.catalogObserved,
+      )
+      if (!stillMissing) return
     }
-    const slot = signedIn[0] ?? this.defaultSlot()
-    await this.warmupSlotViaAcp(slot)
+    const task = this.warmupAll().finally(() => {
+      if (this.warmupInFlight === task) this.warmupInFlight = undefined
+    })
+    this.warmupInFlight = task
+    return task
+  }
+
+  private async warmupAll(): Promise<void> {
+    await this.refreshAccountEmails({ force: true })
+    if (this.disposed) return
+
+    const signedIn = [...this.slots.values()].filter(
+      c => c.layout.enabled && typeof c.email === 'string' && c.email.length > 0,
+    )
+    if (signedIn.length === 0) {
+      const slot = this.defaultSlot()
+      try {
+        await this.warmupSlotViaAcp(slot)
+        if (!this.disposed) this.lastError = undefined
+      } catch (error) {
+        if (!this.disposed) this.lastError = error instanceof Error ? error.message : String(error)
+        throw error
+      }
+      return
+    }
+
+    let successCount = 0
+    const failures: Array<{ accountId: string; error: unknown }> = []
+    let acpTargets: AccountSlot[]
+
+    if (this.quotaSource() === 'cloudcode') {
+      const results = await Promise.allSettled(signedIn.map(slot => this.quotaFor(slot.layout.id, true)))
+      if (this.disposed) return
+      acpTargets = []
+      for (const [index, result] of results.entries()) {
+        const slot = signedIn[index]!
+        if (
+          result.status === 'fulfilled'
+          && result.value.status === 'ok'
+          && result.value.availableModels !== undefined
+          && result.value.availableModels.length > 0
+        ) {
+          successCount += 1
+        } else if (slot.verification === undefined && (result.status !== 'fulfilled' || result.value.verificationRequired !== true)) {
+          acpTargets.push(slot)
+        } else {
+          failures.push({
+            accountId: slot.layout.id,
+            error: result.status === 'rejected'
+              ? result.reason
+              : new Error(result.value.error ?? 'Google account verification required'),
+          })
+        }
+      }
+    } else {
+      const unobserved = signedIn.filter(slot => !slot.catalogObserved)
+      acpTargets = unobserved.length > 0 ? unobserved : signedIn
+    }
+
+    if (acpTargets.length > 0 && !this.disposed) {
+      // Complete binary-level preflight (version + unlock patch) once before
+      // concurrent ACP slot startups run so `agy-patch.py --in-place` never
+      // races against another slot on Windows.
+      await this.ensureBinaryPreflight().catch(() => undefined)
+      if (this.disposed) return
+
+      const concurrency = Math.min(WARMUP_ACP_CONCURRENCY, acpTargets.length)
+      let cursor = 0
+      const worker = async (): Promise<void> => {
+        for (;;) {
+          if (this.disposed) return
+          const slot = acpTargets[cursor++]
+          if (slot === undefined) return
+          try {
+            await this.warmupSlotViaAcp(slot)
+            successCount += 1
+          } catch (error) {
+            failures.push({ accountId: slot.layout.id, error })
+          }
+        }
+      }
+      await Promise.all(Array.from({ length: concurrency }, () => worker()))
+    }
+
+    if (this.disposed) return
+    for (const failure of failures) {
+      const message = failure.error instanceof Error ? failure.error.message : String(failure.error)
+      this.host.log.warn(`antigravity-acp: warmup for account "${failure.accountId}" failed: ${message}`)
+    }
+    if (successCount > 0) {
+      this.lastError = undefined
+      return
+    }
+    const firstError = failures[0]?.error
+    if (firstError !== undefined) {
+      this.lastError = firstError instanceof Error ? firstError.message : String(firstError)
+      throw firstError
+    }
   }
 
   private async warmupSlotViaAcp(slot: AccountSlot): Promise<void> {
+    const proc = await this.ensureSlotReady(slot)
+    this.pool.touch(slot.layout.id)
+    const result = await proc.newSession({
+      cwd: slot.preflight?.workspace ?? slot.layout.workspace,
+      mcpServers: [],
+    }, { onUpdate: () => undefined }, 120_000)
     try {
-      const proc = await this.ensureSlotReady(slot)
-      this.pool.touch(slot.layout.id)
-      const result = await proc.newSession({
-        cwd: slot.preflight?.workspace ?? slot.layout.workspace,
-        mcpServers: [],
-      }, { onUpdate: () => undefined }, 120_000)
       this.observeSlotCatalog(slot, result.configOptions, result.models?.availableModels)
-      this.lastError = undefined
+    } finally {
       await proc.closeSession(result.sessionId)
-    } catch (error) {
-      this.lastError = error instanceof Error ? error.message : String(error)
-      throw error
     }
   }
 
@@ -1122,6 +1515,9 @@ export class AntigravityRuntime implements AccountAdmin {
     }
     if (this.emailRefreshTasks.size > 0) {
       await Promise.allSettled([...this.emailRefreshTasks])
+    }
+    if (this.quotaRefreshTasks.size > 0) {
+      await Promise.allSettled([...this.quotaRefreshTasks])
     }
     const pendingExits: Promise<unknown>[] = []
     const awaitBoundedChildExit = (child: { exited: Promise<unknown> }): Promise<void> => new Promise<void>((resolve) => {
@@ -1160,6 +1556,9 @@ export class AntigravityRuntime implements AccountAdmin {
       slot.state = 'idle'
     }
     await Promise.allSettled(pendingExits)
+    if (this.warmupInFlight !== undefined) {
+      await this.warmupInFlight.catch(() => undefined)
+    }
     await this.bridge.close()
   }
 
@@ -1172,7 +1571,15 @@ export class AntigravityRuntime implements AccountAdmin {
     slot.usage.totalTokens += Math.max(0, Math.round(usage.totalTokens ?? input + output))
   }
 
-  private slotModelAndQuotaReady(accountId: string, model: string, now: number): boolean {
+  private quotaRemainingFor(accountId: string, model: string, now: number): number | undefined {
+    const cachedQuota = this.quota.peekFor(accountId)
+    if (cachedQuota?.status !== 'ok' || cachedQuota.groups.length === 0) return undefined
+    const focus = resolveModelQuota(cachedQuota, model)
+    if (!focus.entitled) return undefined
+    return effectiveRemainingFraction(focus.group, now)
+  }
+
+  private slotModelAndQuotaReady(accountId: string, model: string, now: number, minRemaining = QUOTA_EXHAUSTED_FRACTION): boolean {
     if (!this.servesModel(accountId, model)) return false
     if (/argon/i.test(model) && this.pool.cooldownMs(accountId, 'argon', now) > 0) return false
     const slot = this.slots.get(accountId)
@@ -1182,7 +1589,7 @@ export class AntigravityRuntime implements AccountAdmin {
     }
     if (slot.availableModels !== undefined && slot.availableModels.length > 0) {
       const anySlotListsModel = [...this.slots.values()].some(
-        s => s.availableModels?.some(m => m.id === model) === true,
+        s => s.layout.enabled && s.availableModels?.some(m => m.id === model) === true,
       )
       if (anySlotListsModel && !slot.availableModels.some(m => m.id === model)) {
         return false
@@ -1190,24 +1597,68 @@ export class AntigravityRuntime implements AccountAdmin {
     }
     const cachedQuota = this.quota.peekFor(accountId)
     if (cachedQuota?.status === 'ok' && cachedQuota.groups.length > 0) {
-      const group = groupForModel(cachedQuota.groups, model)
-      const weekly = group?.buckets.find(b => isWeeklyBucket(b) && !b.disabled)
-      if (weekly !== undefined && weekly.remainingFraction <= 0.005) {
-        const resetMs = Date.parse(weekly.resetTime)
-        if (!Number.isFinite(resetMs) || resetMs > now) return false
+      const focus = resolveModelQuota(cachedQuota, model)
+      if (!focus.entitled && focus.reason === 'model-not-entitled') return false
+      if (focus.group !== undefined && blockingExhaustedBucket(focus.group, now, minRemaining) !== undefined) {
+        return false
       }
     }
     return true
   }
 
-  private slotCanServeModel(accountId: string, model: string, now = Date.now()): boolean {
+  private slotCanServeModel(accountId: string, model: string, now = Date.now(), minRemaining = QUOTA_EXHAUSTED_FRACTION): boolean {
     if (this.slots.get(accountId)?.verification !== undefined) return false
-    return this.slotModelAndQuotaReady(accountId, model, now)
+    return this.slotModelAndQuotaReady(accountId, model, now, minRemaining)
   }
 
   private slotBlockedOnlyByVerification(accountId: string, model: string, now = Date.now()): boolean {
     if (this.slots.get(accountId)?.verification === undefined) return false
-    return this.slotModelAndQuotaReady(accountId, model, now)
+    return this.slotModelAndQuotaReady(accountId, model, now, QUOTA_EXHAUSTED_FRACTION)
+  }
+
+  /**
+   * Two-pass quota-aware account selector:
+   * 1. Prefer accounts above the proactive low-quota threshold (`quotaSwitchThreshold%`),
+   *    rotating away from a sticky account once its weekly or 5-hour window drops low
+   *    while another healthier account can serve.
+   * 2. Fall back to any non-exhausted account (`> 0.5%`) so remaining capacity is never
+   *    wasted when every account is below the reserve threshold.
+   */
+  private chooseAccountForModel(
+    family: Family,
+    model: string,
+    stickyId: string | undefined,
+    now: number,
+    options?: {
+      excluded?: ReadonlySet<string>
+      activeLoad?: (id: string) => number
+      extraAccept?: (layout: AccountLayout) => boolean
+    },
+  ): AccountLayout | undefined {
+    const reserveFraction = Math.max(QUOTA_EXHAUSTED_FRACTION, this.quotaSwitchThreshold() / 100)
+    const quotaOf = (id: string): number | undefined => this.quotaRemainingFor(id, model, now)
+    const baseAccept = (layout: AccountLayout): boolean =>
+      options?.excluded?.has(layout.id) !== true
+      && (options?.extraAccept === undefined || options.extraAccept(layout))
+    if (reserveFraction > QUOTA_EXHAUSTED_FRACTION) {
+      const preferred = this.pool.choose(
+        family,
+        stickyId,
+        now,
+        candidate => baseAccept(candidate) && this.slotCanServeModel(candidate.id, model, now, reserveFraction),
+        options?.activeLoad,
+        quotaOf,
+      )
+      if (preferred !== undefined) return preferred
+    }
+    return this.pool.choose(
+      family,
+      stickyId,
+      now,
+      candidate => baseAccept(candidate) && this.slotCanServeModel(candidate.id, model, now, QUOTA_EXHAUSTED_FRACTION),
+      options?.activeLoad,
+      quotaOf,
+    )
   }
 
   /**
@@ -1249,13 +1700,11 @@ export class AntigravityRuntime implements AccountAdmin {
             liveByAccount.set(c.accountId, (liveByAccount.get(c.accountId) ?? 0) + 1)
           }
         }
-        const layout = this.pool.choose(
-          family,
-          conv.accountId,
-          now,
-          candidate => !attempted.has(candidate.id) && this.slotCanServeModel(candidate.id, options.model, now),
-          id => liveByAccount.get(id) ?? 0,
-        )
+        const prevSticky = conv.accountId
+        const layout = this.chooseAccountForModel(family, options.model, conv.accountId, now, {
+          excluded: attempted,
+          activeLoad: id => liveByAccount.get(id) ?? 0,
+        })
         if (layout === undefined) {
           const pendingVerify = this.pool.list().find(
             c => c.enabled && !attempted.has(c.id) && !recheckedVerification.has(c.id)
@@ -1271,6 +1720,11 @@ export class AntigravityRuntime implements AccountAdmin {
           }
           throw this.poolExhausted(family, attempted, options.model, cooldownKey)
         }
+        if (prevSticky !== undefined && prevSticky !== layout.id && !attempted.has(prevSticky)) {
+          this.host.log.info(
+            `antigravity-acp: proactively rotating ${conv.key} on ${options.model} from "${prevSticky}" to "${layout.id}"`,
+          )
+        }
         const slot = this.slotFor(layout.id)
         try {
           for await (const chunk of this.attempt(conv, slot, options)) {
@@ -1279,7 +1733,15 @@ export class AntigravityRuntime implements AccountAdmin {
           }
           return
         } catch (error) {
-          if (emitted || attempted.has(layout.id)) throw error
+          if (emitted) {
+            // Chunks were already delivered to the caller so we cannot replay this step
+            // inline, but we still record the account failure and release stickiness.
+            // When another healthy account can serve right now, return a fast retryable
+            // failure so the harness retry layer immediately re-runs this step on it.
+            const retryable = await this.recordPostEmitFailure(conv, slot, options.model, family, cooldownKey, attempted, error)
+            throw retryable ?? error
+          }
+          if (attempted.has(layout.id)) throw error
           if (isUnknownModelFailure(error)) {
             slot.disabledModels = [...new Set([...(slot.disabledModels ?? []), options.model])]
             await this.failover(conv, slot, options.model, attempted, {
@@ -1332,10 +1794,12 @@ export class AntigravityRuntime implements AccountAdmin {
           }
           if (!isQuotaFailure(error)) throw error
           const message = error instanceof Error ? error.message : String(error)
+          const resetTime = resetTimeFromError(error)
           await this.failover(conv, slot, options.model, attempted, {
             cool: () => {
               const parkKey: CooldownKey = cooldownKey === 'argon' && slot.subscriptionTier !== 'ULTRA' ? 'argon' : family
-              this.pool.exhaustFor(layout.id, parkKey, resetTimeFromError(error), message)
+              this.pool.exhaustFor(layout.id, parkKey, resetTime, message)
+              this.scheduleQuotaRefresh(layout.id, true)
             },
             log: `antigravity-acp: account "${layout.id}" cannot serve ${options.model} (${message}); moving to the next account`,
             reason: 'The account serving this conversation ran out of quota.',
@@ -1349,6 +1813,74 @@ export class AntigravityRuntime implements AccountAdmin {
         await this.afterStep(conv)
       }
     }
+  }
+
+  /**
+   * Record an account failure that happened after chunks were already emitted
+   * (for example XHigh streamed reasoning or a native tool trace before hitting
+   * a 5-hour quota limit): park the exhausted account and detach stickiness so
+   * the next retry or user turn automatically rotates to a healthy account.
+   * When another healthy account can serve right now, returns a fast retryable
+   * `RATE_LIMIT` error (`providerRetryAfterMs: 100`) so `dsh-llm-retry` retries
+   * the step immediately on the fresh account instead of surfacing a hard stop.
+   */
+  private async recordPostEmitFailure(
+    conv: Conversation,
+    slot: AccountSlot,
+    model: string,
+    family: Family,
+    cooldownKey: CooldownKey,
+    attempted: ReadonlySet<string>,
+    error: unknown,
+  ): Promise<Error | undefined> {
+    if (isReanswerFailure(error)) return undefined
+    const failoverRetry = (message: string): Error | undefined => {
+      if (!this.hasAnotherAccount(slot.layout.id, attempted, model)) return undefined
+      return new LlmError(labeled('RATE_LIMIT', `${message} (switching to another Antigravity account)`), 'RATE_LIMIT', {
+        cause: error,
+        providerRetryAfterMs: 100,
+      })
+    }
+    if (isUnknownModelFailure(error)) {
+      slot.disabledModels = [...new Set([...(slot.disabledModels ?? []), model])]
+      this.dropTurn(conv, 'The account serving this conversation does not offer the requested model.')
+      await this.resetSession(conv)
+      conv.accountId = undefined
+      return failoverRetry(error instanceof Error ? error.message : String(error))
+    }
+    if (isVerificationFailure(error)) {
+      const message = error instanceof Error ? error.message : String(error)
+      slot.verification = { message, url: slot.verification?.url, at: Date.now() }
+      if (this.quotaSource() === 'cloudcode') void this.quotaFor(slot.layout.id, true).catch(() => undefined)
+      this.dropTurn(conv, 'The account serving this conversation requires Google account verification.')
+      await this.resetSession(conv)
+      conv.accountId = undefined
+      return failoverRetry(message)
+    }
+    const code = failureCode(error)
+    if (code === 'RATE_LIMIT') {
+      if (!this.hasAnotherAccount(slot.layout.id, attempted, model)) return undefined
+      const message = error instanceof Error ? error.message : String(error)
+      const retryAfterMs = retryAfterMsFromError(error)
+      const transientKey: CooldownKey = cooldownKey === 'argon' && slot.subscriptionTier !== 'ULTRA' ? 'argon' : family
+      this.pool.exhaust(slot.layout.id, transientKey, Date.now() + (retryAfterMs ?? TRANSIENT_COOLDOWN_MS), message)
+      this.host.log.warn(`antigravity-acp: account "${slot.layout.id}" hit post-emit rate limit on ${model} (${message}); cooled down for next step`)
+      this.dropTurn(conv, 'The account serving this conversation is briefly rate limited.')
+      await this.resetSession(conv)
+      conv.accountId = undefined
+      return failoverRetry(message)
+    }
+    if (!isQuotaFailure(error)) return undefined
+    const message = error instanceof Error ? error.message : String(error)
+    const resetTime = resetTimeFromError(error)
+    const parkKey: CooldownKey = cooldownKey === 'argon' && slot.subscriptionTier !== 'ULTRA' ? 'argon' : family
+    this.pool.exhaustFor(slot.layout.id, parkKey, resetTime, message)
+    this.scheduleQuotaRefresh(slot.layout.id, true)
+    this.host.log.warn(`antigravity-acp: account "${slot.layout.id}" hit post-emit quota limit on ${model} (${message}); parked for next step`)
+    this.dropTurn(conv, 'The account serving this conversation ran out of quota.')
+    await this.resetSession(conv)
+    conv.accountId = undefined
+    return failoverRetry(message)
   }
 
   /**
@@ -1389,8 +1921,13 @@ export class AntigravityRuntime implements AccountAdmin {
    */
   private hasAnotherAccount(accountId: string, attempted: ReadonlySet<string>, model: string): boolean {
     const now = Date.now()
+    const family = familyForModel(model)
     return this.pool.list().some(
-      c => c.enabled && c.id !== accountId && !attempted.has(c.id) && this.slotCanServeModel(c.id, model, now),
+      c => c.enabled
+        && c.id !== accountId
+        && !attempted.has(c.id)
+        && this.pool.cooldownMs(c.id, family, now) === 0
+        && this.slotCanServeModel(c.id, model, now),
     )
   }
 
@@ -1771,7 +2308,19 @@ export class AntigravityRuntime implements AccountAdmin {
       if (this.slots.get(layout.id)?.verification !== undefined && remaining <= 0) {
         return `${layout.id} needs Google account verification${failed}`
       }
-      if (remaining <= 0) return `${layout.id} unavailable${failed}`
+      if (remaining <= 0) {
+        const cached = this.quota.peekFor(layout.id)
+        const focus = cached?.status === 'ok' ? resolveModelQuota(cached, model) : undefined
+        const blocked = focus?.entitled === true ? blockingExhaustedBucket(focus.group, now, QUOTA_EXHAUSTED_FRACTION) : undefined
+        if (blocked !== undefined) {
+          const waitMs = blocked.resetMs !== undefined && blocked.resetMs > now ? blocked.resetMs - now : undefined
+          if (waitMs !== undefined) retryAfterMs = retryAfterMs === undefined ? waitMs : Math.min(retryAfterMs, waitMs)
+          const windowTag = blocked.kind === 'weekly' ? 'weekly' : (blocked.bucket.window || '5h')
+          const suffix = waitMs === undefined ? '' : ` ${Math.ceil(waitMs / 60_000)}m`
+          return `${layout.id} ${windowTag} quota exhausted${suffix}${failed}`
+        }
+        return `${layout.id} unavailable${failed}`
+      }
       const parkedBucket: CooldownKey = argonRemaining > familyRemaining ? 'argon' : family
       const reason = this.pool.cooldownReason(layout.id, parkedBucket, now)
       const detail = reason === undefined || reason.length === 0 ? '' : ` (last error: ${reason.slice(0, 160)})`
@@ -1925,7 +2474,7 @@ export class AntigravityRuntime implements AccountAdmin {
       this.lastError = undefined
       return proc
     } catch (error) {
-      if (proc !== undefined && proc.alive) void proc.stop()
+      if (proc !== undefined) await proc.stop()
       slot.engineMode = undefined
       slot.frontCwd = undefined
       if (!this.disposed) {
@@ -1943,17 +2492,37 @@ export class AntigravityRuntime implements AccountAdmin {
     }
   }
 
-  private runPreflightSlot(slot: AccountSlot, engineMode: EngineMode = this.engineMode()): Promise<PreflightResult> {
-    if (slot.preflight !== undefined) return Promise.resolve(slot.preflight)
-    slot.preflightPromise ??= (async () => {
-      const config = this.host.config
+  private ensureBinaryPreflight(): Promise<{ binary: string; version: string; unlock: UnlockState }> {
+    const config = this.host.config
+    const key = `${config.command}|${config.patchScript}|${String(config.autoPatch)}`
+    if (this.binaryPreflight?.key === key) return this.binaryPreflight.promise
+    const promise = (async () => {
       const binary = resolveAgyBinary(config.command)
       this.binary = binary
       const version = await readVersion(binary, this.host.runCommand)
       assertSupportedAgyVersion(version, binary)
       const script = config.patchScript.length > 0 ? config.patchScript : defaultPatchScript()
       const unlock = await checkUnlock(binary, script, config.autoPatch, this.host.runCommand)
+      return { binary, version, unlock }
+    })().catch((error) => {
+      if (this.binaryPreflight?.promise === promise) this.binaryPreflight = undefined
+      throw error
+    })
+    this.binaryPreflight = { key, promise }
+    return promise
+  }
+
+  private runPreflightSlot(slot: AccountSlot, engineMode: EngineMode = this.engineMode()): Promise<PreflightResult> {
+    if (slot.preflight !== undefined) return Promise.resolve(slot.preflight)
+    slot.preflightPromise ??= (async () => {
+      const { binary, version, unlock } = await this.ensureBinaryPreflight()
       this.host.log.info(`antigravity-acp: [${slot.layout.id}] ${unlock.detail}`)
+      const configuredWindow = this.configuredContextWindow()
+      if (configuredWindow > LOCKED_CONTEXT_WINDOW && unlock.status !== 'unlocked') {
+        this.host.log.warn(
+          `antigravity-acp: [${slot.layout.id}] contextWindow ${configuredWindow} capped at ${LOCKED_CONTEXT_WINDOW} while agy context unlock status is ${unlock.status} (${unlock.detail})`,
+        )
+      }
       await ensureLayout(slot.layout, this.host.runCommand, process.platform, engineMode)
       const email = await readAccountEmail(slot.layout, this.host.runCommand).catch(() => undefined)
       slot.email = email
@@ -2051,7 +2620,7 @@ export class AntigravityRuntime implements AccountAdmin {
     tools: readonly BridgeTool[],
     proc: AcpProcess,
   ): Promise<void> {
-    syncOAuthToken(slot.layout.geminiDir, slot.layout.homeDir)
+    syncOAuthToken(slot.layout.geminiDir, slot.layout.homeDir, !slot.layout.system && process.platform !== 'darwin')
     this.pool.touch(slot.layout.id)
     conv.reportedToolCalls.clear()
     conv.advertisedTools = [...tools]
@@ -2499,7 +3068,11 @@ export class AntigravityRuntime implements AccountAdmin {
 
   private async afterStep(conv: Conversation): Promise<void> {
     conv.lastUsed = Date.now()
-    if (conv.accountId !== undefined) this.pool.touch(conv.accountId)
+    const servedAccountId = conv.accountId
+    if (servedAccountId !== undefined) {
+      this.pool.touch(servedAccountId)
+      this.maybeRefreshPoolQuotas(servedAccountId)
+    }
     const idle = this.isIdle(conv)
     if (idle && (conv.purpose !== MAIN_PURPOSE || conv.key.startsWith('anon-'))) {
       await this.resetSession(conv)
@@ -2509,6 +3082,93 @@ export class AntigravityRuntime implements AccountAdmin {
     if (idle && conv.sessionId === undefined && this.conversations.get(conv.key) === conv) {
       this.conversations.delete(conv.key)
     }
+  }
+
+  private isSlotQuotaRefreshable(slot: AccountSlot | undefined): slot is AccountSlot {
+    return slot !== undefined
+      && slot.layout.enabled
+      && slot.verification === undefined
+      && typeof slot.email === 'string'
+      && slot.email.length > 0
+  }
+
+  private hasElapsedExhaustedBucket(accountId: string, now: number): boolean {
+    const cached = this.quota.peekFor(accountId)
+    if (cached?.status !== 'ok' || cached.groups.length === 0) return false
+    for (const group of cached.groups) {
+      for (const bucket of group.buckets) {
+        if (bucket.disabled !== true && bucket.remainingFraction <= QUOTA_EXHAUSTED_FRACTION && bucket.resetTime.trim().length > 0) {
+          const resetMs = Date.parse(bucket.resetTime)
+          if (Number.isFinite(resetMs) && resetMs <= now) return true
+        }
+      }
+    }
+    return false
+  }
+
+  private quotaRefreshIntervalFor(accountId: string, now: number): number {
+    const baseTtl = this.host.config.quotaTtlMs
+    const cached = this.quota.peekFor(accountId)
+    if (cached?.status === 'ok' && cached.groups.length > 0) {
+      if (this.hasElapsedExhaustedBucket(accountId, now)) return 0
+      let minRemaining = 1
+      let sawActive = false
+      for (const group of cached.groups) {
+        const rem = effectiveRemainingFraction(group, now)
+        if (rem !== undefined) {
+          sawActive = true
+          if (rem < minRemaining) minRemaining = rem
+        }
+      }
+      if (sawActive) {
+        if (minRemaining <= QUOTA_EXHAUSTED_FRACTION) return Math.max(baseTtl, 300_000)
+        if (minRemaining <= 0.15) return Math.min(baseTtl, 30_000)
+        if (minRemaining <= 0.35) return Math.min(baseTtl, 60_000)
+      }
+    }
+    return baseTtl
+  }
+
+  private scheduleQuotaRefresh(accountId: string, force = false): void {
+    if (this.disposed || this.binary === undefined) return
+    const slot = this.slots.get(accountId)
+    if (!this.isSlotQuotaRefreshable(slot)) return
+    if (this.quotaRefreshInFlight.has(accountId)) return
+    const now = Date.now()
+    const age = this.quota.ageMsFor(accountId, now)
+    const interval = this.quotaRefreshIntervalFor(accountId, now)
+    if (!force && age !== undefined && age < interval) return
+    // Once the adaptive refresh interval has elapsed (e.g. 30s when remaining <= 15%,
+    // or 0ms right after an exhausted window resets), bypass QuotaReader's static TTL.
+    const bypassCache = force || (age !== undefined && age >= interval && interval < this.host.config.quotaTtlMs)
+    this.quotaRefreshInFlight.add(accountId)
+    const task = this.quotaFor(accountId, bypassCache).then(() => undefined, () => undefined).finally(() => {
+      this.quotaRefreshInFlight.delete(accountId)
+      this.quotaRefreshTasks.delete(task)
+    })
+    this.quotaRefreshTasks.add(task)
+  }
+
+  private maybeRefreshPoolQuotas(activeAccountId?: string): void {
+    if (this.disposed || this.binary === undefined) return
+    const signedIn = [...this.slots.values()].filter(slot => this.isSlotQuotaRefreshable(slot))
+    if (signedIn.length < 2) return
+    if (activeAccountId !== undefined) this.scheduleQuotaRefresh(activeAccountId, false)
+    const now = Date.now()
+    const peer = signedIn
+      .filter(slot => slot.layout.id !== activeAccountId)
+      .filter((slot) => {
+        const age = this.quota.ageMsFor(slot.layout.id, now)
+        return age === undefined || age >= this.quotaRefreshIntervalFor(slot.layout.id, now)
+      })
+      .sort((a, b) => {
+        const ageA = this.quota.ageMsFor(a.layout.id, now)
+        const ageB = this.quota.ageMsFor(b.layout.id, now)
+        if (ageA === undefined && ageB !== undefined) return -1
+        if (ageA !== undefined && ageB === undefined) return 1
+        return (ageB ?? 0) - (ageA ?? 0)
+      })[0]
+    if (peer !== undefined) this.scheduleQuotaRefresh(peer.layout.id, false)
   }
 
   private listTools(tenantKey: string | undefined): BridgeTool[] {
@@ -2702,7 +3362,7 @@ export class AntigravityRuntime implements AccountAdmin {
 
   private sweep(): void {
     const mainTtl = this.host.config.idleSessionTtlMs
-    const lowMem = freemem() < LOW_MEMORY_BYTES
+    const lowMem = availableMemoryBytes() < LOW_MEMORY_BYTES
     const effectiveMainTtl = lowMem ? Math.min(mainTtl, LOW_MEMORY_IDLE_TTL_MS) : mainTtl
     const subTtl = this.host.config.subagentSessionTtlMs ?? DEFAULT_SUBAGENT_SESSION_TTL_MS
     const procTtl = this.host.config.idleProcessTtlMs ?? DEFAULT_IDLE_PROCESS_TTL_MS
@@ -2732,6 +3392,27 @@ export class AntigravityRuntime implements AccountAdmin {
       slot.state = 'idle'
       slot.error = undefined
       proc.stop()
+    }
+    if (!this.disposed && this.binary !== undefined && this.quotaRefreshTasks.size === 0) {
+      const signedIn = [...this.slots.values()].filter(slot => this.isSlotQuotaRefreshable(slot))
+      const sweepInterval = Math.min(this.host.config.quotaTtlMs, 30_000)
+      if (signedIn.length >= 2 && now - this.quotaSweepAt >= sweepInterval) {
+        this.quotaSweepAt = now
+        const stale = signedIn
+          .filter((slot) => {
+            const age = this.quota.ageMsFor(slot.layout.id, now)
+            return age === undefined || age >= this.quotaRefreshIntervalFor(slot.layout.id, now)
+          })
+          .sort((a, b) => {
+            const ageA = this.quota.ageMsFor(a.layout.id, now)
+            const ageB = this.quota.ageMsFor(b.layout.id, now)
+            if (ageA === undefined && ageB !== undefined) return -1
+            if (ageA !== undefined && ageB === undefined) return 1
+            return (ageB ?? 0) - (ageA ?? 0)
+          })
+          .slice(0, 2)
+        for (const slot of stale) this.scheduleQuotaRefresh(slot.layout.id, false)
+      }
     }
   }
 
@@ -2793,7 +3474,9 @@ export class AntigravityRuntime implements AccountAdmin {
     // This account's credential just changed; the cached pass predates it.
     this.emailRefreshAt = 0
     const ok = email !== undefined || outcome.code === 0
-    if (ok) slot.verification = undefined
+    if (ok) {
+      if (this.clearSlotAuthState(slot, { keepEmail: true })) this.notifyModelsChanged()
+    }
     return {
       ok,
       email,
@@ -2934,23 +3617,42 @@ function failureCode(error: unknown): string | undefined {
 }
 
 /**
- * Parse a duration such as `41.2s`, `45m`, or `2h3m4s` into milliseconds.
- * @param text - the duration token.
- * @returns the duration, or undefined when the token is not one.
+ * Parse a duration such as `41.2s`, `45m`, `2h3m4s`, `1h 44m 7s`, `2d 14h`,
+ * or `1 hour, 34 minutes` into milliseconds.
+ * @param text - the duration text.
+ * @returns the duration, or undefined when the text carries no valid units.
  */
 function parseDurationMs(text: string): number | undefined {
-  const match = /^(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s)?$/i.exec(text.trim())
-  if (match === null) return undefined
-  const [, hours, minutes, seconds] = match
-  if (hours === undefined && minutes === undefined && seconds === undefined) return undefined
-  const ms = (Number(hours ?? 0) * 3600 + Number(minutes ?? 0) * 60 + Number(seconds ?? 0)) * 1000
+  const cleaned = text.trim().replace(/[.,;]+$/, '').trim()
+  if (cleaned.length === 0) return undefined
+  const unitRe = /(\d+(?:\.\d+)?)\s*(d(?:ays?)?|h(?:r|rs|ours?)?|m(?:in|ins|inutes?)?|s(?:ec|ecs|econds?)?)(?![a-z])/gi
+  let cursor = 0
+  let totalSeconds = 0
+  let matched = 0
+  for (const match of cleaned.matchAll(unitRe)) {
+    const start = match.index ?? 0
+    const between = cleaned.slice(cursor, start)
+    if (!/^[\s,]*(?:and[\s,]+)?$/i.test(between)) return undefined
+    const amount = Number(match[1])
+    if (!Number.isFinite(amount)) return undefined
+    const unit = (match[2] ?? '').toLowerCase()[0]
+    if (unit === 'd') totalSeconds += amount * 86_400
+    else if (unit === 'h') totalSeconds += amount * 3_600
+    else if (unit === 'm') totalSeconds += amount * 60
+    else if (unit === 's') totalSeconds += amount
+    else return undefined
+    matched += 1
+    cursor = start + match[0].length
+  }
+  if (matched === 0 || cleaned.slice(cursor).trim().length > 0) return undefined
+  const ms = totalSeconds * 1_000
   return Number.isFinite(ms) && ms > 0 ? ms : undefined
 }
 
 /**
  * Delay upstream asked the caller to wait before retrying, when it stated one
- * in relative terms (`retry in 41.2s`, `reset after 2h3m4s`, `resets in 45m`,
- * `"retryDelay": "41s"`).
+ * in relative terms (`retry in 41.2s`, `reset after 2h3m4s`, `resets in 1h 44m 7s`,
+ * `resets in 1 hour, 34 minutes`, `"retryDelay": "41s"`).
  * @param error - the failure.
  * @returns the delay in milliseconds, or undefined when unstated.
  */
@@ -2961,7 +3663,7 @@ function retryAfterMsFromError(error: unknown): number | undefined {
     const ms = parseDurationMs(quoted)
     if (ms !== undefined) return ms
   }
-  const relative = /(?:retry|resets?)\s+(?:after|in)\s+((?:\d+(?:\.\d+)?[hms])+)/i.exec(message)?.[1]
+  const relative = /(?:retry|resets?)\s+(?:after|in)\s+(\d+(?:\.\d+)?\s*(?:d(?:ays?)?|h(?:r|rs|ours?)?|m(?:in|ins|inutes?)?|s(?:ec|ecs|econds?)?)(?![a-z])(?:(?:[\s,]+(?:and[\s,]+)?|\s*)\d+(?:\.\d+)?\s*(?:d(?:ays?)?|h(?:r|rs|ours?)?|m(?:in|ins|inutes?)?|s(?:ec|ecs|econds?)?)(?![a-z]))*)/i.exec(message)?.[1]
   return relative === undefined ? undefined : parseDurationMs(relative)
 }
 
@@ -3015,9 +3717,11 @@ function buildWritableRoots(effectiveCwd: string, sessionContext: NativeSessionC
   ]
   const roots: string[] = []
   for (const candidate of candidates) {
-    if (typeof candidate === 'string' && candidate.trim().length > 0 && !roots.includes(candidate)) {
-      roots.push(candidate)
-    }
+    if (typeof candidate !== 'string' || candidate.trim().length === 0) continue
+    const trimmed = candidate.trim()
+    if (!roots.includes(trimmed)) roots.push(trimmed)
+    const canonical = canonicalizeExistingDir(trimmed)
+    if (canonical !== undefined && !roots.includes(canonical)) roots.push(canonical)
   }
   return roots
 }

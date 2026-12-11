@@ -87,12 +87,23 @@ export async function readStoredCredentialRaw(
     const stored = layout.system ? await run(argv, 10_000) : await run(argv, 10_000, { HOME: layout.homeDir })
     if (stored.code === 0 && accept(stored.stdout)) return stored.stdout
   }
-  const file = join(layout.appDir, 'antigravity-oauth-token')
-  if (!existsSync(file)) return undefined
-  try {
-    const raw = readFileSync(file, 'utf8')
-    return accept(raw) ? raw : undefined
-  } catch {
-    return undefined
+  const candidates = [
+    join(layout.appDir, 'antigravity-oauth-token'),
+    ...(!layout.system || platform !== 'darwin'
+      ? [
+        join(layout.homeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+        join(layout.homeDir, '.gemini', 'antigravity', 'antigravity-oauth-token'),
+      ]
+      : []),
+  ]
+  for (const file of candidates) {
+    if (!existsSync(file)) continue
+    try {
+      const raw = readFileSync(file, 'utf8')
+      if (accept(raw)) return raw
+    } catch {
+      // Try next candidate.
+    }
   }
+  return undefined
 }

@@ -16,7 +16,7 @@ import {
   readAccountOAuthCredential,
 } from '../lib/cloudcode.js'
 import { PassThrough } from 'node:stream'
-import { groupForModel } from '../lib/quota.js'
+import { groupForModel, parseUsage } from '../lib/quota.js'
 import { AcpProcess } from '../lib/acp-process.js'
 import { apply as applyAntigravity } from '../lib/index.js'
 import { McpBridge } from '../lib/mcp-bridge.js'
@@ -651,4 +651,23 @@ test('2026-12-02 Cloud Code lineup handles Hydrogen/Neon xhigh, tiered/sonar fil
   assert.deepEqual(ultraDerived.effortsByModel['claude-opus-5-5'], ['low', 'medium', 'high', 'max'])
   const ultraGroups = normalizeCloudCodeQuotaGroups(summaryGroups, ultraDerived.models, ultraDerived.rawModels, 'ULTRA', ultraDerived.argonEligible)
   assert.equal(ultraGroups.groups[0].name, 'Gemini 4 Hydrogen / Neon')
+})
+
+test('parseUsage surfaces agy error responses and handles empty Go null slices on SUCCESS', () => {
+  assert.throws(
+    () => parseUsage(JSON.stringify({ status: 'ERROR', response: 'Eligibility check failed: region unsupported' })),
+    /agy \/usage failed: Eligibility check failed: region unsupported/,
+  )
+  assert.throws(
+    () => parseUsage(JSON.stringify({ error: { message: 'token expired' } })),
+    /agy \/usage failed: token expired/,
+  )
+  assert.throws(
+    () => parseUsage(JSON.stringify({ command: { data: {} } })),
+    /agy \/usage returned no quota groups/,
+  )
+  assert.deepEqual(
+    parseUsage(JSON.stringify({ status: 'SUCCESS', command: { name: 'usage', data: { groups: null } } })),
+    [],
+  )
 })

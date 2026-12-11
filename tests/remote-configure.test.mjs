@@ -104,13 +104,15 @@ test('a request that touches no account leaves the list alone', () => {
 test('stored accounts keep the machine row and never freeze its display label', () => {
   const stored = storedAccounts([
     machineRow(),
+    machineRow({ id: 'win-default', label: 'This PC' }),
     row('work', { label: 'Work', home: '/custom/work', contextWindow: 128_000, visibleModels: ['gemini-4-argon'] }),
   ])
-  assert.deepEqual(stored.map(entry => [entry.id, entry.system === true]), [['default', true], ['work', false]])
-  assert.equal(stored[0].displayName, '', 'the default label is not a remark the user chose')
+  assert.deepEqual(stored.map(entry => [entry.id, entry.system === true]), [['default', true], ['win-default', true], ['work', false]])
+  assert.equal(stored[0].displayName, '', 'the default macOS label is not a remark the user chose')
+  assert.equal(stored[1].displayName, '', 'the default Windows/Linux label is not a remark the user chose')
   assert.deepEqual(stored[0].visibleModels, ['claude-opus-5-5'])
-  assert.equal(stored[1].home, '/custom/work')
-  assert.deepEqual(stored[1].visibleModels, ['gemini-4-argon'])
+  assert.equal(stored[2].home, '/custom/work')
+  assert.deepEqual(stored[2].visibleModels, ['gemini-4-argon'])
 })
 
 test('a renamed machine row round-trips its remark', () => {
@@ -266,5 +268,25 @@ test('remote.configure applies and persists quotaSource without touching the acc
   assert.deepEqual(patches, [{ quotaSource: 'cloudcode' }])
   assert.equal(writes.length, 1)
   assert.equal(writes[0].quotaSource, 'cloudcode')
+  assert.equal(writes[0].accounts, undefined)
+})
+
+test('a configure request carries a live quotaSwitchThreshold and rejects out-of-range values', () => {
+  for (const pct of [0, 5, 10, 20, 50]) {
+    assert.equal(parseConfigureRequest({ quotaSwitchThreshold: pct }).quotaSwitchThreshold, pct)
+  }
+  assert.equal(Object.hasOwn(parseConfigureRequest({ contextWindow: 0 }), 'quotaSwitchThreshold'), false)
+  assert.throws(() => parseConfigureRequest({ quotaSwitchThreshold: -1 }), /Invalid antigravity quotaSwitchThreshold/)
+  assert.throws(() => parseConfigureRequest({ quotaSwitchThreshold: 51 }), /Invalid antigravity quotaSwitchThreshold/)
+  assert.throws(() => parseConfigureRequest({ quotaSwitchThreshold: 5.5 }), /Invalid antigravity quotaSwitchThreshold/)
+  assert.throws(() => parseConfigureRequest({ quotaSwitchThreshold: '5' }), /Invalid antigravity quotaSwitchThreshold/)
+})
+
+test('remote.configure applies and persists quotaSwitchThreshold without touching the account list', async () => {
+  const { remote, patches, writes } = mountRemote([machineRow()])
+  await remote.configure({ quotaSwitchThreshold: 10 })
+  assert.deepEqual(patches, [{ quotaSwitchThreshold: 10 }])
+  assert.equal(writes.length, 1)
+  assert.equal(writes[0].quotaSwitchThreshold, 10)
   assert.equal(writes[0].accounts, undefined)
 })

@@ -8,8 +8,8 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { InvocationDescriptor, TypertCodec } from '@deepseek-ai/dsh-typert-protocol'
-import { SYSTEM_ACCOUNT_LABEL, type AccountStatus, type LoginResult, type LoginTicket } from './accounts.ts'
-import { asDegradeAction, asEffort, asEngineMode, asQuotaSource, type AccountProfile } from './config.ts'
+import { isDefaultSystemLabel, type AccountStatus, type LoginResult, type LoginTicket } from './accounts.ts'
+import { asDegradeAction, asEffort, asEngineMode, asQuotaSource, asQuotaSwitchThreshold, type AccountProfile } from './config.ts'
 import type { QuotaSnapshot } from './quota.ts'
 import type { AntigravityRuntime, LiveOverrides, RuntimeStatus } from './runtime.ts'
 
@@ -247,6 +247,11 @@ export function parseConfigureRequest(value: unknown): LiveOverrides {
     if (source === undefined) throw new TypeError('Invalid antigravity quotaSource')
     out.quotaSource = source
   }
+  if (record.quotaSwitchThreshold !== undefined) {
+    const threshold = asQuotaSwitchThreshold(record.quotaSwitchThreshold)
+    if (threshold === undefined) throw new TypeError('Invalid antigravity quotaSwitchThreshold')
+    out.quotaSwitchThreshold = threshold
+  }
   if (record.visibleModels !== undefined) out.visibleModels = parseVisibleModels(record.visibleModels, 'Invalid antigravity configure request.visibleModels')
   return out
 }
@@ -262,7 +267,7 @@ export function profileFromStatus(row: AccountStatus): AccountProfile {
   const label = row.label.trim()
   return {
     id: row.id,
-    displayName: row.system && label === SYSTEM_ACCOUNT_LABEL ? '' : label,
+    displayName: row.system && isDefaultSystemLabel(label) ? '' : label,
     home: row.home,
     enabled: row.enabled,
     env: { ...row.env },

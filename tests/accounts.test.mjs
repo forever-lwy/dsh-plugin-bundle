@@ -2,13 +2,16 @@
 // credential sandbox creation, and scheduling.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   AccountPool, accountEnv, buildLayouts, cliEnv, emailFromToken, ensureLayout, ensureLoginKeychain,
-  familyForModel, loginCommand, parseResetTime, readAccountEmail, SYSTEM_ACCOUNT_ID,
+  familyForModel, isDefaultSystemLabel, loginCommand, parseResetTime, readAccountEmail, SYSTEM_ACCOUNT_ID,
+  SYSTEM_ACCOUNT_LABEL, systemAccountLabel,
 } from '../lib/accounts.js'
+import { readStoredCredentialRaw } from '../lib/credential.js'
+import { defaultHome, legacyDefaultHome, migrateLegacyHome } from '../lib/preflight.js'
 
 const profile = (id, extra = {}) => ({ id, displayName: '', home: '', enabled: true, env: {}, ...extra })
 /** The machine account as one entry of an account list. */
@@ -100,6 +103,8 @@ test('accountEnv isolates HOME and never lets a profile override it', () => {
   assert.equal(win.USERPROFILE, '/base/accounts/work/home')
   assert.equal(win.APPDATA, join('/base/accounts/work/home', 'AppData', 'Roaming'))
   assert.equal(win.LOCALAPPDATA, join('/base/accounts/work/home', 'AppData', 'Local'))
+  assert.equal(win.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, '1')
+  assert.equal(accountEnv(system, 'win32').AGY_CLI_FORCE_FILE_TOKEN_STORAGE, undefined)
 })
 
 test('cliEnv lists the Windows profile variables explicitly and keeps credentials out', () => {
@@ -125,16 +130,46 @@ test('cliEnv lists the Windows profile variables explicitly and keeps credential
   assert.equal(overlay.HOME, 'C:\\pool\\work\\home')
   assert.equal(overlay.HTTPS_PROXY, 'http://p')
   assert.equal(overlay.USERPROFILE, 'C:\\Users\\me')
+  const mixedParent = { UserProfile: 'C:\\Users\\real', LocalAppData: 'C:\\Users\\real\\AppData\\Local', Path: 'C:\\Windows' }
+  const isolatedWin = cliEnv({ HOME: 'C:\\pool\\work\\home', USERPROFILE: 'C:\\pool\\work\\home', LOCALAPPDATA: 'C:\\pool\\work\\home\\AppData\\Local' }, 'win32', mixedParent)
+  assert.equal(isolatedWin.USERPROFILE, 'C:\\pool\\work\\home')
+  assert.equal(Object.hasOwn(isolatedWin, 'UserProfile'), false, 'mixed-case parent UserProfile must not survive alongside USERPROFILE')
+  assert.equal(Object.hasOwn(isolatedWin, 'LocalAppData'), false, 'mixed-case parent LocalAppData must not survive alongside LOCALAPPDATA')
   assert.deepEqual(cliEnv(undefined, 'darwin', parent), { HOME: homedir() })
   assert.deepEqual(cliEnv({}, 'linux', parent), {})
 })
 
 test('loginCommand quotes paths and scopes HOME only for sandboxed accounts', () => {
   const [system, work] = buildLayouts({ home: '/base', accounts: [systemAccount(), profile('work')] })
-  assert.equal(loginCommand(system, '/usr/local/bin/agy'), '/usr/local/bin/agy acp --login')
-  assert.equal(loginCommand(work, '/usr/local/bin/agy'), 'HOME=/base/accounts/work/home /usr/local/bin/agy acp --login')
+  assert.equal(loginCommand(system, '/usr/local/bin/agy', 'darwin'), '/usr/local/bin/agy acp --login')
+  assert.equal(loginCommand(work, '/usr/local/bin/agy', 'darwin'), 'HOME=/base/accounts/work/home /usr/local/bin/agy acp --login')
   const spaced = buildLayouts({ home: '/base dir', accounts: [profile('w')] })
-  assert.match(loginCommand(spaced[0], '/opt/my agy/agy'), /^HOME='\/base dir\/accounts\/w\/home' '\/opt\/my agy\/agy' acp --login$/)
+  assert.match(loginCommand(spaced[0], '/opt/my agy/agy', 'darwin'), /^HOME='\/base dir\/accounts\/w\/home' '\/opt\/my agy\/agy' acp --login$/)
+  assert.equal(
+    loginCommand(system, 'C:\\Program Files\\agy\\agy.exe', 'win32'),
+    "& 'C:\\Program Files\\agy\\agy.exe' acp --login",
+  )
+  assert.equal(
+    loginCommand(work, 'C:\\agy\\agy.exe', 'win32'),
+    "$env:USERPROFILE='/base/accounts/work/home'; $env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE='1'; & 'C:\\agy\\agy.exe' acp --login",
+  )
+})
+
+test('readStoredCredentialRaw finds CLI token files for system accounts on win32 and linux', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-win-syscred-'))
+  try {
+    const cliDir = join(root, '.gemini', 'antigravity-cli')
+    mkdirSync(cliDir, { recursive: true })
+    writeFileSync(join(cliDir, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'sys-win@example.com', access_token: 'tok' }))
+    const layout = { system: true, homeDir: root, appDir: join(root, 'missing-appdir') }
+    const winRaw = await readStoredCredentialRaw(layout, async () => ({ code: 1, stdout: '', stderr: '' }), 'win32')
+    assert.ok(winRaw !== undefined)
+    assert.equal(emailFromToken(winRaw), 'sys-win@example.com')
+    const darwinRaw = await readStoredCredentialRaw(layout, async () => ({ code: 1, stdout: '', stderr: '' }), 'darwin')
+    assert.equal(darwinRaw, undefined)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 
 test('familyForModel groups models by their quota window', () => {
@@ -362,7 +397,13 @@ test('buildLayouts turns a system entry into this Mac and always enables it', ()
 test('buildLayouts defaults an unnamed system entry to the default id and the machine label', () => {
   const [system] = buildLayouts({ home: '/base', accounts: [systemAccount({ id: '' })] })
   assert.equal(system.id, SYSTEM_ACCOUNT_ID)
-  assert.equal(system.label, 'This Mac')
+  assert.equal(system.label, SYSTEM_ACCOUNT_LABEL)
+  assert.equal(systemAccountLabel('darwin'), 'This Mac')
+  assert.equal(systemAccountLabel('win32'), 'This PC')
+  assert.equal(systemAccountLabel('linux'), 'This PC')
+  assert.equal(isDefaultSystemLabel('This Mac'), true)
+  assert.equal(isDefaultSystemLabel('This PC'), true)
+  assert.equal(isDefaultSystemLabel('Work PC'), false)
   assert.equal(system.contextWindow, 0)
   assert.deepEqual(system.visibleModels, [])
 })
@@ -381,4 +422,88 @@ test('the scheduler no longer filters accounts by model family', () => {
   pool.exhaust('a', 'claude', Date.now() + 60_000)
   assert.equal(pool.choose('claude')?.id, 'b')
   assert.equal(pool.choose('gemini')?.id, 'a')
+})
+
+test('AccountPool.choose favors higher remaining quota on equal load and weights round-robin by remaining fraction', () => {
+  const pool = new AccountPool(buildLayouts({
+    home: mkdtempSync(join(tmpdir(), 'agy-quota-weight-')),
+    accounts: [
+      { id: 'a', displayName: 'A', home: '', enabled: true, env: {}, contextWindow: 0, priority: 1, weight: 1 },
+      { id: 'b', displayName: 'B', home: '', enabled: true, env: {}, contextWindow: 0, priority: 1, weight: 1 },
+    ],
+  }))
+  const quota = { a: 0.2, b: 0.8 }
+  const now = Date.now()
+  // On equal picks (0 vs 0), higher remaining fraction wins first.
+  const first = pool.choose('gemini', undefined, now, undefined, undefined, id => quota[id])
+  assert.equal(first?.id, 'b')
+  pool.touch('b', now)
+
+  // Over 10 fresh picks, `b` (0.8) receives roughly 4x as many picks as `a` (0.2).
+  const counts = { a: 0, b: 1 }
+  for (let i = 1; i < 10; i++) {
+    const picked = pool.choose('gemini', undefined, now + i, undefined, undefined, id => quota[id])
+    assert.ok(picked)
+    counts[picked.id] += 1
+    pool.touch(picked.id, now + i)
+  }
+  assert.equal(counts.b, 8)
+  assert.equal(counts.a, 2)
+})
+
+test('defaultHome resolves storages/antigravity-acp and legacyDefaultHome resolves cache/antigravity-acp', () => {
+  const customDshHome = join(tmpdir(), 'dsh-home-custom')
+  assert.equal(defaultHome({ DSH_HOME: customDshHome }), join(customDshHome, 'storages', 'antigravity-acp'))
+  assert.equal(legacyDefaultHome({ DSH_HOME: customDshHome }), join(customDshHome, 'cache', 'antigravity-acp'))
+  assert.equal(defaultHome({}), join(homedir(), '.dsh', 'storages', 'antigravity-acp'))
+  assert.equal(legacyDefaultHome({}), join(homedir(), '.dsh', 'cache', 'antigravity-acp'))
+})
+
+test('migrateLegacyHome moves persistent accounts and catalog state while ignoring wiped symlink skeletons', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-migrate-'))
+  try {
+    // 1. Move a full legacy tree when target does not exist yet.
+    const legacyA = join(root, 'a-legacy')
+    const targetA = join(root, 'a-target')
+    const kcDirA = join(legacyA, 'accounts', 'acc-1', 'home', 'Library', 'Keychains')
+    mkdirSync(kcDirA, { recursive: true })
+    writeFileSync(join(kcDirA, 'login.keychain-db'), 'kc-bytes')
+    writeFileSync(join(legacyA, 'catalog.json'), '{}')
+    const resA = migrateLegacyHome(targetA, legacyA)
+    assert.equal(resA.moved, true)
+    assert.deepEqual(resA.accountsMoved, ['acc-1'])
+    assert.equal(readFileSync(join(targetA, 'accounts', 'acc-1', 'home', 'Library', 'Keychains', 'login.keychain-db'), 'utf8'), 'kc-bytes')
+    assert.equal(readFileSync(join(targetA, 'catalog.json'), 'utf8'), '{}')
+    assert.equal(existsSync(legacyA), false)
+
+    // 2. Merge missing accounts into an existing target without overwriting existing accounts.
+    const legacyB = join(root, 'b-legacy')
+    const targetB = join(root, 'b-target')
+    const keepKc = join(targetB, 'accounts', 'acc-keep', 'home', 'Library', 'Keychains')
+    mkdirSync(keepKc, { recursive: true })
+    writeFileSync(join(keepKc, 'login.keychain-db'), 'target-keep')
+    for (const [id, data] of [['acc-keep', 'legacy-old'], ['acc-new', 'legacy-new']]) {
+      const kc = join(legacyB, 'accounts', id, 'home', 'Library', 'Keychains')
+      mkdirSync(kc, { recursive: true })
+      writeFileSync(join(kc, 'login.keychain-db'), data)
+    }
+    const resB = migrateLegacyHome(targetB, legacyB)
+    assert.equal(resB.moved, true)
+    assert.deepEqual(resB.accountsMoved, ['acc-new'])
+    assert.equal(readFileSync(join(targetB, 'accounts', 'acc-keep', 'home', 'Library', 'Keychains', 'login.keychain-db'), 'utf8'), 'target-keep')
+    assert.equal(readFileSync(join(targetB, 'accounts', 'acc-new', 'home', 'Library', 'Keychains', 'login.keychain-db'), 'utf8'), 'legacy-new')
+
+    // 3. Ignore a wiped cache skeleton containing only empty dirs and a dangling symlink.
+    const legacyC = join(root, 'c-legacy')
+    const targetC = join(root, 'c-target')
+    const cliDirC = join(legacyC, 'accounts', 'acc-wiped', 'home', '.gemini', 'antigravity-cli')
+    mkdirSync(cliDirC, { recursive: true })
+    symlinkSync('log/cli-missing.log', join(cliDirC, 'cli.log'))
+    const resC = migrateLegacyHome(targetC, legacyC)
+    assert.equal(resC.moved, false)
+    assert.deepEqual(resC.accountsMoved, [])
+    assert.equal(existsSync(targetC), false)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })

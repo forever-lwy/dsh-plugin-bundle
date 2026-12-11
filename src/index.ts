@@ -19,7 +19,7 @@ import { FALLBACK_MODELS } from './catalog.ts'
 import { Config, current, type AccountProfile } from './config.ts'
 import type { ImageResolver } from './history.ts'
 import { CONFIG_VERSION, migrateConfig, normalizeAccounts, storedEqual, type MigrationResult } from './migrate.ts'
-import { reapOrphanAntigravityProcesses, type CommandRunner } from './preflight.ts'
+import { legacyDefaultHome, migrateLegacyHome, reapOrphanAntigravityProcesses, type CommandRunner } from './preflight.ts'
 import { AntigravityRemote, registerRemote } from './remote.ts'
 import { AntigravityRuntime } from './runtime.ts'
 
@@ -41,7 +41,7 @@ function storedConfig(config: Config): Record<string, unknown> {
 }
 
 interface ImageStore {
-  readImageRequest(ref: unknown, target: { width: number; height: number; maxBytes: number }, signal?: AbortSignal): Promise<{ data: Uint8Array; mediaType: string }>
+  readImageRequest(ref: unknown, target: { width: number; height: number; maxImageBytes: number; imageTargetBytes: number; maxBytes?: number }, signal?: AbortSignal): Promise<{ data: Uint8Array; mediaType: string }>
 }
 
 const REQUEST_IMAGE_MAX_BYTES = 7 * 1024 * 1024
@@ -157,6 +157,7 @@ export function apply(ctx: Context, config: Config): void {
     engineMode: config.engineMode,
     promptCloak: config.promptCloak,
     quotaSource: config.quotaSource,
+    quotaSwitchThreshold: config.quotaSwitchThreshold,
     displayName: config.displayName,
     modelDisplayNames: config.modelDisplayNames,
   }
@@ -205,16 +206,34 @@ export function apply(ctx: Context, config: Config): void {
     const store = attachments()
     if (store === undefined) return undefined
     const ref = block.attachment
-    const image = await store.readImageRequest(ref, { width: ref.width, height: ref.height, maxBytes: REQUEST_IMAGE_MAX_BYTES })
+    const image = await store.readImageRequest(ref, {
+      width: ref.width,
+      height: ref.height,
+      maxImageBytes: REQUEST_IMAGE_MAX_BYTES,
+      imageTargetBytes: REQUEST_IMAGE_MAX_BYTES,
+      maxBytes: REQUEST_IMAGE_MAX_BYTES,
+    })
     return { data: Buffer.from(image.data).toString('base64'), mimeType: image.mediaType }
   }
 
   const reapRoots = [
     pluginHome(runtimeConfig.home),
+    ...(runtimeConfig.home.length === 0 ? [legacyDefaultHome()] : []),
     ...current(config.accounts).map(account => account.home).filter(h => h.length > 0),
   ]
   const reaped = reapOrphanAntigravityProcesses(reapRoots)
   if (reaped > 0) ctx.logger.info(`antigravity-acp: reaped ${reaped} orphan Antigravity ACP process(es)`)
+  if (runtimeConfig.home.length === 0) {
+    try {
+      const migration = migrateLegacyHome()
+      if (migration.moved) {
+        const suffix = migration.accountsMoved.length > 0 ? ` (accounts: ${migration.accountsMoved.join(', ')})` : ''
+        ctx.logger.info(`antigravity-acp: migrated persistent home from cache to storages${suffix}`)
+      }
+    } catch (error) {
+      ctx.logger.warn(`antigravity-acp: legacy home migration failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
 
   const runtime = new AntigravityRuntime({
     config: runtimeConfig,
