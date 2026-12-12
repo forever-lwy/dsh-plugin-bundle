@@ -23,6 +23,7 @@ export interface PersistedSessionEntry {
   accountId: string
   engineMode?: EngineMode
   nativeAgent?: string
+  contextUnlocked?: boolean
   promptCloak?: boolean
   sessionCwd?: string
   systemHash: string
@@ -92,6 +93,7 @@ export class SessionStore {
           accountId: rec['accountId'],
           ...(engineMode !== undefined ? { engineMode } : {}),
           ...(typeof rec['nativeAgent'] === 'string' ? { nativeAgent: rec['nativeAgent'] } : {}),
+          ...(rec['contextUnlocked'] === true ? { contextUnlocked: true } : {}),
           ...(promptCloak !== undefined ? { promptCloak } : {}),
           ...(sessionCwd !== undefined ? { sessionCwd } : {}),
           systemHash: rec['systemHash'],

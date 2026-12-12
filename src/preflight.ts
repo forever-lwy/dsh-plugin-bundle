@@ -10,9 +10,10 @@
 
 import { execFileSync } from 'node:child_process'
 import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, writeFileSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { chmod, copyFile, mkdtemp, rm } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
-import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
+import { delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path'
 import type { EngineMode } from './config.ts'
 import { NATIVE_TOOL_NAMES } from './native-tools.ts'
 import { readPluginVersion } from './run-fingerprint.ts'
@@ -510,14 +511,17 @@ export function syncBridgeAgent(home: string, engineMode: EngineMode, nativeTool
  * @param engineMode - active ACP engine mode (`'native'` by default).
  * @returns the empty workspace directory used as every session's cwd.
  */
-export function prepareHome(home: string, userHome: string = homedir(), engineMode: EngineMode = 'native', nativeTools: readonly string[] = NATIVE_TOOL_NAMES): string {
+export function prepareHome(
+  home: string, userHome: string = homedir(), engineMode: EngineMode = 'native',
+  nativeTools: readonly string[] = NATIVE_TOOL_NAMES, contextUnlocked = false,
+): string {
   const appData = join(home, 'agy')
   mkdirSync(join(appData, 'conversations'), { recursive: true })
   mkdirSync(join(home, 'antigravity', 'conversations'), { recursive: true })
   syncOAuthToken(home, userHome)
   const hostUseAiCredits = readHostUseAiCredits(userHome)
   seedHostAiCreditsConfig(join(home, 'config', 'config.json'), hostUseAiCredits)
-  seedCliSettingsFile(join(appData, 'settings.json'), userHome, hostUseAiCredits)
+  seedCliSettingsFile(join(appData, 'settings.json'), userHome, hostUseAiCredits, contextUnlocked)
   syncBridgeAgent(home, engineMode, nativeTools)
   const defaultCliAppData = join(home, 'antigravity-cli')
   mkdirSync(defaultCliAppData, { recursive: true })
@@ -655,7 +659,7 @@ function syncAcpPermissions(home: string, tools: readonly string[]): void {
   writeIfChanged(marker, `${JSON.stringify(managed)}\n`)
 }
 
-function seedCliSettingsFile(settingsPath: string, userHome: string, hostUseAiCredits?: boolean): void {
+function seedCliSettingsFile(settingsPath: string, userHome: string, hostUseAiCredits?: boolean, contextUnlocked = false): void {
   const settings = readJson(settingsPath)
   const hostCliSettings = readJson(join(userHome, '.gemini', 'antigravity-cli', 'settings.json'))
   const rawModel = typeof settings.model === 'string' ? settings.model.trim() : ''
@@ -675,7 +679,9 @@ function seedCliSettingsFile(settingsPath: string, userHome: string, hostUseAiCr
     `${JSON.stringify({
       ...settings,
       ...(useG1Credits !== undefined ? { useG1Credits } : {}),
-      contextWindow,
+      // The unlocked Store honors the legacy 512K seed. Use agy's Default
+      // for ACP so DSH can manage its own window above that preset.
+      contextWindow: contextUnlocked && contextWindow === DEFAULT_SEEDED_CONTEXT_WINDOW ? '' : contextWindow,
       model,
       toolPermission: 'request-review',
       agentMode: '',
@@ -683,41 +689,93 @@ function seedCliSettingsFile(settingsPath: string, userHome: string, hostUseAiCr
   )
 }
 
-/**
- * Check the context-window unlock and apply it when allowed.
- * @param binary - agy executable.
- * @param script - unlock script path.
- * @param apply - whether to patch a locked binary.
- * @param run - helper command runner.
- * @param options - optional platform/env overrides for testing.
- * @returns the unlock state.
- */
+/** The optional cleanup owns only an isolated directory created by this invocation. */
+export interface PreparedBinary {
+  binary: string
+  version: string
+  unlock: UnlockState
+  cleanup?: () => Promise<void>
+}
+
+function unlockFailure(detail: string): UnlockState {
+  return { status: 'unknown', applied: false, detail: detail.slice(0, 600) }
+}
+
+function commandFailure(action: string, output: CommandOutput): UnlockState {
+  const reason = (output.stderr || output.stdout).trim().split('\n').slice(-2).join(' ').trim()
+  return unlockFailure(action + ' (exit ' + (output.code ?? 'null') + ') ' + reason)
+}
+
+function unlockCommand(script: string, binary: string, options: ResolveBinaryOptions): string[] {
+  const args = [...resolvePythonArgv(options), script, '--binary', binary]
+  // The optional arm64 environment-variable change is unrelated to window selection.
+  if (script === defaultPatchScript()) args.push('--no-env-fix')
+  return args
+}
+
+/** Read-only probe. Only a successful dry run can attest to the window limit. */
 export async function checkUnlock(
   binary: string,
   script: string,
-  apply: boolean,
   run: CommandRunner,
   options: ResolveBinaryOptions = {},
 ): Promise<UnlockState> {
-  if (!existsSync(script)) {
-    return { status: 'unknown', applied: false, detail: `unlock script not found at ${script}; the 256K default applies` }
+  if (!existsSync(script)) return unlockFailure('Unlock script not found at ' + script)
+  const probe = await run([...unlockCommand(script, binary, options), '--dry-run'], 120_000)
+  if (probe.code !== 0) return commandFailure('Context unlock check failed', probe)
+  if (/all gates already unlocked/i.test(probe.stdout)) {
+    return { status: 'unlocked', applied: false, detail: 'Context gates verified on the private copy' }
   }
-  const python = resolvePythonArgv(options)
-  const dry = await run([...python, script, '--binary', binary, '--dry-run'], 120_000)
-  const text = `${dry.stdout}\n${dry.stderr}`
-  if (/all gates already unlocked/i.test(text)) return { status: 'unlocked', applied: false, detail: 'context gates already unlocked' }
-  if (!/dry run complete/i.test(text)) {
-    return { status: 'unknown', applied: false, detail: `unlock check inconclusive (exit ${dry.code ?? 'null'})` }
+  if (/dry run complete/i.test(probe.stdout)) {
+    return { status: 'locked', applied: false, detail: 'Context gates are still locked' }
   }
-  if (!apply) return { status: 'locked', applied: false, detail: 'binary is locked to 256K and autoPatch is off' }
-  const patched = await run([...python, script, '--binary', binary, '--in-place'], 300_000)
-  if (patched.code !== 0) {
-    return { status: 'locked', applied: false, detail: `unlock failed (exit ${patched.code ?? 'null'}): ${patched.stderr.trim().split('\n').slice(-2).join(' ')}` }
+  return unlockFailure('Unexpected response from agy-patch.py')
+}
+
+/**
+ * Prepare one executable shared by the provider's ACP fronts. The system CLI
+ * remains available for login, quotas and fallback, even after a partial write.
+ */
+export async function prepareContextBinary(
+  source: string, version: string, enabled: boolean, script: string, run: CommandRunner,
+): Promise<PreparedBinary> {
+  const original = (unlock: UnlockState): PreparedBinary => ({ binary: source, version, unlock })
+  if (!enabled) return original({ status: 'locked', applied: false, detail: 'Context unlock is off' })
+  if (!existsSync(script)) return original(unlockFailure('Unlock script not found at ' + script))
+
+  let directory: string | undefined
+  let keep = false
+  try {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-agy-'))
+    directory = root
+    const binary = join(root, 'agy' + extname(source))
+    await copyFile(source, binary)
+    await chmod(binary, 0o700)
+    let unlock = await checkUnlock(binary, script, run)
+    if (unlock.status === 'locked') {
+      const result = await run([...unlockCommand(script, binary, {}), '--in-place', '--no-backup'], 300_000)
+      if (result.code !== 0) return original(commandFailure('Context unlock failed', result))
+      unlock = await checkUnlock(binary, script, run)
+      if (unlock.status === 'unlocked') unlock = { ...unlock, applied: true }
+    }
+    if (unlock.status !== 'unlocked') return original(unlock)
+    await chmod(binary, 0o700)
+    const checked = await readVersion(binary, run)
+    if (checked === 'unknown' || !checked || checked !== version) {
+      return original(unlockFailure('The unlocked agy copy failed its version check'))
+    }
+    keep = true
+    return { binary, version, unlock, cleanup: () => removePrivateCopy(root) }
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    return original(unlockFailure('Context unlock unavailable. Check Python 3 and temporary storage. ' + reason))
+  } finally {
+    if (directory && !keep) await removePrivateCopy(directory).catch(() => undefined)
   }
-  const verify = await run([...python, script, '--binary', binary, '--dry-run'], 120_000)
-  return /all gates already unlocked/i.test(`${verify.stdout}\n${verify.stderr}`)
-    ? { status: 'unlocked', applied: true, detail: 'context gates unlocked by this preflight' }
-    : { status: 'unknown', applied: true, detail: 'unlock applied but verification was inconclusive' }
+}
+
+async function removePrivateCopy(directory: string): Promise<void> {
+  await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 })
 }
 
 /**
@@ -729,6 +787,7 @@ export async function checkUnlock(
 export async function readVersion(binary: string, run: CommandRunner): Promise<string> {
   try {
     const result = await run([binary, '--version'], 30_000)
+    if (result.code !== 0) return 'unknown'
     return (result.stdout.trim() || result.stderr.trim()).split('\n')[0] ?? 'unknown'
   } catch (_versionFailure) {
     // The version is diagnostic only.
@@ -736,12 +795,9 @@ export async function readVersion(binary: string, run: CommandRunner): Promise<s
   }
 }
 
-/**
- * Default unlock script location.
- * @returns `~/.gemini/antigravity/tools/agy-patch.py`.
- */
+/** Resolve relative to the module in both src/ and the published lib/. */
 export function defaultPatchScript(): string {
-  return join(homedir(), '.gemini', 'antigravity', 'tools', 'agy-patch.py')
+  return fileURLToPath(new URL('../tools/agy-patch.py', import.meta.url))
 }
 
 /**

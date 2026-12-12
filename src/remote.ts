@@ -218,6 +218,10 @@ export function parseConfigureRequest(value: unknown): LiveOverrides {
     }
     out.contextWindow = record.contextWindow
   }
+  if (record.autoPatch !== undefined) {
+    if (typeof record.autoPatch !== 'boolean') throw new TypeError('Invalid antigravity autoPatch')
+    out.autoPatch = record.autoPatch
+  }
   if (record.defaultEffort !== undefined) {
     const effort = typeof record.defaultEffort === 'string' ? asEffort(record.defaultEffort) : undefined
     if (effort === undefined) throw new TypeError('Invalid antigravity defaultEffort')
@@ -406,6 +410,12 @@ interface SettingsWriter {
 
 /** Remote facade over the runtime. */
 export class AntigravityRemote extends TypertRemoteService {
+  private unlockSaveWarning: string | undefined
+
+  private reportSettings(status: RuntimeStatus): RuntimeStatus {
+    return this.unlockSaveWarning ? { ...status, unlockSaveWarning: this.unlockSaveWarning } : status
+  }
+
   /**
    * @param ctx - owning context.
    * @param options - runtime and settings namespace.
@@ -422,7 +432,7 @@ export class AntigravityRemote extends TypertRemoteService {
    * @returns the status snapshot.
    */
   status(): RuntimeStatus {
-    return this.options.runtime.status()
+    return this.reportSettings(this.options.runtime.status())
   }
 
   /**
@@ -448,7 +458,23 @@ export class AntigravityRemote extends TypertRemoteService {
     } catch (_warmupFailure) {
       // The failure is reported through the returned status.
     }
-    return this.options.runtime.status()
+    return this.status()
+  }
+
+  // A full check of the CLI may take tens of seconds. Let the settings card
+  // poll status while startup and the first model lookup share the same work.
+  private async refreshUnlockStatus(): Promise<RuntimeStatus> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      return await Promise.race([
+        this.options.runtime.refreshContextUnlock(),
+        new Promise<RuntimeStatus>(resolve => {
+          timer = setTimeout(() => resolve(this.options.runtime.status()), 1_000)
+        }),
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
   }
 
   /**
@@ -468,7 +494,11 @@ export class AntigravityRemote extends TypertRemoteService {
       if (settings?.writable !== true || typeof settings.update !== 'function') throw new Error('Display aliases require writable profile settings')
       await settings.update(this.options.settingsNs, { ...aliases })
     }
-    const status = this.options.runtime.configure(patch)
+    let status = this.options.runtime.configure(patch)
+    if (patch.autoPatch !== undefined) {
+      status = await this.refreshUnlockStatus()
+      this.unlockSaveWarning = '当前配置不可写，解锁开关仅在本次运行期间有效。'
+    }
     if (settings?.writable === true && typeof settings.update === 'function') {
       const { displayName: _displayName, modelDisplayNames: _modelDisplayNames, ...stored } = patch
       if (patch.accounts !== undefined) {
@@ -479,11 +509,12 @@ export class AntigravityRemote extends TypertRemoteService {
       }
       try {
         if (Object.keys(stored).length > 0) await settings.update(this.options.settingsNs, { ...stored })
+        if (patch.autoPatch !== undefined) this.unlockSaveWarning = undefined
       } catch (_persistSkipped) {
         // Ephemeral or overlay-mounted entries may not exist in the profile patch; in-memory override still applies.
       }
     }
-    return status
+    return this.reportSettings(status)
   }
 
   /**

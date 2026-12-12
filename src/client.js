@@ -707,6 +707,9 @@ window.__ModuleLoader__.load({
               : null),
           h('span', { className: 'dsh-agy-value' }, currentLabel ?? '—'),
           chevron(isOpen)),
+        props.note ? h('div', {
+          role: 'status', className: 'dsh-agy-muted', style: { padding: '0 10px 8px', overflowWrap: 'anywhere' },
+        }, props.note) : null,
         isOpen ? h('div', { className: 'dsh-agy-options' },
           props.children ?? props.options.map((option) => h('button', {
             key: String(option.value),
@@ -2144,12 +2147,25 @@ window.__ModuleLoader__.load({
     }
 
     /** Context-window choices, shared by the Settings row and the menu row. */
-    const windowOptions = () => [
-      { value: 0, label: t('Auto (1M)', '自动 (1M)') },
+    const windowOptions = (autoWindow) => [
+      { value: 0, label: t('Auto', '自动') + (autoWindow > 0 ? ` (${tokens(autoWindow)})` : '') },
       { value: 900000, label: '900K' },
       { value: 512000, label: '512K' },
       { value: 256000, label: '256K' },
     ]
+
+    // Keep a larger saved preference visible when the current binary caps it.
+    const windowChoiceProps = (status) => {
+      const value = status?.configuredContextWindow ?? 0
+      const effective = status?.contextWindow
+      return {
+        value,
+        options: windowOptions(value === 0 ? effective : undefined),
+        summary: effective > 0 && value > effective
+          ? t(`${tokens(value)} (${tokens(effective)} active)`, `${tokens(value)}（实际 ${tokens(effective)}）`)
+          : undefined,
+      }
+    }
 
     /** Route-health intervention levels for Gemini 4 Argon / Carbon steps the fingerprint flags. */
     const degradeOptions = () => [
@@ -2313,6 +2329,31 @@ window.__ModuleLoader__.load({
       { value: true, label: t('On', '开启') },
       { value: false, label: t('Off', '关闭') },
     ]
+
+    // An already-unlocked copy can report applied=false on the next check.
+    const unlockChoiceProps = (status, pending) => {
+      const enabled = pending ?? (status.autoPatch === true)
+      const checking = pending !== null || status.unlockChecking === true
+      const state = status.unlock?.status
+      const detail = status.unlock?.detail?.trim()
+      const failed = (state === 'locked' && enabled) || (state === 'unknown' && detail)
+      let actual = t('Pending check', '待检查')
+      if (checking) actual = t('Checking…', '正在检查…')
+      else if (failed) actual = t('Not active', '未生效')
+      else if (state === 'unlocked') actual = enabled ? t('Active', '已生效') : t('Already unlocked', '已解锁')
+      else if (state === 'locked') actual = t('Standard window', '普通窗口')
+      return {
+        label: t('Unlock context', '解锁上下文'),
+        hint: t(
+          'When enabled, the bundled script unlocks a dedicated copy of agy and leaves the original untouched. Turn it off to use the original agy with the standard context limit. Wait for running tasks to finish before switching.',
+          '开启后，插件用内置脚本解锁 agy 专用副本，原程序保持不变。关闭后恢复使用原程序和普通窗口上限。请在运行中的任务结束后切换。',
+        ),
+        options: booleanOptions(),
+        value: enabled,
+        summary: `${enabled ? t('On', '开启') : t('Off', '关闭')} · ${actual}`,
+        note: [!checking && failed && detail, status.unlockSaveWarning].filter(Boolean).join(' '),
+      }
+    }
 
     /** Checked tools are excluded from agy. The host owns the tool ids and their DSH mappings. */
     function NativeToolRow({ status, disabled, open, onToggle, onChange }) {
@@ -2494,6 +2535,7 @@ window.__ModuleLoader__.load({
       const [error, setError] = React.useState(null)
       const [refreshing, setRefreshing] = React.useState(false)
       const [busy, setBusy] = React.useState(false)
+      const [pendingUnlock, setPendingUnlock] = React.useState(null)
       // Accordion: at most one choice row is expanded at a time.
       const [openKey, setOpenKey] = React.useState(null)
       const rootRef = React.useRef(null)
@@ -2511,6 +2553,7 @@ window.__ModuleLoader__.load({
         }
       }, [props.client, settingsStore])
       const applyPatch = React.useCallback(async (patch) => {
+        if (patch.autoPatch !== undefined) setPendingUnlock(patch.autoPatch)
         setBusy(true)
         try {
           const s = await props.client.configure(patch)
@@ -2520,6 +2563,7 @@ window.__ModuleLoader__.load({
         } catch (e) {
           setError(e instanceof Error ? e.message : String(e))
         } finally {
+          if (patch.autoPatch !== undefined) setPendingUnlock(null)
           setBusy(false)
         }
       }, [props.client, settingsStore])
@@ -2533,6 +2577,32 @@ window.__ModuleLoader__.load({
         setError(s.error || null)
       }, [settingsStore])
       React.useEffect(() => { void load(false) }, [load])
+      // Only observe an existing check. Never warm up agy or re-submit configure.
+      const checking = status?.unlockChecking === true
+      React.useEffect(() => {
+        if (!checking || busy || refreshing) return undefined
+        let active = true
+        let reading = false
+        let failures = 0
+        const timer = setInterval(async () => {
+          if (!active || reading) return
+          reading = true
+          try {
+            const next = await props.client.status()
+            failures = 0
+            if (active && !next.unlockChecking) adoptStatus(next)
+          } catch {
+            if (active && ++failures >= 3) {
+              active = false
+              clearInterval(timer)
+              setError(t('Could not read unlock status. Click Refresh to try again.', '无法读取解锁状态，请点击刷新重试。'))
+            }
+          } finally {
+            reading = false
+          }
+        }, 1000)
+        return () => { active = false; clearInterval(timer) }
+      }, [checking, busy, refreshing, props.client, adoptStatus])
       // Outside pointerdown or Escape collapses the open settings sub-list.
       useDismissOpenKey(openKey, setOpenKey, rootRef, null)
       const native = (status?.engineMode || 'native') === 'native'
@@ -2553,7 +2623,7 @@ window.__ModuleLoader__.load({
             type: 'button',
             className: 'dsh-agy-btn dsh-agy-btn-settings',
             disabled: refreshing || busy,
-            onClick: () => void load(true),
+            onClick: () => void load(!checking),
           }, refreshIcon(), refreshing || busy ? '…' : t('Refresh', '刷新'))),
         h('div', { className: 'dsh-agy-settings-body', ref: rootRef },
           status ? h('div', { className: 'dsh-agy-card' },
@@ -2599,12 +2669,18 @@ window.__ModuleLoader__.load({
             }) : null,
             h(ChoiceRow, {
               label: t('Window', '上下文窗口'),
-              options: windowOptions(),
-              value: status.configuredContextWindow ?? 0,
+              ...windowChoiceProps(status),
               disabled: busy,
               open: openKey === 'window',
               onToggle: (next) => setOpenKey(next ? 'window' : null),
               onChange: (v) => void applyPatch({ contextWindow: v }),
+            }),
+            h(ChoiceRow, {
+              ...unlockChoiceProps(status, pendingUnlock),
+              disabled: busy || refreshing || checking || pendingUnlock !== null,
+              open: openKey === 'unlock',
+              onToggle: (next) => setOpenKey(next ? 'unlock' : null),
+              onChange: (v) => void applyPatch({ autoPatch: v }),
             }),
             h(ChoiceRow, {
               label: t('Long decode', '超长续写'),
@@ -2717,8 +2793,7 @@ window.__ModuleLoader__.load({
         h(ChoiceRow, {
           menu: true,
           label: t('Context', '上下文'),
-          options: windowOptions(),
-          value: status ? status.configuredContextWindow ?? 0 : 0,
+          ...windowChoiceProps(status),
           disabled: props.locked || busy,
           open: openKey === 'context',
           onToggle: (next) => setOpenKey(next ? 'context' : null),

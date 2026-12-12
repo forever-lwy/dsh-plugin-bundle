@@ -174,6 +174,7 @@ export function apply(ctx: Context, config: Config): void {
     // Live settings references must survive the migration: the settings card
     // writes them through the profile patch and the next read sees the change.
     contextWindow: config.contextWindow,
+    autoPatch: config.autoPatch,
     defaultEffort: config.defaultEffort,
     longDecodeContinuations: config.longDecodeContinuations,
     visibleModels: config.visibleModels,

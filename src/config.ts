@@ -119,9 +119,9 @@ export interface Config {
   contextWindow: Volatile<number>
   /** Effort applied when a request carries none. */
   defaultEffort: Volatile<Effort>
-  /** Check the binary with the local context-unlock script before starting ACP, and apply it when needed. */
-  autoPatch: boolean
-  /** Context-unlock script; empty uses `~/.gemini/antigravity/tools/agy-patch.py`. */
+  /** Use a verified, private context-unlocked copy of agy for ACP. */
+  autoPatch: Volatile<boolean>
+  /** Optional trusted script override. Empty uses the script bundled with the plugin. */
   patchScript: string
   /** Maximum concurrent ACP sessions kept alive across conversations, subagents, and auxiliary calls. */
   maxLiveSessions: number
@@ -191,7 +191,7 @@ export const Config: z<Config> = z.object({
   configVersion: maybeVolatile(z.number().step(1).min(0).default(0)),
   visibleModels: maybeVolatile(z.array(z.string()).default([])),
   defaultEffort: maybeVolatile(z.union(EFFORTS).default('high')),
-  autoPatch: z.boolean().default(true),
+  autoPatch: maybeVolatile(z.boolean().default(false)),
   patchScript: z.string().default(''),
   maxLiveSessions: z.number().step(1).min(1).max(64).default(16),
   idleSessionTtlMs: z.number().step(1).min(10_000).default(480_000),

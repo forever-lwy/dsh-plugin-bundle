@@ -39,8 +39,8 @@ import { JsonRpcClosedError, JsonRpcRemoteError } from './jsonrpc.ts'
 import { NATIVE_TOOL_NAMES, NATIVE_TOOL_OPTIONS, parseNativeExclusions, selectDshTools } from './native-tools.ts'
 import { McpBridge, type BridgeCallRequest, type BridgeContent, type BridgeTool, type BridgeToolResult } from './mcp-bridge.ts'
 import {
-  assertSupportedAgyVersion, BRIDGE_AGENT, NATIVE_AGENT, REVIEW_AGENT, checkUnlock, defaultPatchScript, GPT_OSS_CONTEXT_WINDOW, LOCKED_CONTEXT_WINDOW,
-  readVersion, resolveAgyBinary, syncBridgeAgent, syncOAuthToken, UNLOCKED_CONTEXT_WINDOW, type CommandRunner, type PreflightResult, type UnlockState,
+  assertSupportedAgyVersion, BRIDGE_AGENT, NATIVE_AGENT, REVIEW_AGENT, prepareContextBinary, defaultPatchScript, GPT_OSS_CONTEXT_WINDOW, LOCKED_CONTEXT_WINDOW,
+  readVersion, resolveAgyBinary, syncBridgeAgent, syncOAuthToken, UNLOCKED_CONTEXT_WINDOW, type CommandRunner, type PreflightResult, type PreparedBinary,
 } from './preflight.ts'
 import { blockingExhaustedBucket, effectiveRemainingFraction, groupKindOf, QUOTA_EXHAUSTED_FRACTION, QuotaReader, resolveModelQuota, type QuotaSnapshot } from './quota.ts'
 import { RouteHealth, type RouteHealthSnapshot } from './route-health.ts'
@@ -137,6 +137,7 @@ export interface LiveOverrides {
   displayName?: string
   modelDisplayNames?: Record<string, string>
   contextWindow?: number
+  autoPatch?: boolean
   defaultEffort?: Effort
   longDecodeContinuations?: number
   /** Route-health intervention level for Gemini 4 flagship steps; see {@link DegradeAction}. */
@@ -180,6 +181,10 @@ export interface RuntimeStatus {
   binary?: string
   version?: string
   home?: string
+  autoPatch: boolean
+  unlockChecking: boolean
+  /** Only set on the settings remote when the preference could not be saved. */
+  unlockSaveWarning?: string
   unlock?: PreflightResult['unlock']
   contextWindow: number
   configuredContextWindow: number
@@ -269,8 +274,11 @@ export class AntigravityRuntime implements AccountAdmin {
   private readonly planRetryAt = new Map<string, number>()
   /** Shared in-flight unparameterized `warmup()` pass so concurrent callers join instead of spawning duplicate ACP processes. */
   private warmupInFlight: Promise<void> | undefined
-  /** Shared binary-level preflight (`agy --version` and unlock patch), avoiding concurrent writes to `agy.exe` on Windows. */
-  private binaryPreflight: { key: string; promise: Promise<{ binary: string; version: string; unlock: UnlockState }> } | undefined
+  /** All accounts share one private executable and a single preparation pass. */
+  private binaryPreflight: Promise<PreparedBinary> | undefined
+  private preparedBinary: PreparedBinary | undefined
+  private unlockError: string | undefined
+  private retiringBinary: Promise<void> | undefined
   /** One tool-free ACP front per native account, used only when built-ins were enabled. */
   private readonly reviewers = new Map<AcpProcess, { process: AcpProcess; ready: Promise<AcpProcess> }>()
   private disposed = false
@@ -327,6 +335,7 @@ export class AntigravityRuntime implements AccountAdmin {
     this.sessions.save(conv.dshSessionId, {
       acpSessionId: conv.sessionId,
       accountId: conv.accountId,
+      contextUnlocked: this.slots.get(conv.accountId)?.preflight?.unlock.status === 'unlocked',
       engineMode: conv.engineMode ?? this.engineMode(),
       ...(conv.engineMode === 'native' ? { nativeAgent: conv.nativeIdentity ?? NATIVE_AGENT } : {}),
       promptCloak: conv.promptCloak ?? (conv.engineMode === 'native' ? false : true),
@@ -361,31 +370,16 @@ export class AntigravityRuntime implements AccountAdmin {
     return this.overrides.contextWindow ?? current(this.host.config.contextWindow)
   }
 
-  private effectiveContextCeiling(): number {
-    return this.primaryPreflight()?.unlock.status === 'unlocked'
-      ? UNLOCKED_CONTEXT_WINDOW
-      : LOCKED_CONTEXT_WINDOW
+  autoPatch(): boolean {
+    return this.overrides.autoPatch ?? (current(this.host.config.autoPatch) === true)
   }
 
-  private cappedConfiguredContextWindow(): number {
-    const configured = this.configuredContextWindow()
-    if (configured <= 0) return 0
-    const preflight = this.primaryPreflight()
-    if (preflight === undefined || preflight.unlock.status === 'unlocked') return configured
-    return Math.min(configured, LOCKED_CONTEXT_WINDOW)
-  }
-
-  /**
-   * Declared context window of every family.
-   * Caps explicit overrides above 256K once preflight observes that the binary
-   * is not verified unlocked (`locked` or `unknown`), preventing premature
-   * context overflow on unpatched hosts while preserving unlocked 900K/1M.
-   * @returns tokens.
-   */
+  /** Only a verified copy may advertise a window above the stock limit. */
   contextWindow(): number {
-    const configured = this.cappedConfiguredContextWindow()
-    if (configured > 0) return configured
-    return this.effectiveContextCeiling()
+    const ceiling = this.autoPatch() && this.preparedBinary?.unlock.status === 'unlocked'
+      ? UNLOCKED_CONTEXT_WINDOW : LOCKED_CONTEXT_WINDOW
+    const configured = this.configuredContextWindow()
+    return configured > 0 ? Math.min(configured, ceiling) : ceiling
   }
 
   /**
@@ -405,11 +399,9 @@ export class AntigravityRuntime implements AccountAdmin {
   }
 
   private baseContextWindow(model: string): number {
-    const configured = this.cappedConfiguredContextWindow()
-    if (configured > 0) return configured
-    if (model.startsWith('gpt-oss')) return GPT_OSS_CONTEXT_WINDOW
     const discovered = this.catalog.maxTokensFor(model)
-    const ceiling = this.effectiveContextCeiling()
+    const ceiling = model.startsWith('gpt-oss')
+      ? Math.min(GPT_OSS_CONTEXT_WINDOW, this.contextWindow()) : this.contextWindow()
     return discovered !== undefined && discovered > 0 ? Math.min(discovered, ceiling) : ceiling
   }
 
@@ -586,6 +578,7 @@ export class AntigravityRuntime implements AccountAdmin {
         layout.system ? declared[index]?.displayName : undefined,
       ))
     }
+    if (next.autoPatch !== undefined && next.autoPatch !== this.autoPatch()) this.resetContextBinary()
     this.overrides = { ...this.overrides, ...next, ...accounts !== undefined ? { accounts } : {} }
     const nextEngineMode = this.engineMode()
     if (prevEngineMode !== nextEngineMode) this.applyEngineModeChange(nextEngineMode)
@@ -643,7 +636,7 @@ export class AntigravityRuntime implements AccountAdmin {
     }
   }
 
-  private stopSlotProcess(slot: AccountSlot, reason: string): void {
+  private stopSlotProcess(slot: AccountSlot, reason: string): Promise<void> {
     const proc = slot.process
     for (const conv of this.conversations.values()) {
       if (conv.accountId === slot.layout.id || (proc !== undefined && conv.process === proc)) {
@@ -658,7 +651,7 @@ export class AntigravityRuntime implements AccountAdmin {
     slot.frontCwd = undefined
     slot.state = 'idle'
     slot.error = undefined
-    proc?.stop()
+    return proc?.stop() ?? Promise.resolve()
   }
 
   private applyAccounts(): void {
@@ -1032,11 +1025,17 @@ export class AntigravityRuntime implements AccountAdmin {
       modelDisplayNames: this.modelDisplayNames(),
       state: this.overallState(),
       ...this.lastError !== undefined ? { error: this.lastError } : {},
-      ...preflight !== undefined ? {
-        binary: preflight.binary,
-        version: preflight.version,
-        home: preflight.home,
-        unlock: preflight.unlock,
+      autoPatch: this.autoPatch(),
+      unlockChecking: !!this.retiringBinary || (this.autoPatch() && !!this.binaryPreflight),
+      ...preflight ? { home: preflight.home } : {},
+      ...this.preparedBinary ? {
+        binary: this.preparedBinary.binary,
+        version: this.preparedBinary.version,
+        unlock: this.preparedBinary.unlock,
+      } : !this.autoPatch() ? {
+        unlock: { status: 'locked' as const, applied: false, detail: 'Context unlock is off' },
+      } : this.unlockError ? {
+        unlock: { status: 'unknown' as const, applied: false, detail: this.unlockError },
       } : {},
       contextWindow: this.contextWindow(),
       configuredContextWindow: this.configuredContextWindow(),
@@ -1399,6 +1398,9 @@ export class AntigravityRuntime implements AccountAdmin {
     // Nothing to discover while the account list is empty; the provider stays
     // idle until the settings page adds an account.
     if (this.pool.list().length === 0) return
+    // Cloud Code can supply the entire catalog without opening an ACP front.
+    if (this.autoPatch()) await this.ensureContextUnlock()
+    if (this.disposed) return
     if (accountId !== undefined) {
       const target = this.slotFor(accountId)
       target.email = await readAccountEmail(target.layout, this.host.runCommand).catch(() => undefined)
@@ -1489,9 +1491,7 @@ export class AntigravityRuntime implements AccountAdmin {
     }
 
     if (acpTargets.length > 0 && !this.disposed) {
-      // Complete binary-level preflight (version + unlock patch) once before
-      // concurrent ACP slot startups run so `agy-patch.py --in-place` never
-      // races against another slot on Windows.
+      // Share one preflight across concurrent account startups.
       await this.ensureBinaryPreflight().catch(() => undefined)
       if (this.disposed) return
 
@@ -1604,6 +1604,10 @@ export class AntigravityRuntime implements AccountAdmin {
     if (this.warmupInFlight !== undefined) {
       await this.warmupInFlight.catch(() => undefined)
     }
+    await this.binaryPreflight?.catch(() => undefined)
+    await this.retiringBinary
+    await this.cleanupBinary(this.preparedBinary)
+    this.preparedBinary = undefined
     await this.bridge.close()
   }
 
@@ -2258,7 +2262,8 @@ export class AntigravityRuntime implements AccountAdmin {
     const persisted = this.sessions.get(dshId)
     if (persisted === undefined || persisted.accountId !== slot.layout.id) return false
     // Pre-fork native sessions can retain built-ins and omit DSH workspace tools.
-    if ((persisted.engineMode ?? 'bridge') !== engineMode
+    if ((persisted.contextUnlocked === true) !== (slot.preflight?.unlock.status === 'unlocked')
+      || (persisted.engineMode ?? 'bridge') !== engineMode
       || (engineMode === 'native' && persisted.nativeAgent !== conv.nativeIdentity)) {
       this.sessions.forget(dshId)
       return false
@@ -2593,24 +2598,66 @@ export class AntigravityRuntime implements AccountAdmin {
     }
   }
 
-  private ensureBinaryPreflight(): Promise<{ binary: string; version: string; unlock: UnlockState }> {
+  private ensureBinaryPreflight(): Promise<PreparedBinary> {
+    if (this.preparedBinary) return Promise.resolve(this.preparedBinary)
+    if (this.binaryPreflight) return this.binaryPreflight
     const config = this.host.config
-    const key = `${config.command}|${config.patchScript}|${String(config.autoPatch)}`
-    if (this.binaryPreflight?.key === key) return this.binaryPreflight.promise
-    const promise = (async () => {
-      const binary = resolveAgyBinary(config.command)
-      this.binary = binary
-      const version = await readVersion(binary, this.host.runCommand)
-      assertSupportedAgyVersion(version, binary)
-      const script = config.patchScript.length > 0 ? config.patchScript : defaultPatchScript()
-      const unlock = await checkUnlock(binary, script, config.autoPatch, this.host.runCommand)
-      return { binary, version, unlock }
-    })().catch((error) => {
-      if (this.binaryPreflight?.promise === promise) this.binaryPreflight = undefined
+    const enabled = this.autoPatch()
+    this.unlockError = undefined
+    this.binaryPreflight = (async () => {
+      const source = resolveAgyBinary(config.command)
+      this.binary = source // Login and quota probes always use the installed program.
+      const version = await readVersion(source, this.host.runCommand)
+      assertSupportedAgyVersion(version, source)
+      return prepareContextBinary(source, version, enabled, config.patchScript || defaultPatchScript(), this.host.runCommand)
+    })().then(result => {
+      this.preparedBinary = result
+      if (enabled) this.notifyModelsChanged()
+      return result
+    }).catch(error => {
+      if (enabled) this.unlockError = error instanceof Error ? error.message : String(error)
       throw error
-    })
-    this.binaryPreflight = { key, promise }
-    return promise
+    }).finally(() => { this.binaryPreflight = undefined })
+    return this.binaryPreflight
+  }
+
+  /** Changing the executable invalidates all ACP fronts, including native review sessions. */
+  private resetContextBinary(): void {
+    if (this.disposed || this.retiringBinary || this.binaryPreflight || this.warmupInFlight
+      || [...this.slots.values()].some(slot => slot.starting || slot.preflightPromise)
+      || [...this.conversations.values()].some(conv => !this.isIdle(conv))) {
+      throw new Error('Antigravity 正在运行任务或初始化，请等结束后再切换上下文解锁。')
+    }
+    const stops = [...this.reviewers.values()].map(reviewer => reviewer.process.stop())
+    this.reviewers.clear()
+    for (const slot of this.slots.values()) {
+      stops.push(this.stopSlotProcess(slot, 'Antigravity context unlock changed.'))
+      slot.preflight = undefined
+    }
+    const previous = this.preparedBinary
+    this.preparedBinary = undefined
+    this.unlockError = undefined
+    this.retiringBinary = Promise.allSettled(stops)
+      .then(() => this.cleanupBinary(previous))
+      .finally(() => { this.retiringBinary = undefined })
+  }
+
+  private async cleanupBinary(binary: PreparedBinary | undefined): Promise<void> {
+    await binary?.cleanup?.().catch(error => this.host.log.warn(`antigravity-acp: cleanup failed: ${String(error)}`))
+  }
+
+  /** Resolve the window even when catalog warmup is disabled or has no ACP work. */
+  async ensureContextUnlock(): Promise<void> {
+    await this.retiringBinary
+    if (!this.disposed && this.autoPatch() && !this.preparedBinary) {
+      await this.ensureBinaryPreflight().catch(() => undefined)
+    }
+  }
+
+  /** Check the selected executable without starting ACP sessions or requesting any account data. */
+  async refreshContextUnlock(): Promise<RuntimeStatus> {
+    await this.ensureContextUnlock()
+    return this.status()
   }
 
   private runPreflightSlot(slot: AccountSlot, engineMode: EngineMode = this.engineMode()): Promise<PreflightResult> {
@@ -2624,7 +2671,7 @@ export class AntigravityRuntime implements AccountAdmin {
           `antigravity-acp: [${slot.layout.id}] contextWindow ${configuredWindow} capped at ${LOCKED_CONTEXT_WINDOW} while agy context unlock status is ${unlock.status} (${unlock.detail})`,
         )
       }
-      await ensureLayout(slot.layout, this.host.runCommand, process.platform, engineMode, this.nativeTools(engineMode))
+      await ensureLayout(slot.layout, this.host.runCommand, process.platform, engineMode, this.nativeTools(engineMode), unlock.status === 'unlocked')
       const email = await readAccountEmail(slot.layout, this.host.runCommand).catch(() => undefined)
       slot.email = email
       const result: PreflightResult = {
@@ -3566,7 +3613,7 @@ export class AntigravityRuntime implements AccountAdmin {
     const slot = this.slotFor(accountId)
     const binary = this.binary ?? resolveAgyBinary(this.host.config.command)
     this.binary = binary
-    await ensureLayout(slot.layout, this.host.runCommand, process.platform, this.engineMode(), this.nativeTools())
+    await ensureLayout(slot.layout, this.host.runCommand, process.platform, this.engineMode(), this.nativeTools(), this.preparedBinary?.unlock.status === 'unlocked')
     if (this.disposed) throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT')
     const command = loginCommand(slot.layout, binary)
     this.logins.get(accountId)?.child.terminate()

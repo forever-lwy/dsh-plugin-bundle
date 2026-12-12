@@ -149,6 +149,7 @@ const mountRemote = (currentRows) => {
   const patches = []
   const runtime = {
     accounts: () => currentRows,
+    refreshContextUnlock: async () => ({ ...statusOf([]), autoPatch: patches.at(-1).autoPatch }),
     configure: (next) => {
       patches.push(next)
       return statusOf(next.accounts ?? currentRows.map(entry => profileFromStatus(entry)))
@@ -156,6 +157,19 @@ const mountRemote = (currentRows) => {
   }
   return { remote: new AntigravityRemote(ctx, { runtime, settingsNs: 'llm-antigravity-acp' }), patches, writes }
 }
+
+test('context unlock is a boolean, keeps script paths local, and persists separately from window size', async () => {
+  const { remote, patches, writes } = mountRemote([])
+  for (const input of [null, 'false', 1, []]) {
+    await assert.rejects(remote.configure({ autoPatch: input }), /Invalid antigravity autoPatch/)
+  }
+  for (const autoPatch of [true, false]) {
+    const status = await remote.configure({ autoPatch, patchScript: 'unexpected.py' })
+    assert.equal(status.autoPatch, autoPatch)
+    assert.deepEqual(patches.at(-1), { autoPatch })
+    assert.deepEqual(writes.at(-1), { autoPatch })
+  }
+})
 
 test('remote.configure applies and persists the whole list, machine row included', async () => {
   const { remote, patches, writes } = mountRemote([machineRow(), row('work', { label: 'Work' })])

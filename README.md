@@ -26,7 +26,7 @@ flowchart LR
 |---|---|
 | 进程 | 由 `ctx.subprocess` 启动本机官方 `agy acp`，凭据留在官方进程与系统凭据库（macOS 钥匙串 / Windows 凭据管理器）；Windows 下显式传入 `USERPROFILE`、`APPDATA`、`LOCALAPPDATA`、`SystemRoot`、`PATH` 等用户目录与系统目录变量 |
 | 客户端标识 | `native`（Antigravity 原生提示）下 ACP `clientInfo` 为 `{ name: "deepseek-harness", version: "<插件版本>" }`，不传 `--override_user_agent_name`，由 `agy` 使用自身默认 `User-Agent`；`bridge`（DSH 提示）下 `clientInfo` 使用 `antigravity` 与 `agy --version` 的 `major.minor.patch`（读不到时为 `1.5.5`），并传 `--override_user_agent_name antigravity` |
-| 隔离 | 独立 `--gemini-dir`（默认 `$DSH_HOME/storages/antigravity-acp`，启动时自动从旧 `$DSH_HOME/cache/antigravity-acp` 迁出有效账号目录与索引），预置 `settings.json` 默认 `"Gemini 4 Hydrogen (High)"` 与 `"512K"`，并从本机 `~/.gemini/config/config.json`（`userSettings.useAiCredits`）与 `~/.gemini/antigravity-cli/settings.json` 同步 Google One AI Credits 开关；预置 `config/projects/default-cli-project.json`（消除每步的 `project_store_get_file_missing`）与 `agy/cache`、`antigravity-cli/cache` 下已完成的 `onboarding.json`。根据模式加载 `dsh-native` 或 `dsh-bridge`，每个账号的登录状态和设置位于独立目录 |
+| 隔离 | 独立 `--gemini-dir`（默认 `$DSH_HOME/storages/antigravity-acp`，启动时自动从旧 `$DSH_HOME/cache/antigravity-acp` 迁出有效账号目录与索引），预置 `settings.json` 默认 `"Gemini 4 Hydrogen (High)"` 与 `"512K"`（解锁后由 ACP 使用默认窗口，移除插件预填的 512K 限制），并从本机 `~/.gemini/config/config.json`（`userSettings.useAiCredits`）与 `~/.gemini/antigravity-cli/settings.json` 同步 Google One AI Credits 开关；预置 `config/projects/default-cli-project.json`（消除每步的 `project_store_get_file_missing`）与 `agy/cache`、`antigravity-cli/cache` 下已完成的 `onboarding.json`。根据模式加载 `dsh-native` 或 `dsh-bridge`，每个账号的登录状态和设置位于独立目录 |
 | 智能体模式 | 配置项 `engineMode` 控制系统提示和会话工作目录，见下文[智能体模式](#智能体模式) |
 | 工具 | DSH 工具经每会话独立的 MCP 端点暴露为 `mcp_dsh_<name>`，超出 eager 阈值的工具完整描述同步写入 `<mcp_tool_contracts>` 或 `<harness_tool_contracts>`；声明 `toolUpdate: in-history`，中途动态增删工具通过 `<harness_tool_update>` 与 `dsh_call_tool` 原地执行，让同一 ACP 会话的前缀保持稳定 |
 | 长时工具 | agy 对单次 MCP 调用有 180 秒上限且 Gemini 隐式缓存存在空闲 TTL；默认超过 85 秒（`relayAfterMs`）的调用先返回“仍在运行”提示，模型调用 `dsh_await_result` 继续等待同一结果并刷新缓存活跃度，DSH 侧只看到一次工具调用 |
@@ -77,11 +77,22 @@ Native 使用[自定义 agent 工具列表](https://antigravity.google/docs/suba
 - 原生操作已获批或执行后，遇到上游中断会保留收到的记录并提示中断，避免自动重答重复执行操作。用户主动停止时，能否保留已流出的片段取决于 DSH 的中断处理。接手模型可读取历史，不能直接接管正在运行的 agy 进程。
 - DSH 执行的操作仍显示工具卡片。若其他提供商接到 DSH 工具结果，插件释放等待回填的 ACP 会话。切回 Antigravity 后，按 DSH 历史重建会话。
 
+## 解锁上下文
+
+在 DSH 的 **设置 → Antigravity → 解锁上下文** 选择开启或关闭。`native` 和 `bridge` 共用这个开关。默认关闭，旧配置里显式设置的 `autoPatch` 仍然有效。切换前请等当前会话结束生成，包括等待工具回填的步骤。
+
+- **开启**后，插件将本机 `agy` 复制到私有临时目录，运行随包提供的脚本，再复检结果和程序版本。首次检查可能需要几十秒，设置页会自动更新进度。所有账号共用已验证的副本。登录和额度查询继续使用原程序。
+- **关闭**后，插件切回原程序，清理专用副本，按最多 256,000 tokens 向 DSH 声明窗口。之前手动改写过的原程序不会被还原。切换后，原 ACP 会话会根据 DSH 中保留的历史重建。
+- **上下文窗口**单独保存选择。选「自动」时，解锁后按模型和账号上限声明，最多 1,048,576 tokens。也可选择 512K 或 900K。未通过检查时，较大的设置会保留，界面会显示当前实际声明值。GPT-OSS 120B 仍以 131,072 为上限。实际可用容量还取决于模型、输出预留和 agy 的压缩策略。
+- 解锁需要 Python 3 和允许执行程序的临时目录。以 Linux x86-64 的 agy 1.5.30 为例，创建副本和写入期间需要约 660 MiB 临时空间。若脚本不兼容、Python 不可用或校验失败，插件会显示原因并继续使用原程序。排除问题或升级 agy 后，关闭再开启可重新检查。
+
+内置的 [agy-patch.py](tools/agy-patch.py) 来自 [原仓库脚本](https://github.com/forever-lwy/dsh-plugin-bundle/blob/4498c46fb837957683f6169f6720149402279e96/agy-context-unlock/agy-patch.py)（MIT，© 2026 lili-luo），增加了对 Linux x86-64 版 agy 1.5.30 的检查点逻辑适配。只处理上下文相关选项，未启用可选的 ARM 环境变量修复。插件没有附带 agy 本体。
+
 ## 原生体验对照
 
 | 能力 | 实现 |
 |---|---|
-| 上下文窗口 | 按模型分别声明：Gemini 4（Hydrogen / Neon / Carbon / Argon）、Gemini 3.8 Flash 与 Claude 5.5 在解锁后为 `1,048,576`（输入、思考、输出共享）；未解锁时统一按 `256,000`。不预扣 `defaultMaxTokens`；DSH 默认在窗口的 80% 触发压缩。解锁脚本同步打开 Gate 4A/4B（解除 `getMaxTokensForStep` 与 `DefaultSerializer.stepToMessage` 原 64K / 192KB 单步 `USER_INPUT` 上限），支持完整重放大体量历史上下文 |
+| 上下文窗口 | 按模型分别声明：Gemini 4（Hydrogen / Neon / Carbon / Argon）、Gemini 3.8 Flash 与 Claude 5.5 在解锁后最多 `1,048,576`（输入、思考、输出共享）。未解锁时最多 `256,000`。不预扣 `defaultMaxTokens`；DSH 默认在窗口的 80% 触发压缩。解锁脚本同步打开 Gate 4A/4B（解除 `getMaxTokensForStep` 与 `DefaultSerializer.stepToMessage` 原 64K / 192KB 单步 `USER_INPUT` 上限），支持完整重放大体量历史上下文 |
 | 思考强度 | 按模型能力声明 `Low` / `Medium` / `High` / `XHigh` / `Max`（例如 `Gemini 4 Hydrogen` 与 `Gemini 4 Neon` 支持 `Low` / `Medium` / `High` / `XHigh`，`Claude 5.5` 支持 `Low` / `Medium` / `High` / `Max`），映射 ACP `thought_level`，同会话内切换不重建 |
 | 思考流 | `agent_thought_chunk` → reasoning 块 |
 | 用量与上下文表盘 | 经 `node:sqlite` 只读读取本机 `$home/agy/conversations/<sessionId>.db`，以每次生成的 `gen_metadata` 账单为用量来源，在每个 `tool-calls` 步与最终 `stop` 步逐步上报真实单步不相交 `TokenUsage`（`inputTokens` 为未命中缓存输入，缓存读/写与输出独立计入总量，首步无命中时显式携带 `cacheReadTokens: 0`），直接点亮 DSH 多步用量面板与底部圆环 `ContextMeter`。每步用量同时带 `decodeMs`（该步内各次模型调用的输出流式时长之和，不含首字延迟和 agy 执行工具的时间），DSH 底部 tok/s 据此计算，native 模式下也反映真实生成速度。每轮结束时插件从 `steps` 表补报本轮尾部没被 `gen_metadata` 覆盖的完成步，并记一条 `antigravity-acp: usage-gap` 日志；老版本 `agy` 没有 `gen_metadata` 表时直接读 `steps`（`step_type = 15` Protobuf `ModelUsageStats`）；无会话库环境自动回退至轮末归一化用量 |
@@ -92,7 +103,7 @@ Native 使用[自定义 agent 工具列表](https://antigravity.google/docs/suba
 | 取消与重试 | 取消发送 `session/cancel` 并释放挂起调用；错误映射到 `AUTH` / `QUOTA` / `RATE_LIMIT` / `TIMEOUT` / `TRANSPORT` / `SERVER`，由 `dsh-llm-retry` 退避重试。对话进行中切换智能体模式、提示词混淆或移除账号时，当前步骤以 `TRANSPORT` 立即结束并由 DSH 按新配置自动重试；`agy` 自身重试耗尽后输出的 `⚠ RESOURCE_EXHAUSTED (code 429)` 按 `RATE_LIMIT` 处理（换号或重试），不会当作回答显示 |
 | 额度 | 输入框旁药丸默认优先显示当前模型组每周剩余比例；当 5 小时窗口归零（`≤ 0.5%`）或进入低余量瓶颈（`< 15%` 且低于每周）时，药丸自动切换为显示 5 小时瓶颈并变红预警。点击展开可查看每周主卡与 5 小时次行详情及重置倒计时（默认 `quotaSource: cli` 仅调官方 `agy -p /usage --output-format json`，不读取 OAuth 凭据也不消耗模型额度，套餐档位向官方核对一次后本地缓存复用；切到 `cloudcode` 时直连 Cloud Code PA 接口并附加套餐徽标与预拉取模型权限）；药丸每 30 秒同步缓存状态，按**当前选中模型**用调度器同一规则解析服务账号后只读该账号自己的窗口，展开面板标注数字所属账号与套餐；账号未开通该模型时显示「未开通」而不是任何百分比；切换模型时旧读会被清空并按模型丢弃迟到的应答 |
 | 降级线路判定与自动重答 | Gemini 4 旗舰（Hydrogen / Neon / Carbon / Argon）的每次生成都会留下 `gen_metadata` 账单，插件据此检查五类信号：128K 截断、缓存断崖、解码过快（按 wall 速度与该模型的上限比较，上限见 `fastDecodeWallTps`；正文常在思考后一次性吐出，不看正文 stream 速度）、2048 块缓存、High 及以上档位零思考。128K 截断单独即判为降级；其余信号在正常线路上也会单独出现，同一步至少命中两类才判为降级。默认上限取官方 Antigravity App 本地 60 天会话中各模型 wall 速度的 p99 再上浮约 20%（Hydrogen 274→330、Neon 146→175、Carbon 106→130、Argon 97→120 tok/s）；按这套规则，官方 App 的 Hydrogen 步骤误判率从 9.1% 降到 0.07%。判定点有两个：回答结束时，以及工具调用执行前。指纹只是对线路的统计推断，并不能证明这次回答质量差，所以是否干预由 `degradeAction` 决定，可在设置页「降智处理」行即时切换，无需重启。默认 `truncation`：只有计费输入被截到 128K 上限（`context_truncated`）时才拒收并重答，因为这说明模型没有看到完整请求。其余判定只记录、在额度胶囊里显示，回答照常交付，工具调用照常交给 DSH，并继续受 DSH 原有权限和审批约束。`observe` 只记录，从不拒收。`legacy` 对任何降级判定都拒收。拒收后本步以 `DEGRADED_ROUTE` 失败，DSH 的模型请求重试层约 1 秒后重跑同一步，插件在原 ACP 会话里发出重答指令。以下两种情况会换新会话重发：首轮刚被拦下、会话还没完成过一轮时，原样重发原问题；同会话重答已失败一次时，换一个带 `[reanswer:…]` 标记的新会话，并全量回放对话历史。预算有两层：同一请求最多 4 次，同一用户轮次的所有工具步骤合计最多 4 次。预算用满后，文字回答和工具调用都照常交付，并标记可能降级，不再以错误中止任务。整个过程不让账号冷却、不换号 |
-| 设置行 | 智能体模式、追加 DSH 系统提示词和排除原生工具（仅 native 显示）、提示词混淆（仅 bridge 显示）、上下文窗口、超长续写、降智处理、额度查询、额度切号在设置页使用统一行式控件：左侧标签、右侧当前值与 `›`，点开在同一张卡片内展开候选值（当前项打勾），选中即通过 `configure` 生效；其中「超长续写」仅在设置页卡片内提供，输入框模型菜单只保留「上下文」。显示别名在同一张卡片里编辑：分组名和各模型显示名只改菜单文案，路由 id 不变；保存失败时保留草稿 |
+| 设置行 | 智能体模式、追加 DSH 系统提示词和排除原生工具（仅 native 显示）、提示词混淆（仅 bridge 显示）、上下文窗口、解锁上下文、超长续写、降智处理、额度查询、额度切号在设置页使用统一行式控件：左侧标签、右侧当前值与 `›`，点开在同一张卡片内展开候选值（当前项打勾），选中即通过 `configure` 生效；其中「超长续写」仅在设置页卡片内提供，输入框模型菜单只保留「上下文」。显示别名在同一张卡片里编辑：分组名和各模型显示名只改菜单文案，路由 id 不变；保存失败时保留草稿 |
 
 ## 多账号
 
@@ -145,8 +156,8 @@ Native 使用[自定义 agent 工具列表](https://antigravity.google/docs/suba
 | `contextWindow` | `0` | 全局默认窗口：`0` 按模型选择，Gemini/Claude 解锁后 1,048,576、否则 256,000（可在设置页与输入框模型菜单即时修改）。账号的 `contextWindow` 在此基础上收窄，实际取两者较小值 |
 | `configVersion` | `0` | 配置结构版本，启动迁移后由插件写入当前值 |
 | `defaultEffort` | `high` | 请求未带档位时的配置兜底，不在设置页展示 |
-| `autoPatch` | `true` | 启动前用本机 `agy-patch.py` 检查上下文解锁，未解锁时应用 |
-| `patchScript` | 空 | 解锁脚本；空则 `~/.gemini/antigravity/tools/agy-patch.py` |
+| `autoPatch` | `false` | 在设置页切换是否为 ACP 创建并验证解锁上下文的专用副本 |
+| `patchScript` | 空 | 默认使用插件内置的 `tools/agy-patch.py`。仅在需要覆盖时填写可信兼容脚本的绝对路径 |
 | `maxLiveSessions` | `16` | 同时保留的 ACP 会话上限 |
 | `idleSessionTtlMs` | `1800000` | 空闲会话回收时间 |
 | `parkSettleMs` | `250` | 并行工具调用归并窗口 |
@@ -182,6 +193,8 @@ npm ci
 npm run check
 npm test
 ```
+
+上下文解锁测试使用合成样本和模拟 CLI，覆盖旧版与新版检查点逻辑、复检失败、共享副本、设置持久化、开关切换与历史重放。有 Python 3 时会额外运行脚本兼容性测试。
 
 测试使用 `tests/fake-agy.mjs` 模拟 `agy acp` 与 MCP 客户端，覆盖流式思考与正文、精确用量、工具挂起与回填、并行工具、会话复用与重建、子代理并发、长时工具续等、追加输入、取消、长输出续写、辅助会话与图片输入。
 

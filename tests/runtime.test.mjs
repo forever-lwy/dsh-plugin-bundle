@@ -34,6 +34,7 @@ function makeRuntime(extra = {}) {
   const log = join(home, 'prompts.jsonl')
   const initLog = join(home, 'init.jsonl')
   const mcpLog = join(home, 'mcp.jsonl')
+  const launches = []
   const config = {
     provider: 'antigravity', displayName: 'Antigravity', command: fake, home,
     // The machine account is an ordinary list entry that reuses this Mac's login.
@@ -45,6 +46,7 @@ function makeRuntime(extra = {}) {
   const runtime = new AntigravityRuntime({
     config,
     spawnAcp: (argv, cwd) => {
+      launches.push(argv[0])
       const child = spawn(process.execPath, [argv[0], ...argv.slice(1)], { cwd, env: { ...process.env, FAKE_AGY_LOG: log, FAKE_AGY_INIT: initLog, FAKE_AGY_MCP: mcpLog, ...extra.env }, stdio: ['pipe', 'pipe', 'pipe'] })
       let stderr = ''
       child.stderr.on('data', d => { stderr += d })
@@ -67,7 +69,7 @@ function makeRuntime(extra = {}) {
   const prompts = () => existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : []
   const inits = () => existsSync(initLog) ? readFileSync(initLog, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : []
   const mcps = () => existsSync(mcpLog) ? readFileSync(mcpLog, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : []
-  return { home, runtime, prompts, inits, mcps, adapter: new AntigravityAdapter(runtime, 'Antigravity', () => true) }
+  return { home, runtime, prompts, inits, mcps, launches, adapter: new AntigravityAdapter(runtime, 'Antigravity', () => true) }
 }
 
 afterEach(async () => { while (runtimes.length > 0) await runtimes.pop().dispose() })
@@ -106,7 +108,7 @@ test('single turn streams reasoning, text, exact usage, and the selected model a
 test('resolveModel declares the context window, three efforts, and in-history system updates', async () => {
   const { adapter } = makeRuntime({ config: { contextWindow: 1_048_576, defaultEffort: 'medium' } })
   const info = await adapter.resolveModel('antigravity', 'gemini-4-argon')
-  assert.equal(info.context.contextWindow, 1_048_576)
+  assert.equal(info.context.contextWindow, 256_000, 'an unverified binary cannot advertise the saved 1M preference')
   assert.equal(info.defaultMaxTokens, undefined)
   assert.deepEqual(info.reasoning.efforts.map(e => e.id), ['low', 'medium', 'high'])
   assert.equal(info.reasoning.defaultEffort, 'medium')
@@ -545,14 +547,16 @@ test('live configure updates context window, default effort, and long-decode con
   let notified = 0
   const { adapter, runtime } = makeRuntime({ host: { onModelsChanged: () => { notified++ } } })
   const updated = runtime.configure({ contextWindow: 900_000, defaultEffort: 'low', longDecodeContinuations: 8 })
-  assert.equal(updated.contextWindow, 900_000)
+  assert.equal(updated.contextWindow, 256_000)
   assert.equal(updated.configuredContextWindow, 900_000)
   assert.equal(updated.defaultEffort, 'low')
   assert.equal(updated.longDecodeContinuations, 8)
   assert.ok(notified >= 1)
   const info = await adapter.resolveModel('antigravity', 'gemini-4-argon')
-  assert.equal(info.context.contextWindow, 900_000)
+  assert.equal(info.context.contextWindow, 256_000)
   assert.equal(info.reasoning.defaultEffort, 'low')
+  assert.equal(runtime.configure({ contextWindow: 128_000 }).contextWindow, 128_000)
+  assert.equal((await adapter.resolveModel('antigravity', 'gemini-4-argon')).context.contextWindow, 128_000)
 })
 test('the ACP client identifies as the official Antigravity client with the agy semver', async () => {
   const argvLog = join(mkdtempSync(join(tmpdir(), 'agy-argv-')), 'argv.jsonl')
@@ -1497,66 +1501,282 @@ test('live configure keeps the machine account row and its system flag', () => {
 })
 
 test('the context window is a global default narrowed by every account that can serve the model', () => {
-  const { runtime } = makeRuntime({ config: { contextWindow: 900_000 } })
+  const { runtime } = makeRuntime({ config: { contextWindow: 200_000 } })
+  const gemini = () => runtime.contextWindowFor('gemini-4-argon')
   const windows = () => runtime.contextWindowFor('gpt-oss-120b-medium')
-  assert.equal(windows(), 900_000, 'the global default applies while every account follows it')
-  runtime.configure({ accounts: [runtimeAccount('default', { system: true, contextWindow: 512_000 })] })
-  assert.equal(windows(), 512_000)
+  assert.equal(gemini(), 200_000)
+  assert.equal(windows(), 131_072, 'the global preference cannot enlarge the physical GPT-OSS window')
+  runtime.configure({ accounts: [runtimeAccount('default', { system: true }), runtimeAccount('work', { contextWindow: 150_000 })] })
+  assert.equal(gemini(), 150_000)
   runtime.configure({ accounts: [runtimeAccount('default', { system: true, contextWindow: 1_048_576 })] })
-  assert.equal(windows(), 900_000, 'an account can narrow the global window, never widen it')
+  assert.equal(gemini(), 200_000, 'an account can narrow the global window, never widen it')
   runtime.configure({ contextWindow: 0, accounts: [runtimeAccount('default', { system: true })] })
   assert.equal(windows(), 131_072, 'with no global override GPT-OSS keeps its own window')
   runtime.configure({ accounts: [runtimeAccount('default', { system: true, contextWindow: 100_000 })] })
   assert.equal(windows(), 100_000)
   runtime.configure({
     contextWindow: 900_000,
-    accounts: [runtimeAccount('default', { system: true, contextWindow: 512_000, visibleModels: ['claude-opus-5-5'] })],
+    accounts: [runtimeAccount('default', { system: true, contextWindow: 80_000, visibleModels: ['claude-opus-5-5'] })],
   })
   assert.equal(runtime.servesModel('default', 'gpt-oss-120b-medium'), false, 'an account visibleModels list still narrows on its own')
-  assert.equal(windows(), 900_000, 'an account that cannot serve the model never narrows its window')
+  assert.equal(windows(), 131_072, 'an account that cannot serve the model never narrows its window')
+  assert.equal(gemini(), 256_000)
+  assert.equal(runtime.contextWindowFor('claude-opus-5-5'), 80_000)
 })
 
-test('configured contextWindow > 256K caps at 256K when preflight reports unknown/locked and keeps 900K when unlocked', async () => {
-  const lockedWarnings = []
-  const lockedRuntime = makeRuntime({
-    config: { contextWindow: 900_000 },
-    host: { log: { info: () => undefined, warn: msg => { lockedWarnings.push(msg) } } },
-  })
-  assert.equal(lockedRuntime.runtime.contextWindow(), 900_000, 'before preflight, configured window stays visible')
-  await collect(lockedRuntime.adapter.stream({
-    provider: 'antigravity',
-    model: 'gemini-4-argon',
-    sessionId: 'S-cap-locked',
-    messages: [sys, user('u1', 'hi')],
-  }))
-  assert.equal(lockedRuntime.runtime.status().unlock?.status, 'unknown')
-  assert.equal(lockedRuntime.runtime.status().configuredContextWindow, 900_000)
-  assert.equal(lockedRuntime.runtime.contextWindow(), 256_000, 'unverified unlock caps effective contextWindow at 256K')
-  assert.equal(lockedRuntime.runtime.contextWindowFor('gemini-4-argon'), 256_000)
-  assert.ok(lockedWarnings.some(w => /contextWindow 900000 capped at 256000/.test(w)))
+// Only the ACP fixture runs. Simulate both stages of the Python script and the
+// version check so a test never applies a real patch, even to a private copy.
+function fakeUnlockCommands({ alreadyUnlocked = false, failAt } = {}) {
+  const calls = []
+  const runCommand = async (argv) => {
+    calls.push(argv)
+    const ok = stdout => ({ code: 0, stdout, stderr: '' })
+    if (argv.includes('--version')) {
+      const version = failAt === 'version' && argv[0] !== fake ? '1.5.29' : '1.5.28'
+      const result = ok(`fake-agy ${version}`)
+      if (failAt === 'versionExit' && argv[0] !== fake) result.code = 1
+      return result
+    }
+    if (!argv.includes('--binary')) return ok('{}')
+    if (failAt === 'python') throw new Error('spawn python ENOENT')
+    const stage = argv.includes('--in-place') ? 'apply'
+      : calls.some(call => call.includes('--in-place')) ? 'verify' : 'probe'
+    const stdout = stage === 'probe' && !alreadyUnlocked && failAt !== 'probe'
+      ? '[=] dry run complete\n'
+      : '[=] all gates already unlocked; nothing to write\n'
+    // Misleading success text on failure must never authorize a larger window.
+    return { code: stage === failAt ? 1 : 0, stdout, stderr: '' }
+  }
+  return { runCommand, calls, scripts: () => calls.filter(argv => argv.includes('--binary')) }
+}
 
-  const unlockedRoot = mkdtempSync(join(tmpdir(), 'agy-unlocked-win-'))
-  const unlockedScript = join(unlockedRoot, 'agy-patch.py')
-  writeFileSync(unlockedScript, 'print("[=] all gates already unlocked; nothing to write")\n')
-  const unlockedRuntime = makeRuntime({
-    config: { contextWindow: 900_000, autoPatch: false, patchScript: unlockedScript },
+test('switching the context unlock uses a verified private copy and rebuilds ACP history in both directions', async () => {
+  const commands = fakeUnlockCommands()
+  const warnings = []
+  let notified = 0
+  const { runtime, adapter, launches, prompts, mcps } = makeRuntime({
+    config: { contextWindow: 900_000, patchScript: '' },
     host: {
-      runCommand: async (argv) => {
-        if (argv.includes('--version')) return { code: 0, stdout: 'fake-agy 1.5.28', stderr: '' }
-        if (argv.includes('--dry-run')) return { code: 0, stdout: '[=] all gates already unlocked; nothing to write\n', stderr: '' }
-        return { code: 0, stdout: '{}', stderr: '' }
+      runCommand: commands.runCommand,
+      onModelsChanged: () => notified++,
+      log: { info: () => undefined, warn: message => warnings.push(message) },
+    },
+  })
+  const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'S-window-toggle' }
+  const messages = [sys, user('u1', 'start at 256K')]
+  const window = async () => (await adapter.resolveModel(base.provider, base.model)).context.contextWindow
+  assert.equal(await window(), 256_000)
+  const first = await collect(adapter.stream({ ...base, messages }))
+  assert.equal(runtime.status().autoPatch, false)
+  assert.equal(runtime.status().unlock.status, 'locked')
+  assert.equal(runtime.status().configuredContextWindow, 900_000)
+  assert.ok(warnings.some(message => /contextWindow 900000 capped at 256000/.test(message)))
+  assert.deepEqual(launches, [fake])
+  assert.equal(commands.scripts().length, 0)
+
+  const pending = runtime.configure({ autoPatch: true })
+  assert.equal(pending.autoPatch, true)
+  assert.equal(pending.contextWindow, 256_000, 'verification has not completed')
+  const beforeRefresh = notified
+  const [unlocked, concurrent] = await Promise.all([runtime.refreshContextUnlock(), runtime.refreshContextUnlock()])
+  assert.equal(unlocked.unlock.status, 'unlocked')
+  assert.equal(unlocked.unlock.applied, true)
+  assert.equal(concurrent.binary, unlocked.binary)
+  assert.equal(unlocked.contextWindow, 900_000)
+  assert.equal(await window(), 900_000)
+  assert.ok(notified > beforeRefresh, 'model metadata is refreshed after verification')
+  const scripts = commands.scripts()
+  assert.equal(scripts.length, 3)
+  const [probe, patch, verify] = scripts
+  assert.ok(probe.includes('--dry-run'))
+  assert.ok(patch.includes('--in-place') && patch.includes('--no-backup'))
+  assert.ok(verify.includes('--dry-run'))
+  const script = probe[probe.indexOf('--binary') - 1]
+  assert.ok(script.startsWith(dirname(here)) && existsSync(script), 'the bundled script travels with the plugin')
+  assert.ok(scripts.every(argv => argv.includes('--no-env-fix')), 'only change the context window')
+  const copy = probe[probe.indexOf('--binary') + 1]
+  assert.notEqual(copy, fake)
+  assert.equal(unlocked.binary, copy)
+  assert.ok(scripts.every(argv => argv[argv.indexOf('--binary') + 1] === copy))
+  assert.deepEqual(readFileSync(copy), readFileSync(fake), 'the fake runner leaves the private copy untouched')
+  assert.ok(commands.calls.slice(commands.calls.indexOf(verify) + 1).some(argv => argv[0] === copy && argv.includes('--version')))
+
+  messages.push(assistantFrom('a1', first), user('u2', 'now use the larger window'))
+  const second = await collect(adapter.stream({ ...base, messages }))
+  assert.deepEqual(launches, [fake, copy])
+  const settings = join(runtime.status().home, 'agy', 'settings.json')
+  assert.equal(JSON.parse(readFileSync(settings, 'utf8')).contextWindow, '', 'legacy 512K seed no longer constrains unlocked ACP')
+  assert.equal(JSON.parse(readFileSync(join(runtime.status().home, 'antigravity-cli', 'settings.json'), 'utf8')).contextWindow, '512K')
+  assert.match(prompts().at(-1).text, /<dsh_history>[\s\S]*start at 256K/)
+  assert.equal(commands.scripts().length, 3, 'starting ACP shares the verified preflight result')
+
+  assert.equal(runtime.configure({ autoPatch: false }).contextWindow, 256_000)
+  const locked = await runtime.refreshContextUnlock()
+  assert.equal(existsSync(copy), false, 'switching off removes the private executable after ACP stops')
+  assert.equal(locked.autoPatch, false)
+  assert.equal(locked.unlock.status, 'locked')
+  assert.equal(locked.unlock.applied, false)
+  assert.equal(locked.configuredContextWindow, 900_000)
+  assert.equal(await window(), 256_000)
+  messages.push(assistantFrom('a2', second), user('u3', 'back to the original'))
+  await collect(adapter.stream({ ...base, messages }))
+  assert.deepEqual(launches, [fake, copy, fake])
+  assert.equal(JSON.parse(readFileSync(settings, 'utf8')).contextWindow, '512K')
+  assert.match(prompts().at(-1).text, /<dsh_history>[\s\S]*now use the larger window/)
+  assert.equal(mcps().some(m => m.op === 'load'), false)
+  assert.equal(commands.scripts().length, 3, 'disabling unlock never invokes the script')
+})
+
+test('an already unlocked copy respects per-model limits and its saved ACP session cannot load after disabling unlock on restart', async () => {
+  const commands = fakeUnlockCommands({ alreadyUnlocked: true })
+  const first = makeRuntime({
+    config: { autoPatch: true, patchScript: '', contextWindow: 1_048_576 },
+    host: { runCommand: commands.runCommand },
+  })
+  const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'S-window-restart' }
+  const messages = [sys, user('u1', 'large window history')]
+  const chunks = await collect(first.adapter.stream({ ...base, messages }))
+  const status = first.runtime.status()
+  assert.equal(status.unlock.status, 'unlocked')
+  assert.equal(status.unlock.applied, false)
+  assert.equal(commands.scripts().length, 1)
+  assert.ok(commands.scripts()[0].includes('--dry-run'))
+  assert.notEqual(first.launches[0], fake)
+  assert.equal(first.runtime.contextWindowFor('gemini-4-argon'), 1_048_576)
+  assert.equal(first.runtime.contextWindowFor('gpt-oss-120b-medium'), 131_072)
+  first.runtime.catalog.mergeAccountInventories(
+    [[{ id: 'claude-opus-5-5', name: 'Claude Opus 5.5' }]], {}, { 'claude-opus-5-5': 1_000_000 },
+  )
+  assert.equal(first.runtime.contextWindowFor('claude-opus-5-5'), 1_000_000)
+  await first.runtime.dispose()
+  assert.equal(existsSync(first.launches[0]), false, 'disposal removes the verified copy')
+
+  const restarted = makeRuntime({
+    config: { home: first.home, autoPatch: false, patchScript: '' },
+    host: { runCommand: commands.runCommand },
+  })
+  messages.push(assistantFrom('a1', chunks), user('u2', 'after restart'))
+  await collect(restarted.adapter.stream({ ...base, messages }))
+  assert.ok(restarted.mcps().every(m => m.op !== 'load'))
+  assert.match(restarted.prompts()[0].text, /<dsh_history>[\s\S]*large window history/)
+  assert.deepEqual(restarted.launches, [fake])
+  assert.equal(commands.scripts().length, 1)
+})
+
+test('the first model lookup joins a pending unlock even when warmup is disabled', async () => {
+  const commands = fakeUnlockCommands()
+  const started = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  const { runtime, adapter } = makeRuntime({
+    config: { patchScript: '', contextWindow: 900_000 },
+    host: {
+      runCommand: async argv => {
+        if (argv.includes('--in-place')) {
+          started.resolve()
+          await resume.promise
+        }
+        return commands.runCommand(argv)
       },
     },
   })
-  await collect(unlockedRuntime.adapter.stream({
-    provider: 'antigravity',
-    model: 'gemini-4-argon',
-    sessionId: 'S-keep-unlocked',
-    messages: [sys, user('u1', 'hi')],
-  }))
-  assert.equal(unlockedRuntime.runtime.status().unlock?.status, 'unlocked')
-  assert.equal(unlockedRuntime.runtime.contextWindow(), 900_000, 'verified unlock preserves configured 900K')
-  assert.equal(unlockedRuntime.runtime.contextWindowFor('gemini-4-argon'), 900_000)
+  const ctx = new Context()
+  const saved = []
+  ctx.provide('settings', { writable: true, update: async (_ns, values) => { saved.push(values) } })
+  const remote = new AntigravityRemote(ctx, { runtime, settingsNs: 'llm-antigravity-acp' })
+  const pending = remote.configure({ autoPatch: true })
+  await started.promise
+  const model = adapter.resolveModel('antigravity', 'gemini-4-argon')
+  try {
+    const early = await pending
+    assert.equal(early.unlockChecking, true)
+    assert.equal(early.contextWindow, 256_000)
+    assert.deepEqual(saved, [{ autoPatch: true }])
+    assert.throws(() => runtime.configure({ autoPatch: false }))
+  } finally {
+    resume.resolve()
+  }
+  assert.equal((await model).context.contextWindow, 900_000)
+  assert.equal(remote.status().unlockChecking, false)
+  assert.equal(remote.status().unlock.status, 'unlocked')
+  assert.equal(commands.scripts().length, 3)
+})
+
+test('an unavailable CLI reports a completed check with a reason, and read-only settings warn on either toggle', async () => {
+  const { runtime } = makeRuntime({ config: { command: 'missing-absolute-path' } })
+  const remote = new AntigravityRemote(new Context(), { runtime, settingsNs: 'llm-antigravity-acp' })
+  const enabled = await remote.configure({ autoPatch: true })
+  assert.equal(enabled.unlockChecking, false)
+  assert.equal(enabled.unlock.status, 'unknown')
+  assert.match(enabled.unlock.detail, /absolute path/)
+  assert.equal(enabled.contextWindow, 256_000)
+  assert.ok(enabled.unlockSaveWarning)
+  assert.equal(remote.status().unlockSaveWarning, enabled.unlockSaveWarning)
+  const disabled = await remote.configure({ autoPatch: false })
+  assert.ok(disabled.unlockSaveWarning)
+  assert.equal(disabled.unlock.status, 'locked')
+})
+
+test('a failed unlock never promotes the private copy or advertises the larger window', async t => {
+  const expectedScriptCalls = { python: 1, probe: 1, apply: 2, verify: 3, version: 3, versionExit: 3 }
+  for (const [failAt, expected] of Object.entries(expectedScriptCalls)) {
+    await t.test(failAt, async () => {
+      const commands = fakeUnlockCommands({ failAt })
+      const { runtime, adapter, launches } = makeRuntime({
+        config: { autoPatch: true, patchScript: '', contextWindow: 900_000 },
+        host: { runCommand: commands.runCommand },
+      })
+      assert.equal(runtime.contextWindow(), 256_000)
+      const status = await runtime.refreshContextUnlock()
+      assert.notEqual(status.unlock.status, 'unlocked')
+      assert.equal(status.unlock.applied, false)
+      assert.equal(status.contextWindow, 256_000)
+      assert.equal(status.configuredContextWindow, 900_000)
+      const scripts = commands.scripts()
+      assert.equal(scripts.length, expected)
+      const copy = scripts[0][scripts[0].indexOf('--binary') + 1]
+      assert.equal(existsSync(copy), false, 'an unverified copy is removed immediately')
+      const chunks = await collect(adapter.stream({
+        provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'S-window-fallback',
+        messages: [sys, user('u1', 'ordinary prompt')],
+      }))
+      assert.equal(finishOf(chunks).reason.kind, 'stop')
+      assert.deepEqual(launches, [fake])
+    })
+  }
+})
+
+test('changing the unlock cannot interrupt ACP startup or a parked tool turn', async () => {
+  const checking = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  const { runtime, adapter, prompts } = makeRuntime({
+    host: {
+      runCommand: async argv => {
+        if (!argv.includes('--version')) return { code: 0, stdout: '{}', stderr: '' }
+        checking.resolve()
+        await resume.promise
+        return { code: 0, stdout: 'fake-agy 1.5.28', stderr: '' }
+      },
+    },
+  })
+  const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'S-window-busy', tools: [bash] }
+  const messages = [sys, user('u1', 'CALL bash {"command":"pwd"}')]
+  const stream = collect(adapter.stream({ ...base, messages }))
+  assert.equal(await Promise.race([checking.promise.then(() => true), stream.then(() => false)]), true)
+  try {
+    assert.throws(() => runtime.configure({ autoPatch: true }))
+    assert.equal(runtime.status().autoPatch, false)
+  } finally {
+    resume.resolve()
+  }
+  const step = await stream
+  const [call] = callsOf(step)
+  assert.equal(runtime.status().activeTurns, 1)
+  assert.throws(() => runtime.configure({ autoPatch: true }))
+  assert.equal(runtime.status().autoPatch, false)
+  messages.push(assistantFrom('a1', step), tool('t1', call.id, '/workspace'))
+  const result = await collect(adapter.stream({ ...base, messages }))
+  assert.equal(textOf(result), 'RESULT(bash)=/workspace')
+  assert.equal(prompts().length, 1)
 })
 
 test('Windows preflight locates agy.exe in LOCALAPPDATA and PATH while skipping IDE shims and WindowsApps stubs', async () => {
@@ -1635,7 +1855,6 @@ test('Windows preflight locates agy.exe in LOCALAPPDATA and PATH while skipping 
   const unlock = await checkUnlock(
     defaultWinExe,
     script,
-    true,
     async (argv) => {
       calls.push(argv)
       return { code: 0, stdout: '[=] all gates already unlocked; nothing to write\n', stderr: '' }

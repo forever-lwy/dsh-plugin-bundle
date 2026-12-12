@@ -814,11 +814,12 @@ function recordingService(windowValue = 0, decodeValue = 3, degradeValue = 'trun
   ]
   let nativeAppendSystem = false
   let nativeExcludedTools = []
+  let autoPatch = true
   const service = {
     status: async () => ({
       state: 'ready',
       version: '1.5.1',
-      contextWindow: 1_048_576,
+      contextWindow: autoPatch ? windowValue || 1_048_576 : 256000,
       configuredContextWindow: windowValue,
       defaultEffort: 'high',
       longDecodeContinuations: decodeValue,
@@ -830,13 +831,15 @@ function recordingService(windowValue = 0, decodeValue = 3, degradeValue = 'trun
       promptCloak: cloakValue,
       quotaSource: quotaSourceValue,
       quotaSwitchThreshold: quotaSwitchValue,
-      unlock: { status: 'unlocked' },
+      autoPatch,
+      unlock: { status: autoPatch ? 'unlocked' : 'locked', applied: false, detail: '' },
     }),
     quota: async () => ({ status: 'ok', updatedAt: new Date(FIXED_NOW).toISOString(), groups: [] }),
     warmup: async () => ({ state: 'ready', version: '1.5.1', contextWindow: 1_048_576 }),
     configure: async (patch) => {
       patches.push(patch)
       if ('contextWindow' in patch) windowValue = patch.contextWindow
+      if ('autoPatch' in patch) autoPatch = patch.autoPatch
       if ('longDecodeContinuations' in patch) decodeValue = patch.longDecodeContinuations
       if ('degradeAction' in patch) degradeValue = patch.degradeAction
       if ('engineMode' in patch) engineValue = patch.engineMode
@@ -910,6 +913,7 @@ test('SettingsCard renders live settings as value rows that apply the chosen opt
     '追加 DSH 系统提示词关闭',
     '排除原生工具0/4',
     '上下文窗口自动 (1M)',
+    '解锁上下文开启 · 已生效',
     '超长续写3 段',
     '降智处理128K截断重答',
     '额度查询官方 CLI',
@@ -930,10 +934,11 @@ test('SettingsCard renders live settings as value rows that apply the chosen opt
     /切换后从下一条消息起生效/,
   ])
   assert.ok(hint(rows[4]), 'the label carries the hint glyph')
-  assertOptionTooltip(rows[4], [/自动继续生成的次数/, /写满上限直接停下/, /最多续写 3 次或 8 次/])
-  assertOptionTooltip(rows[5], [/低配线路或截断上下文/, /128K截断重答/, /全量降智拦截重答/, /只在额度胶囊上标记/])
-  assertOptionTooltip(rows[6], [/选择插件读取套餐剩余额度的方式/, /官方 CLI/, /额度仍然走本机 agy；套餐档位向官方核对一次后会一直显示/, /Cloud Code 直连/, /同时显示档位和模型权限/])
-  assertOptionTooltip(rows[7], [/识别每周与 5 小时窗口额度/, /≤ 5% \/ 10% \/ 20%/, /仅耗尽时切号/])
+  assert.match(rows[4].props['aria-description'], /内置脚本.*专用副本.*原程序保持不变.*普通窗口上限/)
+  assertOptionTooltip(rows[5], [/自动继续生成的次数/, /写满上限直接停下/, /最多续写 3 次或 8 次/])
+  assertOptionTooltip(rows[6], [/低配线路或截断上下文/, /128K截断重答/, /全量降智拦截重答/, /只在额度胶囊上标记/])
+  assertOptionTooltip(rows[7], [/选择插件读取套餐剩余额度的方式/, /官方 CLI/, /额度仍然走本机 agy；套餐档位向官方核对一次后会一直显示/, /Cloud Code 直连/, /同时显示档位和模型权限/])
+  assertOptionTooltip(rows[8], [/识别每周与 5 小时窗口额度/, /≤ 5% \/ 10% \/ 20%/, /仅耗尽时切号/])
 
   // The row opens the choice list inline; the current value carries the check.
   rows[3].props.onClick()
@@ -949,12 +954,165 @@ test('SettingsCard renders live settings as value rows that apply the chosen opt
 
   // The list collapses after a choice and the next row applies its own patch.
   assert.equal(findAll(view.tree, (node) => node.props['aria-checked'] !== undefined).length, 0)
-  findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)[4].props.onClick()
+  findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)[5].props.onClick()
   await flush()
   findAll(view.tree, (node) => node.tag === 'button' && node.props['aria-checked'] !== undefined)[2].props.onClick()
   await flush()
   assert.deepEqual(JSON.parse(JSON.stringify(patches)), [{ contextWindow: 512000 }, { longDecodeContinuations: 8 }])
   view.unmount()
+})
+
+test('unlock changes only autoPatch and preserves the window preference across both modes', async () => {
+  for (const mode of ['native', 'bridge']) {
+    const { service, patches } = recordingService(900000, 3, 'truncation', mode)
+    const { registered, mount } = loadClientPlugin({ remoteService: service })
+    const slot = registered.get('settings.section')
+    const view = mount(slot.Component, slot.meta.inject())
+    await flush()
+    const click = async text => {
+      const button = findOne(view.tree, node => node.tag === 'button' && textOf(node) === text)
+      assert.ok(button && !button.props.disabled, text)
+      button.props.onClick()
+      await flush()
+    }
+    await click('解锁上下文开启 · 已生效')
+    await click('关闭')
+    assert.match(textOf(view.tree), /上下文窗口900K（实际 256K）/)
+    const menu = registered.get('conversation.input.model.parameters')
+    const menuView = mount(menu.Component, menu.meta.inject('session-context'))
+    await flush()
+    assert.equal(textOf(menuView.tree), '上下文900K（实际 256K）')
+    menuView.unmount()
+    await click('解锁上下文关闭 · 普通窗口')
+    await click('开启')
+    assert.match(textOf(view.tree), /上下文窗口900K解锁上下文开启 · 已生效/)
+    assert.deepEqual(JSON.parse(JSON.stringify(patches)), [{ autoPatch: false }, { autoPatch: true }])
+    view.unmount()
+  }
+})
+
+test('unlock reports pending checks, failures and busy rejections independently of the selected value', async () => {
+  const status = { state: 'ready', contextWindow: 256000, configuredContextWindow: 0, accounts: [] }
+  const { registered, mount } = loadClientPlugin({
+    remoteService: {
+      status: async () => status,
+      configure: async patch => {
+        if (patch.autoPatch === false) throw new Error('任务仍在运行，无法切换')
+        return { ...status, ...patch, unlock: { status: 'locked', applied: false, detail: '专用副本校验失败' } }
+      },
+      warmup: async () => ({ ...status, autoPatch: true, unlock: { status: 'unknown', applied: false, detail: '无法验证脚本结果' } }),
+    },
+  })
+  const slot = registered.get('settings.section')
+  const view = mount(slot.Component, slot.meta.inject())
+  await flush()
+  const click = async text => {
+    findOne(view.tree, node => node.tag === 'button' && textOf(node) === text).props.onClick()
+    await flush()
+  }
+  assert.match(textOf(view.tree), /上下文窗口自动 \(256K\)/)
+  await click('解锁上下文关闭 · 待检查')
+  await click('开启')
+  assert.match(textOf(view.tree), /解锁上下文开启 · 未生效专用副本校验失败/)
+  await click('解锁上下文开启 · 未生效')
+  await click('关闭')
+  assert.match(textOf(view.tree), /任务仍在运行，无法切换/)
+  assert.match(textOf(view.tree), /解锁上下文开启 · 未生效/)
+  await click('刷新')
+  assert.match(textOf(view.tree), /解锁上下文开启 · 未生效无法验证脚本结果/)
+  assert.doesNotMatch(textOf(view.tree), /专用副本校验失败|任务仍在运行/)
+  view.unmount()
+})
+
+test('unlock shows progress immediately and polls only status until the host finishes', async () => {
+  const off = { autoPatch: false, unlock: { status: 'locked' }, contextWindow: 256000 }
+  const checking = { autoPatch: true, unlockChecking: true, contextWindow: 256000 }
+  const done = { autoPatch: true, unlockChecking: false, unlock: { status: 'unlocked' }, contextWindow: 1_048_576 }
+  const save = Promise.withResolvers()
+  const poll = Promise.withResolvers()
+  let current = off
+  let reads = 0
+  let warmups = 0
+  let saves = 0
+  const { registered, mount, intervals } = loadClientPlugin({
+    remoteService: {
+      status: async () => { reads++; return current },
+      warmup: async () => { warmups++; return current },
+      configure: async ({ autoPatch }) => {
+        saves++
+        return autoPatch ? save.promise : { ...off, unlockSaveWarning: '只读配置，关闭状态未保存' }
+      },
+    },
+  })
+  const slot = registered.get('settings.section')
+  const view = mount(slot.Component, slot.meta.inject())
+  const button = text => findOne(view.tree, node => node.tag === 'button' && textOf(node) === text)
+  await flush()
+  button('解锁上下文关闭 · 普通窗口').props.onClick()
+  button('开启').props.onClick()
+  assert.equal(button('解锁上下文开启 · 正在检查…').props.disabled, true)
+  assert.equal(intervals.size, 0, 'wait for configure before polling')
+  save.resolve(checking)
+  await flush()
+  assert.equal(intervals.size, 1)
+  assert.equal(button('解锁上下文开启 · 正在检查…').props.disabled, true)
+  const timer = [...intervals][0]
+  const initialReads = reads
+  current = poll.promise
+  const first = timer.fn()
+  await timer.fn()
+  assert.equal(reads, initialReads + 1, 'a slow status read cannot overlap the next one')
+  poll.resolve(checking)
+  await first
+  assert.equal(intervals.size, 1)
+  current = { ...done, unlockSaveWarning: '只读配置，开启状态未保存' }
+  await timer.fn()
+  assert.equal(intervals.size, 0)
+  assert.equal(reads, initialReads + 2)
+  assert.equal(warmups, 0)
+  assert.equal(saves, 1)
+  assert.match(textOf(view.tree), /上下文窗口自动 \(1M\)解锁上下文开启 · 已生效只读配置，开启状态未保存/)
+  assert.equal(button('解锁上下文开启 · 已生效').props.disabled, false)
+  button('解锁上下文开启 · 已生效').props.onClick()
+  button('关闭').props.onClick()
+  await flush()
+  assert.match(textOf(view.tree), /解锁上下文关闭 · 普通窗口只读配置，关闭状态未保存/)
+  assert.equal(intervals.size, 0)
+  view.unmount()
+})
+
+test('unlock status polling stops on repeated errors and ignores a late response after unmount', async () => {
+  const checking = { autoPatch: true, unlockChecking: true, contextWindow: 256000 }
+  let current = checking
+  const { registered, mount, intervals } = loadClientPlugin({
+    remoteService: {
+      status: async () => {
+        if (current instanceof Error) throw current
+        return current
+      },
+    },
+  })
+  const slot = registered.get('settings.section')
+  const view = mount(slot.Component, slot.meta.inject())
+  await flush()
+  assert.equal(intervals.size, 1)
+  current = new Error('offline')
+  const timer = [...intervals][0]
+  for (let i = 0; i < 3; i++) await timer.fn()
+  assert.equal(intervals.size, 0)
+  assert.match(textOf(view.tree), /无法读取解锁状态，请点击刷新重试/)
+  current = checking
+  findOne(view.tree, node => node.tag === 'button' && textOf(node) === '刷新').props.onClick()
+  await flush()
+  assert.equal(intervals.size, 1)
+  const poll = Promise.withResolvers()
+  current = poll.promise
+  const pending = [...intervals][0].fn()
+  view.unmount()
+  assert.equal(intervals.size, 0)
+  poll.resolve({ autoPatch: true, unlockChecking: false, unlock: { status: 'unlocked' } })
+  await pending
+  assert.equal(view.tree, null)
 })
 
 test('native tools start enabled when exclusions are missing and respect saved exclusions without rewriting them', async () => {
@@ -1191,7 +1349,7 @@ test('SettingsCard keeps its choice rows mutually exclusive', async () => {
   const expandedRows = () => findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)
   const choices = () => findAll(view.tree, (node) => node.tag === 'button' && node.props['aria-checked'] !== undefined)
 
-  assert.equal(expandedRows().length, 7)
+  assert.equal(expandedRows().length, 8)
   assertOptionTooltip(expandedRows()[1], [/隐藏提示词里的 DSH 文本特征/, /改写特征句并打散英文长词/, /提示词原样发送，最省 Token/, /切换后从下一条消息起生效/])
 
   // Open "智能体模式" with Antigravity first.
@@ -1215,33 +1373,41 @@ test('SettingsCard keeps its choice rows mutually exclusive', async () => {
   assert.equal(expandedRows()[2].props['aria-expanded'], true)
   assert.equal(choices().length, 4)
 
-  // Click "超长续写" -> the window panel folds away, only the 3 decodes show.
+  // Unlock is a separate setting, even when bridge is active.
   expandedRows()[3].props.onClick()
   await flush()
   assert.equal(expandedRows()[2].props['aria-expanded'], false)
   assert.equal(expandedRows()[3].props['aria-expanded'], true)
-  assert.equal(choices().length, 3)
-  assert.deepEqual(choices().map(textOf), ['关闭', '3 段', '8 段'])
+  assert.equal(textOf(expandedRows()[3]), '解锁上下文开启 · 已生效')
+  assert.deepEqual(choices().map(textOf), ['开启', '关闭'])
 
-  // Click "降智处理" -> the decode panel folds away, only the 3 levels show.
+  // Click "超长续写" -> the unlock panel folds away, only the 3 decodes show.
   expandedRows()[4].props.onClick()
   await flush()
   assert.equal(expandedRows()[3].props['aria-expanded'], false)
   assert.equal(expandedRows()[4].props['aria-expanded'], true)
-  assert.deepEqual(choices().map(textOf), ['128K截断重答', '全量降智拦截重答', '仅监测提示'])
+  assert.equal(choices().length, 3)
+  assert.deepEqual(choices().map(textOf), ['关闭', '3 段', '8 段'])
 
-  // Click "额度查询" -> the degrade panel folds away, only the 2 quota source choices show.
+  // Click "降智处理" -> the decode panel folds away, only the 3 levels show.
   expandedRows()[5].props.onClick()
   await flush()
   assert.equal(expandedRows()[4].props['aria-expanded'], false)
   assert.equal(expandedRows()[5].props['aria-expanded'], true)
-  assert.deepEqual(choices().map(textOf), ['官方 CLI', 'Cloud Code 直连'])
+  assert.deepEqual(choices().map(textOf), ['128K截断重答', '全量降智拦截重答', '仅监测提示'])
 
-  // Click "额度切号" -> the quota source panel folds away, all 4 rotation threshold choices show.
+  // Click "额度查询" -> the degrade panel folds away, only the 2 quota source choices show.
   expandedRows()[6].props.onClick()
   await flush()
   assert.equal(expandedRows()[5].props['aria-expanded'], false)
   assert.equal(expandedRows()[6].props['aria-expanded'], true)
+  assert.deepEqual(choices().map(textOf), ['官方 CLI', 'Cloud Code 直连'])
+
+  // Click "额度切号" -> the quota source panel folds away, all 4 rotation threshold choices show.
+  expandedRows()[7].props.onClick()
+  await flush()
+  assert.equal(expandedRows()[6].props['aria-expanded'], false)
+  assert.equal(expandedRows()[7].props['aria-expanded'], true)
   assert.deepEqual(choices().map(textOf), ['≤ 5% 自动切号', '≤ 10% 自动切号', '≤ 20% 自动切号', '仅耗尽时切号'])
 
   view.unmount()
@@ -1260,7 +1426,7 @@ test('SettingsCard switches the degraded-route level, engine mode, prompt cloaki
   const degradeRow = () => choiceRows().at(-3)
   const quotaSourceRow = () => choiceRows().at(-2)
   const quotaSwitchRow = () => choiceRows().at(-1)
-  assert.equal(choiceRows().length, 8, 'native mode exposes prompt append and tool exclusions')
+  assert.equal(choiceRows().length, 9, 'native mode exposes prompt append and tool exclusions')
   assert.equal(textOf(choiceRows()[1]), 'Append DSH system promptOff')
   assert.equal(textOf(choiceRows()[2]), 'Exclude native tools0/4')
   assert.equal(choiceRows().some((node) => textOf(node).startsWith('Default effort')), false)
@@ -1277,7 +1443,9 @@ test('SettingsCard switches the degraded-route level, engine mode, prompt cloaki
     /Uses the DSH system prompt/,
     /Takes effect from the next message/,
   ])
-  assertOptionTooltip(choiceRows()[4], [/auto-continues when cut off/, /Stops immediately at the output limit/, /up to 3 or 8 times/])
+  assert.equal(textOf(choiceRows()[4]), 'Unlock contextOn · Active')
+  assert.match(choiceRows()[4].props['aria-description'], /bundled script.*dedicated copy.*original untouched/)
+  assertOptionTooltip(choiceRows()[5], [/auto-continues when cut off/, /Stops immediately at the output limit/, /up to 3 or 8 times/])
   assertOptionTooltip(degradeRow(), [/suspected downgraded routes/, /128K truncation/, /Any flag/, /Observe only/])
   assertOptionTooltip(quotaSourceRow(), [/reads remaining plan quota/, /Quota stays on local agy/, /including model entitlements/])
   assertOptionTooltip(quotaSwitchRow(), [/Monitors both weekly and 5-hour quota windows/, /≤ 5% \/ 10% \/ 20%/, /Exhausted only/])
@@ -1324,7 +1492,8 @@ test('SettingsCard switches the degraded-route level, engine mode, prompt cloaki
   await flush()
   assert.deepEqual(JSON.parse(JSON.stringify(patches)), [{ degradeAction: 'observe' }, { quotaSource: 'cloudcode' }, { quotaSwitchThreshold: 20 }, { engineMode: 'bridge' }])
   assert.equal(textOf(engineRow()), 'Agent modeDSH (bridge)')
-  assert.equal(choiceRows().length, 7)
+  assert.equal(choiceRows().length, 8)
+  assert.equal(textOf(choiceRows()[3]), 'Unlock contextOn · Active')
   assert.doesNotMatch(textOf(view.tree), /Append DSH system prompt|Exclude native tools/)
   assert.equal(textOf(cloakRow()), 'Prompt cloakingOn')
   assertOptionTooltip(cloakRow(), [/Hides DSH wording in prompts/, /splits long English words/, /verbatim with no extra token cost/])
@@ -1344,7 +1513,7 @@ test('SettingsCard switches the degraded-route level, engine mode, prompt cloaki
   await flush()
   findAll(view.tree, (node) => node.tag === 'button' && node.props['aria-checked'] !== undefined)[0].props.onClick()
   await flush()
-  assert.equal(choiceRows().length, 8)
+  assert.equal(choiceRows().length, 9)
   assert.equal(choiceRows().some((node) => textOf(node).startsWith('Prompt cloaking')), false)
 
   // Switching back to DSH (bridge) restores the Prompt cloaking row with its remembered Off state.
@@ -1352,7 +1521,7 @@ test('SettingsCard switches the degraded-route level, engine mode, prompt cloaki
   await flush()
   findAll(view.tree, (node) => node.tag === 'button' && node.props['aria-checked'] !== undefined)[1].props.onClick()
   await flush()
-  assert.equal(choiceRows().length, 7)
+  assert.equal(choiceRows().length, 8)
   assert.equal(textOf(cloakRow()), 'Prompt cloakingOff')
   view.unmount()
 })
@@ -1385,11 +1554,12 @@ test('SettingsCard paints status with interactive choice rows while quota is sti
   // The status half is already on screen ...
   assert.match(textOf(view.tree), /已连接/)
   const rows = findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)
-  assert.equal(rows.length, 7, 'missing tool catalog hides only the native tool picker')
+  assert.equal(rows.length, 8, 'missing tool catalog hides only the native tool picker')
   assert.deepEqual(rows.map(textOf), [
     '智能体模式Antigravity (native)',
     '追加 DSH 系统提示词关闭',
     '上下文窗口自动 (1M)',
+    '解锁上下文关闭 · 已解锁',
     '超长续写3 段',
     '降智处理128K截断重答',
     '额度查询官方 CLI',
