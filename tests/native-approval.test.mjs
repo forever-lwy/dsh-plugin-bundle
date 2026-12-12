@@ -180,3 +180,50 @@ test('workspace auto-approval uses the live session policy and ACP cwd and respe
   delete services.approval
   assert.equal(await write(root), false)
 })
+
+test('Native review metadata belongs to one live question and only the display copy carries the handoff', async () => {
+  const { nativeApprovals } = await import('../lib/native-approval.js')
+  const agent = { session: {} }
+  const signal = new AbortController().signal
+  const tasks = []
+  const services = {
+    agents: { get: () => agent },
+    sandboxPolicy: { resolve: () => ({ mode: 'workspace-write', workspaceRoot: '/workspace' }) },
+    approval: { request(request) {
+      const waiter = Promise.withResolvers()
+      tasks.push({ ...waiter, request })
+      return waiter.promise
+    } },
+  }
+  const ctx = { get: key => services[key] }
+  const details = JSON.stringify({ rawInput: { CommandLine: 'ls', toolSummary: 'untrusted title' } })
+  const ask = () => approveNativeTool(ctx, 'one', 'run_command', details, signal, '/workspace/src')
+  const first = ask()
+  const second = ask()
+  const [a, b] = tasks
+  const req = a.request
+  const metadata = nativeApprovals.get(req)
+  assert.ok(Object.isFrozen(metadata))
+  assert.equal(metadata.toolName, 'run_command')
+  assert.equal(metadata.cwd, '/workspace/src')
+  assert.equal(metadata.workspaceRoot, '/workspace')
+  assert.equal(metadata.details, details)
+  assert.equal(nativeApprovals.get({ ...req }), undefined)
+  assert.deepEqual(Reflect.ownKeys(req).sort(), ['agent', 'displayReason', 'reason', 'signal', 'toolName'])
+  const audit = req.reason
+  assert.ok(audit.endsWith(details))
+  assert.match(audit, /例行单次审批.*无需先在沙箱内尝试/)
+  assert.match(audit, /DSH 工具沙箱不约束/)
+  metadata.showReview({ zh: '模型拒绝', en: 'Review denied' })
+  assert.equal(req.reason, audit)
+  assert.ok(req.displayReason.zh.startsWith('模型拒绝') && req.displayReason.zh.endsWith(details))
+  assert.ok(req.displayReason.en.startsWith('Review denied') && req.displayReason.en.endsWith(details))
+  assert.equal(b.request.displayReason.zh, audit)
+  a.resolve('allowed-once')
+  assert.equal(await first, true)
+  assert.equal(nativeApprovals.get(req), undefined)
+  assert.ok(nativeApprovals.get(b.request))
+  b.reject(Error('review cancelled'))
+  assert.equal(await second, false)
+  assert.equal(nativeApprovals.get(b.request), undefined)
+})
