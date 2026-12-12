@@ -1070,6 +1070,54 @@ test('native exclusion settings replace overlapping tools, retain DSH search, an
   assert.ok(prompts()[3].tools.includes('read') && prompts()[3].tools.includes('bash'))
 })
 
+test('legacy resource exclusions do not invalidate saved settings or reset other exclusions', () => {
+  const retired = ['list_resources', 'read_resource']
+  const saved = Config({ nativeExcludedTools: [...retired, 'search_web', 'run_command'] })
+  const { runtime } = makeRuntime({ config: { nativeExcludedTools: saved.nativeExcludedTools } })
+  assert.deepEqual(runtime.status().nativeExcludedTools, ['search_web', 'run_command'])
+  assert.ok(runtime.status().nativeToolOptions.every(tool => !retired.includes(tool.name)))
+  const all = Config({ nativeExcludedTools: [...NATIVE_TOOL_NAMES, ...retired] })
+  const disabled = makeRuntime({ config: { nativeExcludedTools: all.nativeExcludedTools } })
+  assert.deepEqual(disabled.runtime.status().nativeExcludedTools, NATIVE_TOOL_NAMES)
+  assert.throws(() => runtime.configure({ nativeExcludedTools: ['list_resource'] }), /nativeExcludedTools/)
+})
+
+test('native upgrade rewrites stale agent tools and hooks, replays history and routes MCP resources through DSH', async () => {
+  const names = ['list_mcp_resources', 'read_mcp_resource']
+  const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'resources', tools: names.map(name => schema(name)) }
+  const input = user('u1', 'Previous work')
+  const first = makeRuntime()
+  const previous = await collect(first.adapter.stream({ ...base, messages: [input] }))
+  await first.runtime.dispose()
+
+  // Recreate the 0.8.0 allowlist and persisted binding in the same account home.
+  const plugin = join(first.home, 'config', 'plugins', 'dsh-native')
+  const agent = join(plugin, 'agents', 'dsh-native.md')
+  const hooks = join(plugin, 'hooks.json')
+  const stale = NATIVE_TOOL_NAMES.flatMap(name => name === 'generate_image' ? ['list_resources', 'read_resource', name] : [name])
+  writeFileSync(agent, readFileSync(agent, 'utf8').replace(/^tools: .*$/m, 'tools: ' + JSON.stringify(stale)))
+  writeFileSync(hooks, readFileSync(hooks, 'utf8').replaceAll('generate_image', 'list_resources|read_resource|generate_image'))
+  const file = join(first.home, 'session-index.json')
+  const index = JSON.parse(readFileSync(file, 'utf8'))
+  index.resources.nativeAgent = ['dsh-native', 'review-v1', ...stale].join(':')
+  index.resources.advertisedTools = []
+  writeFileSync(file, JSON.stringify(index))
+
+  const next = makeRuntime({ config: { home: first.home } })
+  const messages = [input, assistantFrom('a1', previous), user('u2', 'PCALL list_mcp_resources {} ;; read_mcp_resource {"uri":"demo://readme"}')]
+  const step = await collect(next.adapter.stream({ ...base, messages }))
+  for (const path of [agent, hooks]) assert.doesNotMatch(readFileSync(path, 'utf8'), /list_resources|read_resource/)
+  assert.equal(next.mcps()[0].op, 'new')
+  assert.match(next.prompts()[0].text, /<dsh_history>[\s\S]*Previous work/)
+  assert.ok(names.every(name => next.prompts()[0].tools.includes(name)))
+  const calls = callsOf(step)
+  assert.deepEqual(calls.map(call => call.name).sort(), names)
+  messages.push(assistantFrom('a2', step), ...calls.map(call => toolMsg('t-' + call.id, call.id, 'ok')))
+  const done = await collect(next.adapter.stream({ ...base, messages }))
+  for (const name of names) assert.ok(textOf(done).includes(`RESULT(${name})=ok`))
+  assert.equal(next.prompts().length, 1)
+})
+
 test('switching native tools invalidates persisted ACP tools and restores the DSH equivalents on disk resume', async () => {
   const first = makeRuntime()
   const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'resume-tools', tools: [schema('read'), schema('edit')] }

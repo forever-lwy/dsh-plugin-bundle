@@ -225,7 +225,7 @@ export function answerPermission(
         return deny('native tool arguments changed')
       }
       const args = isEmptyInput(rawInput) ? reported.rawInput ?? rawInput : rawInput
-      if (!args || typeof args !== 'object' || Array.isArray(args) || (isEmptyInput(args) && name !== 'list_resources')) {
+      if (!args || typeof args !== 'object' || Array.isArray(args) || isEmptyInput(args)) {
         return deny('missing native tool arguments')
       }
       const allow = pick('allow_once')
