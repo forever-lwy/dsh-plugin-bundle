@@ -98,3 +98,47 @@ test('links, missing link targets and devices are not auto-approved', { skip: pr
     assert.equal(check('read_file', { Path }), false, Path)
   }
 })
+
+test('installed package documentation can be read even when DSH installs it as 0600', t => {
+  const { outside, check } = fixture(t)
+  const old = process.env.DSH_HOME
+  const home = join(outside, '.dsh')
+  process.env.DSH_HOME = home
+  t.after(() => { if (old === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = old })
+  const modules = join(home, 'profiles', 'web', 'node_modules')
+  function file(path, content = 'fixture') {
+    mkdirSync(join(path, '..'), { recursive: true })
+    writeFileSync(path, content, { mode: 0o600 })
+    return path
+  }
+  for (const name of ['@example/dsh-config-example', 'dsh-example']) {
+    const pkg = join(modules, name)
+    file(join(pkg, 'package.json'), JSON.stringify({ name }))
+    for (const doc of ['README.md', 'README.zh-CN.md', 'LICENSE', 'CHANGELOG.md']) {
+      const path = file(join(pkg, doc))
+      assert.equal(check('read_file', { Path: path, StartLine: 1, EndLine: 20, toolSummary: 'documentation' }, [{ path }]), true)
+      assert.equal(check('read_file', { Path: path }, [{ path: join(pkg, '.env') }]), false)
+      assert.equal(check('write_file', { Path: path }), false)
+      assert.equal(check('edit_file', { Path: path }), false)
+    }
+    assert.equal(check('list_dir', { Path: pkg }), false)
+    for (const doc of ['.env', 'config.json', 'notes.md', 'README.key.md', 'README.md.bak', 'private/README.md']) {
+      assert.equal(check('read_file', { Path: file(join(pkg, doc)) }), false, doc)
+    }
+  }
+  for (const path of [
+    join(modules, 'not-a-package', 'README.md'), join(home, 'profiles', 'web', 'cordis.patch.yml'),
+    join(home, 'sessions', 'README.md'), join(home, 'storages', 'dsh-memory', 'README.md'),
+    join(outside, 'another-home', 'profiles', 'web', 'node_modules', 'dsh-example', 'README.md'),
+  ]) {
+    assert.equal(check('read_file', { Path: file(path), toolSummary: 'Read public README' }), false)
+  }
+  if (process.platform !== 'win32') {
+    const secret = file(join(home, 'private.txt'))
+    const linked = join(modules, 'dsh-example', 'README.en.md')
+    const hard = join(modules, 'dsh-example', 'README.fr.md')
+    symlinkSync(secret, linked)
+    linkSync(secret, hard)
+    for (const Path of [linked, hard]) assert.equal(check('read_file', { Path }), false)
+  }
+})

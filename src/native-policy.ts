@@ -1,5 +1,6 @@
 import { lstatSync, realpathSync } from 'node:fs'
-import { dirname, isAbsolute, parse, relative, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
+import { resolveDshHome } from './preflight.ts'
 
 const FILES = new Set(['read_file', 'write_file', 'edit_file'])
 const DIRECTORIES = new Set(['list_dir', 'find_by_name', 'grep_search'])
@@ -25,6 +26,8 @@ function field(key: string): string {
 }
 
 function safeValue(name: string, key: string, value: unknown): boolean {
+  // A presentation label can accompany ACP input. Never use it as a target.
+  if (key === 'toolsummary') return typeof value === 'string'
   if ((name === 'find_by_name' && key === 'pattern')
     || ['includes', 'excludes', 'include', 'exclude', 'includepattern', 'excludepattern', 'extensions'].includes(key)) {
     return (Array.isArray(value) ? value : [value]).every(v =>
@@ -87,6 +90,26 @@ function ordinaryExternalFile(path: string): boolean {
   return /(?:\/(?:readme|license|notice|makefile)|\.(?:md|txt|rst|html?|css|[cm]?[jt]sx?|py|go|rs|c|cc|cpp|h|hpp|java|sh|json|toml|ya?ml|xml))$/.test(normalized)
 }
 
+// DSH installs even published README files as 0600. Recognize only package
+// root documentation under the actual DSH home, including scoped packages.
+// No exception for arbitrary Markdown, settings, storage, or session data.
+function externalReadAllowed(target: string): boolean {
+  const home = absolutePath(resolveDshHome())
+  if (home) {
+    const rel = relative(home, target)
+    if (!isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep)) {
+      const parts = rel.split(sep)
+      const [profiles, profile, modules, ...pkg] = parts
+      const file = pkg.pop()
+      if (profiles !== 'profiles' || !profile || profile.startsWith('.') || modules !== 'node_modules'
+        || !file || !/^(?:readme|license|changelog|notice)(?:\.[a-z]{2}(?:[-_][a-z]{2,4}){0,2})?(?:\.(?:md|txt|rst))?$/i.test(file)
+        || !/^(?:@[\w~-][\w.~-]*\/)?[\w~-][\w.~-]*$/.test(pkg.join('/'))) return false
+      return inspect(target) === 'file' && lstatSync(join(dirname(target), 'package.json')).isFile()
+    }
+  }
+  return ordinaryExternalFile(target) && inspect(target, true) === 'file'
+}
+
 /** False leaves the request on the normal DSH approval path. */
 export function canAutoApproveNativeTool(
   policy: { mode?: string; workspaceRoot?: string } | undefined, name: string, details: string, cwd?: string,
@@ -114,7 +137,7 @@ export function canAutoApproveNativeTool(
       || request.locations.some(loc => !record(loc) || absolutePath(loc.path, base) !== target))) return false
     const rel = relative(root, target)
     if (isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep)) {
-      return name === 'read_file' && ordinaryExternalFile(target) && inspect(target, true) === 'file'
+      return name === 'read_file' && externalReadAllowed(target)
     }
     const type = inspect(target)
     if (FILES.has(name)) return type === 'file' || type === 'missing'

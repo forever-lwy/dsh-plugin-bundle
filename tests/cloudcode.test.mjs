@@ -508,8 +508,13 @@ test('AcpProcess.stop() awaits child exit and apply() withdraws adapter and remo
   const order = []
   const disposers = []
   let streamHook
+  let approvals
   const ctx = {
     fiber: {},
+    provide(name, service) {
+      assert.equal(name, 'antigravityNativeApprovals')
+      approvals = service
+    },
     on(event, listener) {
       assert.equal(event, 'llm/stream')
       streamHook = listener
@@ -566,6 +571,7 @@ test('AcpProcess.stop() awaits child exit and apply() withdraws adapter and remo
     accounts: [],
     configVersion: 2,
   })
+  assert.equal(typeof approvals.get, 'function')
   const request = markAgentLoopRequest(Object.freeze({ provider: 'other', sessionId: 'unrelated', messages: [] }))
   const upstream = []
   assert.equal(streamHook(request, () => upstream), upstream)

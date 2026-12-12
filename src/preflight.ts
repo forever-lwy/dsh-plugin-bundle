@@ -184,7 +184,7 @@ export function assertSupportedAgyVersion(version: string, binary: string): void
   }
 }
 
-function resolveDshHome(env: Readonly<NodeJS.ProcessEnv> = process.env): string {
+export function resolveDshHome(env: Readonly<NodeJS.ProcessEnv> = process.env): string {
   return env.DSH_HOME && env.DSH_HOME.length > 0 ? env.DSH_HOME : join(homedir(), '.dsh')
 }
 

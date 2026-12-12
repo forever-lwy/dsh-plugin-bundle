@@ -20,6 +20,7 @@ import { FALLBACK_MODELS } from './catalog.ts'
 import { Config, current, type AccountProfile } from './config.ts'
 import type { ImageResolver } from './history.ts'
 import { CONFIG_VERSION, migrateConfig, normalizeAccounts, storedEqual, type MigrationResult } from './migrate.ts'
+import { nativeApprovals, requestNativeApproval, type NativeRequest } from './native-approval.ts'
 import { canAutoApproveNativeTool } from './native-policy.ts'
 import { nativeTraceMessage, type NativeTraceRecord } from './native-trace.ts'
 import { legacyDefaultHome, migrateLegacyHome, reapOrphanAntigravityProcesses, type CommandRunner } from './preflight.ts'
@@ -173,7 +174,7 @@ export async function approveNativeTool(
     const approval = ctx.get('approval') as {
       config?: { policy?: string }
       overrideOf?(session: NativeSession): string | undefined
-      request(input: { agent: object; toolName: string; reason: string; signal: AbortSignal }): Promise<string>
+      request(input: NativeRequest): Promise<string>
     } | undefined
     const agent = agents?.get(sessionId)
     if (!agent || typeof approval?.request !== 'function') return false
@@ -185,12 +186,7 @@ export async function approveNativeTool(
       && canAutoApproveNativeTool(policy, toolName, details, cwd)) {
       return !signal.aborted && agents?.get(sessionId) === agent
     }
-    const outcome = await approval.request({
-      agent, toolName, signal,
-      reason: `Antigravity 原生工具 ${toolName} 将由 agy 直接执行，未经 DSH 沙箱限制。`
-        + (policy ? `会话策略 ${policy.mode}，工作区 ${JSON.stringify(policy.workspaceRoot)}。` : '')
-        + (cwd ? `执行目录 ${JSON.stringify(cwd)}。` : '') + `调用参数 ${details}`,
-    })
+    const outcome = await requestNativeApproval(approval, agent, toolName, details, signal, policy, cwd)
     return outcome === 'allowed-once' && !signal.aborted && agents?.get(sessionId) === agent
   } catch {
     // The turn may already have closed, or the approval service may have unloaded.
@@ -309,6 +305,7 @@ export function apply(ctx: Context, config: Config): void {
     }
   }
 
+  ctx.provide('antigravityNativeApprovals', nativeApprovals)
   const recorder = nativeSessionRecorder(ctx, config.provider)
   const runtime = new AntigravityRuntime({
     config: runtimeConfig,
