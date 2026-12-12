@@ -17,6 +17,7 @@ import type { AcpPromptResult, AcpSessionUpdate } from './acp-process.ts'
 import type { BridgeTool, BridgeToolResult } from './mcp-bridge.ts'
 import { AGENT_TOOL_PREFIX, CALL_TOOL_NAME } from './history.ts'
 import { labeled } from './labels.ts'
+import type { NativeDenialKind } from './native-approval.ts'
 import { NativeTrace, nativeText, type NativeApproval, type NativeTraceRecord } from './native-trace.ts'
 import type { StepUsageBatch, StepUsageSample } from './usage-db.ts'
 import { AsyncQueue, deferred, type Deferred } from './util.ts'
@@ -260,6 +261,7 @@ export interface ParkedCall {
 export interface NativePermissionDenial {
   readonly tool: string
   readonly reason: string
+  readonly review?: NativeDenialKind
 }
 
 /** One MCP tool permission refusal observed during an ACP turn. */

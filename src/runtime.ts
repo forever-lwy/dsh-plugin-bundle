@@ -36,6 +36,7 @@ import {
 } from './history.ts'
 import { labeled } from './labels.ts'
 import { JsonRpcClosedError, JsonRpcRemoteError } from './jsonrpc.ts'
+import type { ReportNativeDenial } from './native-approval.ts'
 import { isNativeTrace, type NativeTraceRecord } from './native-trace.ts'
 import { NATIVE_TOOL_NAMES, NATIVE_TOOL_OPTIONS, parseNativeExclusions, selectDshTools } from './native-tools.ts'
 import { McpBridge, type BridgeCallRequest, type BridgeContent, type BridgeTool, type BridgeToolResult } from './mcp-bridge.ts'
@@ -118,7 +119,7 @@ const REROLL_CONTINUATION_PROMPT = '[HARNESS_NOTICE] Your previous attempt was d
 export interface RuntimeHost {
   config: Config
   spawnAcp: AcpSpawner
-  approveNative?(sessionId: string, name: string, details: string, signal: AbortSignal, cwd?: string): Promise<boolean>
+  approveNative?(sessionId: string, name: string, details: string, signal: AbortSignal, cwd?: string, onDenied?: ReportNativeDenial): Promise<boolean>
   recordNativeTrace?(sessionId: string, signal: AbortSignal | undefined, record: NativeTraceRecord): boolean
   runCommand: CommandRunner
   readImage: ImageResolver
@@ -2855,17 +2856,22 @@ export class AntigravityRuntime implements AccountAdmin {
     const turn = conv.turn
     return decidePermission(permissionState(conv), request, {
       nativeTools: conv.nativeTools ?? [],
-      approveNative: async (name, details) => {
+      approveNative: async (name, details, onDenied) => {
         if (!turn || !conv.dshSessionId || !this.host.approveNative || !conv.opening) return false
         if (!conv.reviewController || conv.reviewController.signal.aborted) conv.reviewController = new AbortController()
         const lifetime = conv.reviewController.signal
         const signal = conv.requestSignal ? AbortSignal.any([lifetime, conv.requestSignal]) : lifetime
-        const approved = await this.host.approveNative(conv.dshSessionId, name, details, signal, conv.sessionCwd)
-        return approved && !signal.aborted && conv.turn === turn && !turn.finished && conv.sessionId === request.sessionId
+        const live = () => !signal.aborted && conv.turn === turn && !turn.finished && conv.sessionId === request.sessionId
+        const approved = await this.host.approveNative(conv.dshSessionId, name, details, signal, conv.sessionCwd, kind => {
+          if (live()) onDenied(kind)
+        })
+        return approved === true && live()
       },
       hasHandshake: tenantKey => this.bridge.hasHandshake(tenantKey),
       warn: message => this.host.log.warn(message),
-      onNativeBuiltinRejected: denial => conv.turn?.noteNativeDenial(denial),
+      onNativeBuiltinRejected: denial => {
+        if (turn && conv.turn === turn && !turn.finished && conv.sessionId === request.sessionId) turn.noteNativeDenial(denial)
+      },
       onNativeDecision: (id, name, outcome, details) => {
         if (turn && conv.turn === turn && conv.sessionId === request.sessionId && !turn.finished) {
           turn.noteNativeApproval(id, name, outcome, details)
@@ -3887,6 +3893,14 @@ function canonicalizeExistingDir(dir: string | undefined): string | undefined {
 }
 
 function formatPermissionDenialContinuation(denials: readonly NativePermissionDenial[]): string {
+  // ACP's reject_once carries no explanation. Only a unanimous rework
+  // decision permits seeking a different, safer way to achieve the goal.
+  if (denials.some(d => d.review)) {
+    if (denials.every(d => d.review === 'rework')) {
+      return '[HARNESS_TOOL_NOTICE] DSH rejected the proposed action. Pursue the user’s goal only with a materially safer alternative that avoids the sensitive access or side effect. Do not retry the same operation, switch tools to bypass the denial, or assume approval. If no safe alternative exists, explain the limitation.'
+    }
+    return '[HARNESS_TOOL_NOTICE] DSH blocked the proposed action. Do not retry it, bypass the denial with another tool, or seek approval for it again. Explain the refusal or continue with independent work.'
+  }
   const tools = denials.map(d => d.tool).join(', ')
   if (denials.some(d => d.reason !== 'Use the available DSH tools for this operation.')) {
     return `[HARNESS_TOOL_NOTICE] Native action refused: ${tools}. Do not retry the denied operation with a different tool. Explain the refusal or continue with independent work.`

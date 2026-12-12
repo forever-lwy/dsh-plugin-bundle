@@ -20,7 +20,7 @@ import { FALLBACK_MODELS } from './catalog.ts'
 import { Config, current, type AccountProfile } from './config.ts'
 import type { ImageResolver } from './history.ts'
 import { CONFIG_VERSION, migrateConfig, normalizeAccounts, storedEqual, type MigrationResult } from './migrate.ts'
-import { nativeApprovals, requestNativeApproval, type NativeRequest } from './native-approval.ts'
+import { nativeApprovals, requestNativeApproval, type NativeRequest, type ReportNativeDenial } from './native-approval.ts'
 import { canAutoApproveNativeTool } from './native-policy.ts'
 import { nativeTraceMessage, type NativeTraceRecord } from './native-trace.ts'
 import { legacyDefaultHome, migrateLegacyHome, reapOrphanAntigravityProcesses, type CommandRunner } from './preflight.ts'
@@ -167,6 +167,7 @@ export function nativeSessionRecorder(ctx: Context, provider: string) {
 /** Only unambiguous workspace operations can skip the regular DSH approval chain. */
 export async function approveNativeTool(
   ctx: Context, sessionId: string, toolName: string, details: string, signal: AbortSignal, cwd?: string,
+  onDenied?: ReportNativeDenial,
 ): Promise<boolean> {
   if (!sessionId || !toolName || !details.trim() || signal.aborted) return false
   try {
@@ -186,7 +187,9 @@ export async function approveNativeTool(
       && canAutoApproveNativeTool(policy, toolName, details, cwd)) {
       return !signal.aborted && agents?.get(sessionId) === agent
     }
-    const outcome = await requestNativeApproval(approval, agent, toolName, details, signal, policy, cwd)
+    const outcome = await requestNativeApproval(approval, agent, toolName, details, signal, policy, cwd, kind => {
+      if (agents?.get(sessionId) === agent) onDenied?.(kind)
+    })
     return outcome === 'allowed-once' && !signal.aborted && agents?.get(sessionId) === agent
   } catch {
     // The turn may already have closed, or the approval service may have unloaded.

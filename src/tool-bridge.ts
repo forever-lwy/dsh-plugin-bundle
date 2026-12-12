@@ -15,6 +15,7 @@ import type { EngineMode } from './config.ts'
 import { AWAIT_TOOL_NAME, CALL_TOOL_NAME, type McpPermissionDenial, type NativePermissionDenial } from './conversation.ts'
 import { AGENT_TOOL_PREFIX, cloakProse, MCP_SERVER_NAME } from './history.ts'
 import type { BridgeContent, BridgeTool } from './mcp-bridge.ts'
+import type { NativeDenialKind, ReportNativeDenial } from './native-approval.ts'
 import { digest } from './util.ts'
 
 /** Structured MCP and built-in tool metadata the agent reported for one tool call. */
@@ -161,7 +162,7 @@ export function answerPermission(
     hasHandshake(tenantKey: string): boolean
     warn(message: string): void
     nativeTools?: readonly string[]
-    approveNative?(name: string, details: string): Promise<boolean>
+    approveNative?(name: string, details: string, onDenied: ReportNativeDenial): Promise<boolean>
     onNativeBuiltinRejected?(denial: NativePermissionDenial): void
     onNativeDecision?(id: string, name: string, outcome: 'approved' | 'denied' | 'cancelled', details?: string): void
     onMcpRejected?(denial: McpPermissionDenial): void
@@ -203,11 +204,11 @@ export function answerPermission(
   if (state.engineMode === 'native') {
     if (reported?.serverName === undefined && claimed.serverName === undefined) {
       const name = reported?.name
-      const deny = (reason: string): AcpPermissionOutcome => {
+      const deny = (reason: string, review?: NativeDenialKind): AcpPermissionOutcome => {
         if (name && reported && !reported.finished && port.nativeTools?.includes(name)) {
           port.onNativeDecision?.(toolCallId, name, 'denied')
         }
-        port.onNativeBuiltinRejected?.({ tool: name ?? claimed.name ?? reported?.kind ?? 'unknown', reason })
+        port.onNativeBuiltinRejected?.({ tool: name ?? claimed.name ?? reported?.kind ?? 'unknown', reason, ...(review ? { review } : {}) })
         return reject(reason)
       }
       if (!reported || !name || !/^[a-z][a-z0-9_]*$/.test(name) || name.startsWith('mcp_') || name === 'call_mcp_tool'
@@ -240,14 +241,17 @@ export function answerPermission(
       reported.nativeReview = review
       return (async () => {
         let approved = false
-        try { approved = await approve(name, details) } catch { /* unavailable approval fails closed */ }
+        let feedback: NativeDenialKind | undefined
+        try {
+          approved = await approve(name, details, kind => { feedback = kind })
+        } catch { feedback = undefined }
         const current = state.reportedToolCalls.get(toolCallId)
         if (current?.nativeReview !== review || current.finished) {
           port.onNativeDecision?.(toolCallId, name, 'cancelled')
           return { outcome: 'cancelled' } as const
         }
         if (current.conflict || current.serverName || current.toolName) return deny('native tool identity changed')
-        if (approved !== true) return deny('DSH did not approve this native tool call')
+        if (approved !== true) return deny('DSH did not approve this native tool call', feedback)
         current.nativeApproved = true
         port.onNativeDecision?.(toolCallId, name, 'approved', details)
         return allow
