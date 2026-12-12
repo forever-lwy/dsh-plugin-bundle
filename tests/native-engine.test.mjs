@@ -1289,6 +1289,7 @@ test('native approval, PostToolUse and ACP results reach DSH as history, with no
   assert.equal(textOf(out), 'The operation finished.')
   assert.equal(reasoningOf(out), '')
   assert.equal(notices.length, 4)
+  assert.deepEqual(notices.map(n => n.source.position), [0, 1, 2, 3].map(order => ({ block: 0, offset: 0, order })))
   const history = notices.map(n => n.content[0].text).join('\n')
   for (const text of ['main.ts', 'only-in-post', 'npm test', 'only-in-acp', 'mock-results', 'notes.txt']) {
     assert.ok(history.includes(text), text)

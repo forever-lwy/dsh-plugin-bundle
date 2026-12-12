@@ -4,9 +4,17 @@ import type { AcpSessionUpdate } from './acp-process.ts'
 
 export type NativeApproval = 'approved' | 'denied' | 'cancelled'
 
+/** Zero-based display coordinates within one DSH step. The offset counts
+ * UTF-16 code units before the first update, as used by String.slice(). */
+export interface NativeTracePosition {
+  readonly block: number
+  readonly offset: number
+  readonly order: number
+}
+
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
-    'agy-native-tool': { kind: 'agy-native-tool'; form: 'notice'; summary: string }
+    'agy-native-tool': { kind: 'agy-native-tool'; form: 'notice'; summary: string; position?: NativeTracePosition }
   }
 }
 
@@ -17,6 +25,7 @@ export interface NativeTraceRecord {
   status: string
   header: string
   text: string
+  position?: NativeTracePosition
 }
 
 export function isNativeTrace(message: RequestMessage): boolean {
@@ -27,7 +36,7 @@ export function isNativeTrace(message: RequestMessage): boolean {
 export function nativeTraceMessage(record: NativeTraceRecord) {
   const summary = boundContextSummary([record.name, record.status].filter(Boolean).join(' · '))
   return createUserMessage({
-    source: { kind: 'agy-native-tool', form: 'notice', summary },
+    source: { kind: 'agy-native-tool', form: 'notice', summary, ...(record.position && { position: record.position }) },
     content: [{ type: 'text', text: record.header + record.text }],
   })
 }

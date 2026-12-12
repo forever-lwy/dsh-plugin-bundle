@@ -693,6 +693,7 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
   // Native calls can interleave and PostToolUse may beat the final ACP result.
   // Combine deltas by id before publishing, even on a cancelled or failed step.
   const records = new Map<string, NativeTraceRecord>()
+  let traceOrder = 0
   const flushRecords = function * (all: boolean): Generator<StreamChunk> {
     for (const [id, record] of records) {
       if (!all && !['completed', 'failed', 'denied', 'cancelled', 'refused'].includes(record.status)) continue
@@ -768,7 +769,14 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
           previous.text += '\n' + record.text
           previous.status = record.status
         } else {
-          records.set(record.id, record)
+          // Capture first appearance, not completion. Parallel calls can finish
+          // out of order. A held prefix belongs to the next text block.
+          const position = {
+            block: open?.index ?? index,
+            offset: open?.text.length ?? heldZeroThoughtText.length,
+            order: traceOrder++,
+          }
+          records.set(record.id, { ...record, position })
         }
         break
       }

@@ -11,6 +11,7 @@ const call = (turn, fields = {}) => turn.onUpdate({
   sessionUpdate: 'tool_call', toolCallId: 'id-one', name: 'run_command', status: 'pending', ...fields,
 })
 const update = (turn, fields) => turn.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'id-one', ...fields })
+const think = (turn, text) => turn.onUpdate({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text } })
 const reply = (turn, text) => turn.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
 const done = (turn, stopReason = 'end_turn') => turn.events.push({ kind: 'done', result: { stopReason } })
 const host = { recordUsage() {}, cancel() {}, parkSettleMs: 0, maxContinuations: 0 }
@@ -28,7 +29,7 @@ async function step(turn, opts = {}) {
 
 test('native action and approval share one replayable notice outside the answer and reasoning', async () => {
   const turn = new AcpTurn('tag', true)
-  turn.onUpdate({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'ordinary reasoning' } })
+  think(turn, 'ordinary reasoning')
   reply(turn, 'First I will check.')
   const args = { rawInput: { CommandLine: 'npm test' }, locations: [{ path: '/project' }] }
   call(turn, args)
@@ -45,7 +46,10 @@ test('native action and approval share one replayable notice outside the answer 
   assert.deepEqual(assistant.content.filter(b => b.type === 'reasoning'), [{ type: 'reasoning', text: 'ordinary reasoning' }])
   assert.equal(text, 'First I will check.Done.')
   assert.equal(notices.length, 1)
-  assert.deepEqual(notices[0].source, { kind: 'agy-native-tool', form: 'notice', summary: 'run_command · completed' })
+  assert.deepEqual(notices[0].source, {
+    kind: 'agy-native-tool', form: 'notice', summary: 'run_command · completed',
+    position: { block: 1, offset: 'First I will check.'.length, order: 0 },
+  })
   assert.match(trace, /run_command \(id-one\)[\s\S]*\/project[\s\S]*approval: approved[\s\S]*in_progress[\s\S]*completed/)
   const replay = renderTranscript(JSON.parse(JSON.stringify([...notices, assistant])))
   assert.match(replay, /<tool_result source="antigravity">/)
@@ -53,6 +57,83 @@ test('native action and approval share one replayable notice outside the answer 
   assert.equal(replay.match(/npm test/g)?.length, 1)
   assert.equal(replay.match(/Tests passed/g)?.length, 1)
   assert.doesNotMatch(replay, /ordinary reasoning|<tool_call /)
+})
+
+test('position follows the first event inside reasoning without splitting or rewriting assistant blocks', async () => {
+  const turn = new AcpTurn('tag', true)
+  const prefix = '先核对🔎'
+  think(turn, prefix)
+  call(turn)
+  turn.noteNativeApproval('id-one', 'run_command', 'approved')
+  think(turn, '继续分析')
+  update(turn, { status: 'completed', rawOutput: 'done' })
+  reply(turn, 'Answer.')
+  done(turn)
+  const { assistant, notices } = await step(turn)
+  assert.deepEqual(assistant.content, [
+    { type: 'reasoning', text: prefix + '继续分析' },
+    { type: 'text', text: 'Answer.' },
+  ])
+  assert.equal(notices.length, 1)
+  const [notice] = JSON.parse(JSON.stringify(notices))
+  const { position, ...legacy } = notice.source
+  assert.deepEqual(position, { block: 0, offset: prefix.length, order: 0 })
+  assert.equal(assistant.content[position.block].text.slice(0, position.offset), prefix)
+  assert.equal(renderTranscript([notice, assistant]), renderTranscript([{ ...notice, source: legacy }, assistant]))
+})
+
+test('parallel records retain their start order when the second notice is published first', async () => {
+  const turn = new AcpTurn('tag', true)
+  think(turn, 'A')
+  call(turn)
+  call(turn, { toolCallId: 'two' })
+  update(turn, { toolCallId: 'two', status: 'completed' })
+  think(turn, 'B')
+  update(turn, { status: 'completed' })
+  done(turn)
+  const { notices } = await step(turn)
+  assert.match(notices[0].content[0].text, /\(two\)/)
+  assert.match(notices[1].content[0].text, /\(id-one\)/)
+  assert.deepEqual(notices.map(n => n.source.position), [
+    { block: 0, offset: 1, order: 1 },
+    { block: 0, offset: 1, order: 0 },
+  ])
+})
+
+test('a held prefix counts towards the position without forcing its publication', async () => {
+  const turn = new AcpTurn('tag', true)
+  reply(turn, 'Intro.')
+  call(turn)
+  update(turn, { status: 'completed' })
+  reply(turn, 'End.')
+  done(turn)
+  const events = []
+  for await (const chunk of pumpStep(turn, {
+    ...host, holdZeroThoughtText: true,
+    recordNativeTrace(record) { events.push(record.position); return true },
+  })) {
+    if (chunk.type === 'text-delta') events.push(chunk.text)
+  }
+  assert.deepEqual(events, [{ block: 0, offset: 6, order: 0 }, 'Intro.End.'])
+})
+
+test('positions reset across DSH steps of one ACP turn, even for a late update after a parked tool', async () => {
+  const turn = new AcpTurn('tag', true)
+  think(turn, 'Plan')
+  reply(turn, 'Start')
+  call(turn)
+  const parked = turn.park('search', { query: 'docs' })
+  const first = await step(turn)
+  assert.equal(first.finish, 'tool-calls')
+  assert.deepEqual(first.notices[0].source.position, { block: 1, offset: 5, order: 0 })
+  parked.result.resolve({ content: [] })
+  update(turn, { status: 'completed', rawOutput: 'late result' })
+  reply(turn, 'Done.')
+  done(turn)
+  const second = await step(turn)
+  assert.deepEqual(second.notices[0].source.position, { block: 0, offset: 0, order: 0 })
+  assert.match(second.trace, /late result/)
+  assert.equal(second.text, 'Done.')
 })
 
 test('a post-tool update may arrive first and later ACP details enrich the same record', async () => {
@@ -198,6 +279,7 @@ test('ACP plan changes reach the next provider without repeating identical snaps
   done(turn)
   const { assistant, notices } = await step(turn)
   assert.equal(notices.length, 1)
+  assert.deepEqual(notices[0].source.position, { block: 0, offset: 0, order: 0 })
   const transcript = renderTranscript([...notices, assistant])
   assert.equal(transcript.match(/Inspect examples/g)?.length, 2)
   assert.match(transcript, /in_progress[\s\S]*completed[\s\S]*Ready\./)
@@ -230,6 +312,7 @@ test('only the marked agent request can append to its original session, includin
   assert.equal(type, 'user/message')
   assert.deepEqual(options, { surfaceOp: 'append' })
   assert.equal(notice.content[0].text, 'record\nresult')
+  assert.equal(Object.hasOwn(notice.source, 'position'), false)
   const followup = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'continue' }] }
   const plan = planPrompt({}, '', [notice, followup], 'agy')
   assert.deepEqual(plan.history, [notice], 'an interrupted trace is history even without a following assistant message')
@@ -271,6 +354,7 @@ test('aborting before an assistant answer retains the native result in the sessi
   const completed = await chunks
   assert.equal(completed.at(-1).reason.kind, 'aborted')
   assert.equal(notices.length, 1)
+  assert.deepEqual(notices[0].source.position, { block: 0, offset: 0, order: 0 })
   assert.match(notices[0].content[0].text, /saved result/)
   assert.equal(completed.some(chunk => chunk.type === 'text-delta'), false)
 })
