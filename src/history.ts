@@ -9,6 +9,7 @@
  */
 
 import type { ContentBlock, GenerateOptions, RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
+import { isNativeTrace } from './native-trace.ts'
 import type { BridgeTool } from './mcp-bridge.ts'
 
 /** Server name under which DSH tools reach the agent; the agent prefixes tool names with `mcp_<server>_`. */
@@ -45,6 +46,7 @@ const MAX_REPLAY_HISTORY_IMAGE_BYTES = 12 * 1024 * 1024
 /** User-role message source kinds injected by DSH context providers rather than typed by a human. */
 const BACKGROUND_USER_SOURCES = new Set([
   'runtime-context',
+  'agy-native-tool',
   'skill-catalog',
   'tool-manager-catalog',
   'time-context',
@@ -485,7 +487,9 @@ export function renderTranscript(messages: readonly RequestMessage[], cloak = fa
   for (const message of messages) {
     switch (message.role) {
       case 'user':
-        lines.push(`<user>\n${renderBlocks(message.content)}\n</user>`)
+        lines.push(isNativeTrace(message)
+          ? `<tool_result source="antigravity">\n${renderBlocks(message.content)}\n</tool_result>`
+          : `<user>\n${renderBlocks(message.content)}\n</user>`)
         break
       case 'assistant': {
         const text = renderBlocks(message.content.filter(b => b.type !== 'tool-call' && b.type !== 'reasoning'))
@@ -752,7 +756,7 @@ export async function inputPrompt(
   const blocks: AcpPromptBlock[] = []
   for (const message of ordered) {
     let group: AcpPromptBlock[]
-    if (message.role === 'user') {
+    if (message.role === 'user' && !isNativeTrace(message)) {
       group = await promptBlocks(message.content, resolveImage)
     } else {
       const text = renderTranscript([message], options?.cloak === true)

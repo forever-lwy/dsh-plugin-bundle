@@ -144,3 +144,39 @@ test('ACP serializes the resolved asynchronous outcome on the JSON-RPC link', { 
     await acp.stop()
   }
 })
+
+test('workspace auto-approval uses the live session policy and ACP cwd and respects never', async t => {
+  const { mkdirSync, mkdtempSync, realpathSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const parent = mkdtempSync(join(realpathSync(tmpdir()), 'agy-live-policy-'))
+  t.after(() => rmSync(parent, { recursive: true, force: true }))
+  const root = join(parent, 'workspace')
+  mkdirSync(root)
+  const agent = { session: { header: { cwd: parent } } }
+  const policy = { mode: 'workspace-write', workspaceRoot: root }
+  const requests = []
+  const services = {
+    agents: { get: () => agent },
+    sandboxPolicy: { resolve({ session }) { assert.equal(session, agent.session); return policy } },
+    approval: { async request(req) { requests.push(req); return 'rejected' } },
+  }
+  const ctx = { get: key => services[key] }
+  const signal = new AbortController().signal
+  const write = cwd => approveNativeTool(ctx, 's', 'write_file', JSON.stringify({ rawInput: { Path: 'notes.md' } }), signal, cwd)
+  assert.equal(await write(root), true)
+  assert.equal(requests.length, 0)
+  assert.equal(await write(parent), false)
+  assert.ok(requests[0].reason.includes(root))
+  assert.ok(requests[0].reason.includes('notes.md'))
+  assert.equal(await approveNativeTool(ctx, 's', 'run_command', '{"rawInput":{"CommandLine":"pwd"}}', signal, root), false)
+  assert.equal(requests[1].toolName, 'run_command')
+  policy.mode = 'read-only'
+  assert.equal(await write(root), false)
+  policy.mode = 'workspace-write'
+  services.approval.overrideOf = () => 'never'
+  assert.equal(await write(root), false)
+  assert.equal(requests.length, 4)
+  delete services.approval
+  assert.equal(await write(root), false)
+})

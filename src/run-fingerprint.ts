@@ -12,7 +12,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 /** Fallback plugin version when `package.json` cannot be read. */
-export const FALLBACK_PLUGIN_VERSION = '0.8.1'
+export const FALLBACK_PLUGIN_VERSION = '0.9.0'
 
 /**
  * Read the declared semver string from `<pluginRoot>/package.json`.

@@ -11,7 +11,7 @@
 
 import { homedir } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
-import { isAgentLoopRequest } from '@deepseek-ai/dsh-llm'
+import { isAgentLoopRequest, type GenerateOptions } from '@deepseek-ai/dsh-llm'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { accountVisibleModels, cliEnv, pluginHome } from './accounts.ts'
 import { AntigravityAdapter } from './adapter.ts'
@@ -20,6 +20,8 @@ import { FALLBACK_MODELS } from './catalog.ts'
 import { Config, current, type AccountProfile } from './config.ts'
 import type { ImageResolver } from './history.ts'
 import { CONFIG_VERSION, migrateConfig, normalizeAccounts, storedEqual, type MigrationResult } from './migrate.ts'
+import { canAutoApproveNativeTool } from './native-policy.ts'
+import { nativeTraceMessage, type NativeTraceRecord } from './native-trace.ts'
 import { legacyDefaultHome, migrateLegacyHome, reapOrphanAntigravityProcesses, type CommandRunner } from './preflight.ts'
 import { AntigravityRemote, registerRemote } from './remote.ts'
 import { AntigravityRuntime } from './runtime.ts'
@@ -128,22 +130,66 @@ export function liveAccounts(
   }
 }
 
-/** Native ACP calls have no DSH tool card. Include the arguments in the
- * approval reason so both the user and an approval plugin can review them. */
+interface NativeSession {
+  append(type: 'user/message', message: ReturnType<typeof nativeTraceMessage>, options: { surfaceOp: 'append' }): void
+}
+
+function sessionAgents(ctx: Context) {
+  return ctx.get('agents') as { get(id: string): { session: NativeSession } | undefined } | undefined
+}
+
+/** Bind at llm/stream, before adapter dispatch may copy the loop's marked options.
+ * Never append to a reviewer request or to a session reopened under the same id. */
+export function nativeSessionRecorder(ctx: Context, provider: string) {
+  const sessions = new WeakMap<AbortSignal, NativeSession>()
+  return {
+    bind(options: GenerateOptions) {
+      if (!isAgentLoopRequest(options) || options.provider !== provider || options.purpose
+        || !options.signal || !options.sessionId) return
+      const session = sessionAgents(ctx)?.get(options.sessionId)?.session
+      if (session) sessions.set(options.signal, session)
+    },
+    record(sessionId: string, signal: AbortSignal | undefined, record: NativeTraceRecord): boolean {
+      const session = signal && sessions.get(signal)
+      if (!session || sessionAgents(ctx)?.get(sessionId)?.session !== session) return false
+      try {
+        session.append('user/message', nativeTraceMessage(record), { surfaceOp: 'append' })
+        return true
+      } catch {
+        ctx.logger.warn('antigravity-acp: could not append a native tool notice to the current step')
+        return false
+      }
+    },
+  }
+}
+
+/** Only unambiguous workspace operations can skip the regular DSH approval chain. */
 export async function approveNativeTool(
-  ctx: Context, sessionId: string, toolName: string, details: string, signal: AbortSignal,
+  ctx: Context, sessionId: string, toolName: string, details: string, signal: AbortSignal, cwd?: string,
 ): Promise<boolean> {
   if (!sessionId || !toolName || !details.trim() || signal.aborted) return false
   try {
-    const agents = ctx.get('agents') as { get(id: string): object | undefined } | undefined
+    const agents = sessionAgents(ctx)
     const approval = ctx.get('approval') as {
+      config?: { policy?: string }
+      overrideOf?(session: NativeSession): string | undefined
       request(input: { agent: object; toolName: string; reason: string; signal: AbortSignal }): Promise<string>
     } | undefined
     const agent = agents?.get(sessionId)
-    if (!agent || !approval) return false
+    if (!agent || typeof approval?.request !== 'function') return false
+    const sandbox = ctx.get('sandboxPolicy') as {
+      resolve(input: { session: NativeSession }): { mode: string; workspaceRoot: string }
+    } | undefined
+    const policy = agent.session && sandbox?.resolve({ session: agent.session })
+    if (policy && (approval.overrideOf?.(agent.session) ?? approval.config?.policy) !== 'never'
+      && canAutoApproveNativeTool(policy, toolName, details, cwd)) {
+      return !signal.aborted && agents?.get(sessionId) === agent
+    }
     const outcome = await approval.request({
       agent, toolName, signal,
-      reason: `Antigravity 原生工具 ${toolName} 将由 agy 直接执行，未经 DSH 沙箱限制。调用参数 ${details}`,
+      reason: `Antigravity 原生工具 ${toolName} 将由 agy 直接执行，未经 DSH 沙箱限制。`
+        + (policy ? `会话策略 ${policy.mode}，工作区 ${JSON.stringify(policy.workspaceRoot)}。` : '')
+        + (cwd ? `执行目录 ${JSON.stringify(cwd)}。` : '') + `调用参数 ${details}`,
     })
     return outcome === 'allowed-once' && !signal.aborted && agents?.get(sessionId) === agent
   } catch {
@@ -263,6 +309,7 @@ export function apply(ctx: Context, config: Config): void {
     }
   }
 
+  const recorder = nativeSessionRecorder(ctx, config.provider)
   const runtime = new AntigravityRuntime({
     config: runtimeConfig,
     spawnAcp,
@@ -274,7 +321,8 @@ export function apply(ctx: Context, config: Config): void {
       warn: message => ctx.logger.warn(message),
     },
     onModelsChanged: () => ctx.emit('llm/models-updated', config.provider),
-    approveNative: (sessionId, toolName, details, signal) => approveNativeTool(ctx, sessionId, toolName, details, signal),
+    approveNative: (...args) => approveNativeTool(ctx, ...args),
+    recordNativeTrace: recorder.record,
     isSubagentSession: (sessionId) => {
       const sessions = ctx.get('sessions') as { get?(id: string): { header?: { origin?: string; parentSession?: string } } | undefined } | undefined
       const header = sessions?.get?.(sessionId)?.header
@@ -291,6 +339,7 @@ export function apply(ctx: Context, config: Config): void {
   // A provider switch can happen between an assistant/tool-call and the
   // next model step, when this adapter would otherwise never be resumed.
   ctx.on('llm/stream', (options, next) => {
+    recorder.bind(options)
     if (isAgentLoopRequest(options)) runtime.releaseOnHandoff(options)
     return next()
   })

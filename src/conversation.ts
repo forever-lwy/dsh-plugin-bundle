@@ -17,7 +17,7 @@ import type { AcpPromptResult, AcpSessionUpdate } from './acp-process.ts'
 import type { BridgeTool, BridgeToolResult } from './mcp-bridge.ts'
 import { AGENT_TOOL_PREFIX, CALL_TOOL_NAME } from './history.ts'
 import { labeled } from './labels.ts'
-import { NativeTrace, nativeText, type NativeApproval } from './native-trace.ts'
+import { NativeTrace, nativeText, type NativeApproval, type NativeTraceRecord } from './native-trace.ts'
 import type { StepUsageBatch, StepUsageSample } from './usage-db.ts'
 import { AsyncQueue, deferred, type Deferred } from './util.ts'
 
@@ -275,7 +275,7 @@ export const MAX_PERMISSION_CONTINUATIONS = 2
 export type TurnEvent =
   | { kind: 'thought'; text: string }
   | { kind: 'text'; text: string }
-  | { kind: 'native-trace'; text: string }
+  | { kind: 'native-trace'; record: NativeTraceRecord }
   | { kind: 'park'; call: ParkedCall }
   | { kind: 'done'; result: AcpPromptResult }
   | { kind: 'error'; error: Error }
@@ -385,11 +385,11 @@ export class AcpTurn {
     this.trace(this.nativeTrace?.approval(toolCallId, name, outcome, details))
   }
 
-  private trace(text: string | undefined): void {
-    if (!text || this.finished || this.abandoned) return
+  private trace(record: NativeTraceRecord | undefined): void {
+    if (!record || this.finished || this.abandoned) return
     const held = this.recoverNoticeHold()
     if (held) this.events.push({ kind: 'text', text: held })
-    this.events.push({ kind: 'native-trace', text })
+    this.events.push({ kind: 'native-trace', record })
   }
 
   /**
@@ -594,6 +594,8 @@ export class AcpTurn {
 
 /** Effects the pump needs from its owner. */
 export interface PumpHost {
+  /** Append an already executed operation to the current DSH step, without scheduling a tool. */
+  recordNativeTrace?(record: NativeTraceRecord): boolean
   /** Window that groups parallel tool calls. */
   parkSettleMs: number
   /** Allowed long-decode continuations. */
@@ -686,6 +688,22 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
     yield type === 'text' ? { type: 'text-delta', index: open.index, text } : { type: 'reasoning-delta', index: open.index, text }
   }
 
+  // Native calls can interleave and PostToolUse may beat the final ACP result.
+  // Combine deltas by id before publishing, even on a cancelled or failed step.
+  const records = new Map<string, NativeTraceRecord>()
+  const flushRecords = function * (all: boolean): Generator<StreamChunk> {
+    for (const [id, record] of records) {
+      if (!all && !['completed', 'failed', 'denied', 'cancelled', 'refused'].includes(record.status)) continue
+      records.delete(id)
+      if (host.recordNativeTrace?.(record)) continue
+      // A standalone adapter has no session log. Keep details off the answer
+      // even there, or if the host stopped accepting notices during shutdown.
+      yield * close()
+      yield * append('reasoning', record.header + record.text)
+      yield * close()
+    }
+  }
+
   let sawStepThought = false
   let heldZeroThoughtText = ''
   let emittedVisibleText = false
@@ -714,6 +732,7 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
   for (;;) {
     const ready = await turn.events.wait(signal)
     if (!ready) {
+      yield * flushRecords(true)
       host.cancel()
       turn.abandon('The harness cancelled this request.')
       heldZeroThoughtText = ''
@@ -734,15 +753,23 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
       }
     }
     const event = turn.events.shift() as TurnEvent
+    if (records.size && (event.kind !== 'native-trace' || !records.has(event.record.id))) {
+      // Publish completed calls as soon as the next action starts. Keep
+      // parallel calls together until each has its own result or the step ends.
+      yield * flushRecords(event.kind === 'park' || event.kind === 'done' || event.kind === 'error')
+    }
     switch (event.kind) {
-      case 'native-trace':
-        // Flush in order without treating a tool notice as the model's answer
-        // or suppressing a zero-output permission continuation.
-        yield * flushHeldText()
-        yield * close()
-        yield * append('text', event.text)
-        yield * close()
+      case 'native-trace': {
+        const { record } = event
+        const previous = records.get(record.id)
+        if (previous) {
+          previous.text += '\n' + record.text
+          previous.status = record.status
+        } else {
+          records.set(record.id, record)
+        }
         break
+      }
       case 'thought':
         sawStepThought = true
         yield * flushHeldText()

@@ -2298,8 +2298,8 @@ window.__ModuleLoader__.load({
         'DSH 接管 agy 发起的工具审批请求，支持自动审批插件。',
       )
       const history = t(
-        'The plugin saves as much of the reported tool activity and output as possible in DSH so another model can continue the session.',
-        '插件尽量将 agy 上报的工具执行过程和结果写入 DSH 会话，方便其他模型接手。',
+        'DSH saves reported tool activity and output in collapsible process rows so another model can continue the session.',
+        'DSH 在「过程」中折叠显示 agy 上报的工具调用和结果，方便其他模型接手。',
       )
       const foot = t('Takes effect from the next message.', '切换后从下一条消息起生效。')
       const modes = engineOptions().map(({ value, label }) => ({
@@ -2399,8 +2399,8 @@ window.__ModuleLoader__.load({
           '勾选 search_web，可优先使用已启用的 DSH 多源搜索插件。',
         )),
         h('div', { style: { color: 'var(--dsw-alias-state-warning-primary, #b45309)' } }, t(
-          'DSH handles approval requests from agy. Native tools may run without a request or outside the DSH sandbox. DSH saves available details for model handoff, which may appear as text.',
-          'DSH 处理 agy 发起的审批请求。原生工具可能不触发审批，也不一定受 DSH 沙箱约束。为方便模型接手，插件尽量保留执行过程，部分记录可能只显示为文本。',
+          'Workspace-write allows ordinary workspace file operations and low-risk reads of external files. Use /access workspace model for model review of commands and other requests. Native tools run outside the DSH sandbox.',
+          '「工作区内修改」允许常规区内文件操作和区外低风险单文件读取。使用 /access workspace model 可让模型先审查命令和其他请求。原生工具由 agy 执行，不受 DSH 工具沙箱约束。',
         )),
         h('div', { className: 'dsh-agy-stack', style: { gap: 6 } },
           h('input', { type: 'search', className: 'dsh-agy-input', 'aria-label': search, placeholder: search,

@@ -36,6 +36,7 @@ import {
 } from './history.ts'
 import { labeled } from './labels.ts'
 import { JsonRpcClosedError, JsonRpcRemoteError } from './jsonrpc.ts'
+import { isNativeTrace, type NativeTraceRecord } from './native-trace.ts'
 import { NATIVE_TOOL_NAMES, NATIVE_TOOL_OPTIONS, parseNativeExclusions, selectDshTools } from './native-tools.ts'
 import { McpBridge, type BridgeCallRequest, type BridgeContent, type BridgeTool, type BridgeToolResult } from './mcp-bridge.ts'
 import {
@@ -117,7 +118,8 @@ const REROLL_CONTINUATION_PROMPT = '[HARNESS_NOTICE] Your previous attempt was d
 export interface RuntimeHost {
   config: Config
   spawnAcp: AcpSpawner
-  approveNative?(sessionId: string, name: string, details: string, signal: AbortSignal): Promise<boolean>
+  approveNative?(sessionId: string, name: string, details: string, signal: AbortSignal, cwd?: string): Promise<boolean>
+  recordNativeTrace?(sessionId: string, signal: AbortSignal | undefined, record: NativeTraceRecord): boolean
   runCommand: CommandRunner
   readImage: ImageResolver
   canReadImages(): boolean
@@ -2858,7 +2860,7 @@ export class AntigravityRuntime implements AccountAdmin {
         if (!conv.reviewController || conv.reviewController.signal.aborted) conv.reviewController = new AbortController()
         const lifetime = conv.reviewController.signal
         const signal = conv.requestSignal ? AbortSignal.any([lifetime, conv.requestSignal]) : lifetime
-        const approved = await this.host.approveNative(conv.dshSessionId, name, details, signal)
+        const approved = await this.host.approveNative(conv.dshSessionId, name, details, signal, conv.sessionCwd)
         return approved && !signal.aborted && conv.turn === turn && !turn.finished && conv.sessionId === request.sessionId
       },
       hasHandshake: tenantKey => this.bridge.hasHandshake(tenantKey),
@@ -3037,6 +3039,8 @@ export class AntigravityRuntime implements AccountAdmin {
     let finishKind: string | undefined
     try {
       for await (const chunk of pumpStep(turn, {
+        recordNativeTrace: record => conv.purpose === MAIN_PURPOSE && !!conv.dshSessionId
+          && this.host.recordNativeTrace?.(conv.dshSessionId, options.signal, record) === true,
         parkSettleMs: this.host.config.parkSettleMs,
         maxContinuations: this.longDecodeContinuations(),
         holdZeroThoughtText,
@@ -3766,7 +3770,7 @@ function userTurnKey(options: GenerateOptions, messages: readonly RequestMessage
   let lastUser = ''
   for (let index = messages.length - 1; index >= 0; index--) {
     const message = messages[index] as RequestMessage
-    if (message.role === 'user') { lastUser = String(message.id ?? ''); break }
+    if (message.role === 'user' && !isNativeTrace(message)) { lastUser = String(message.id ?? ''); break }
   }
   return `${String((options as { purpose?: string }).purpose ?? '')}|${options.model}|${lastUser}`
 }

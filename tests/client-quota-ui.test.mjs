@@ -927,7 +927,7 @@ test('SettingsCard renders live settings as value rows that apply the chosen opt
     /默认使用 agy 原生工具/,
     /DSH 接管 agy 发起的工具审批请求/,
     /支持自动审批插件/,
-    /尽量将 agy 上报的工具执行过程和结果写入 DSH 会话，方便其他模型接手/,
+    /「过程」中折叠显示 agy 上报的工具调用和结果，方便其他模型接手/,
     /所有工具由 DSH 执行/,
     /保留 Antigravity 的身份和默认系统提示词/,
     /使用 DSH 系统提示词/,
@@ -1158,7 +1158,7 @@ test('native settings persist prompt append and edit individual or filtered excl
 
   await click('排除原生工具0/4')
   assert.match(textOf(view.tree), /默认使用 agy 原生工具.*勾选 search_web.*DSH 多源搜索插件/)
-  assert.match(textOf(view.tree), /DSH 处理 agy 发起的审批请求.*不一定受 DSH 沙箱约束.*尽量保留执行过程/)
+  assert.match(textOf(view.tree), /工作区内修改.*\/access workspace model.*不受 DSH 工具沙箱约束/)
   assert.match(textOf(view.tree), /read_file.*排除后 → DSH · read/)
   assert.match(textOf(view.tree), /search_web网页搜索排除后 → DSH · 多源搜索（search）/)
   assert.match(textOf(view.tree), /generate_image生成图片无对应工具/)

@@ -14,6 +14,7 @@ import { asEngineMode, Config, current, ENGINE_MODES } from '../lib/config.js'
 import {
   extractNativeSessionContext, nativeBridgeSystemPrompt, prepareNativeRequest,
 } from '../lib/history.js'
+import { nativeTraceMessage } from '../lib/native-trace.js'
 import { NATIVE_TOOL_NAMES } from '../lib/native-tools.js'
 import { prepareHome } from '../lib/preflight.js'
 import { AntigravityRuntime } from '../lib/runtime.js'
@@ -582,7 +583,8 @@ test('excluded native tools and spoofed MCP requests are refused under all DSH w
     }))
     assert.equal(finishOf(chunks).reason.kind, 'stop')
     assert.deepEqual(callsOf(chunks), [])
-    assert.match(textOf(chunks), /\[agy\] read_file/)
+    assert.match(reasoningOf(chunks), /read_file/)
+    assert.doesNotMatch(textOf(chunks), /Antigravity tool history/)
     const reply = textOf(chunks).slice(textOf(chunks).indexOf('BUILTIN('))
     assert.deepEqual(reply.split(' | '), [
       ...builtins.map(({ name }) => `BUILTIN(${name})=PERMISSION_REJECTED`),
@@ -779,7 +781,8 @@ test('native built-in permission denial that aborts session/prompt with zero tex
     messages: turn1Msgs,
   }))
   assert.equal(finishOf(turn1).reason.kind, 'stop')
-  assert.match(textOf(turn1), /\[agy\] write_file[\s\S]*The built-in writer is disabled\.$/)
+  assert.match(reasoningOf(turn1), /write_file/)
+  assert.equal(textOf(turn1), 'The built-in writer is disabled.')
   assert.equal(prompts().length, 2, 'initial prompt + 1 in-place tool refusal continuation')
   assert.equal(prompts()[0].session, prompts()[1].session, 'continuation stayed in the exact same ACP session')
   assert.match(prompts()[1].text, /\[HARNESS_TOOL_NOTICE\]/)
@@ -1200,12 +1203,20 @@ test('native defaults ask DSH for every selected built-in and keep the hook insi
 
 test('native approval, PostToolUse and ACP results reach DSH as history, with no second execution', async () => {
   const seen = []
+  const notices = []
   const { adapter, prompts, runtime } = makeRuntime({
     env: { FAKE_AGY_TEST_HOOK: '1' },
-    host: { approveNative: async (session, name, details) => {
-      seen.push({ session, name, args: JSON.parse(details).rawInput })
-      return name !== 'write_file'
-    } },
+    host: {
+      approveNative: async (session, name, details) => {
+        seen.push({ session, name, args: JSON.parse(details).rawInput })
+        return name !== 'write_file'
+      },
+      recordNativeTrace: (session, signal, record) => {
+        assert.equal(session, 'native-history')
+        notices.push(nativeTraceMessage(record))
+        return true
+      },
+    },
     plan: [{
       builtins: [
         { name: 'read_file', rawInput: { Path: 'main.ts' }, hookResult: 'only-in-post', mismatches: true },
@@ -1214,7 +1225,7 @@ test('native approval, PostToolUse and ACP results reach DSH as history, with no
         { name: 'write_file', rawInput: { Path: 'notes.txt' }, hookResult: 'DENIED_MATCH' },
       ],
       text: 'The operation finished.',
-    }],
+    }, { text: 'Continuing.' }],
   })
   const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'native-history',
     tools: ['read', 'write', 'bash', 'edit', 'todo_write'].map(x => schema(x)) }
@@ -1230,8 +1241,11 @@ test('native approval, PostToolUse and ACP results reach DSH as history, with no
   const assembler = new BlockAssembler()
   for (const chunk of out) assembler.push(chunk)
   const message = assembler.message({ provider: base.provider, model: base.model })
-  const history = message.content.filter(b => b.type === 'text').map(b => b.text).join('')
-  for (const text of ['main.ts', 'only-in-post', 'npm test', 'only-in-acp', 'mock-results', 'notes.txt', 'The operation finished.']) {
+  assert.equal(textOf(out), 'The operation finished.')
+  assert.equal(reasoningOf(out), '')
+  assert.equal(notices.length, 4)
+  const history = notices.map(n => n.content[0].text).join('\n')
+  for (const text of ['main.ts', 'only-in-post', 'npm test', 'only-in-acp', 'mock-results', 'notes.txt']) {
     assert.ok(history.includes(text), text)
   }
   assert.equal(history.split('mock-results').length, 2)
@@ -1239,4 +1253,8 @@ test('native approval, PostToolUse and ACP results reach DSH as history, with no
   assert.match(history, /approval: denied/)
   assert.doesNotMatch(history, /DENIED_MATCH|WRONG_SESSION|WRONG_CALL|WRONG_TOOL|NOT_FOR_TRACE/)
   assert.equal(prompts().length, 1)
+  const next = await collect(adapter.stream({ ...base, messages: [input, ...notices, message, user('u2', 'Continue.')] }))
+  assert.equal(textOf(next), 'Continuing.')
+  assert.equal(prompts()[1].session, prompts()[0].session)
+  assert.equal(prompts()[1].text, 'Continue.')
 })
