@@ -290,3 +290,19 @@ test('remote.configure applies and persists quotaSwitchThreshold without touchin
   assert.equal(writes[0].quotaSwitchThreshold, 10)
   assert.equal(writes[0].accounts, undefined)
 })
+
+test('remote validates, canonicalizes and persists only the selected native settings', async () => {
+  const { remote, patches, writes } = mountRemote([machineRow()])
+  for (const value of ['true', 1, null]) {
+    assert.throws(() => parseConfigureRequest({ nativeAppendSystem: value }), /nativeAppendSystem/)
+  }
+  for (const value of ['read_file', ['run-command'], ['read_file', 4], ['other'], null]) {
+    assert.throws(() => parseConfigureRequest({ nativeExcludedTools: value }), /nativeExcludedTools/)
+  }
+  const patch = { nativeAppendSystem: true, nativeExcludedTools: ['search_web', 'run_command'] }
+  await remote.configure({ ...patch, nativeExcludedTools: ['run_command', 'search_web', 'run_command'] })
+  assert.deepEqual(patches, [patch])
+  assert.deepEqual(writes, [patch])
+  await remote.configure({ nativeExcludedTools: [] })
+  assert.deepEqual(writes[1], { nativeExcludedTools: [] })
+})

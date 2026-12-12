@@ -806,6 +806,14 @@ test('QuotaPill follows the selected family: Claude and GPT use their own weekly
 
 function recordingService(windowValue = 0, decodeValue = 3, degradeValue = 'truncation', engineValue = 'native', cloakValue = true, quotaSourceValue = 'cli', quotaSwitchValue = 5) {
   const patches = []
+  const nativeToolOptions = [
+    { name: 'read_file', label: '读取文件', replacement: 'read' },
+    { name: 'run_command', label: '运行命令', replacement: 'bash' },
+    { name: 'search_web', label: '网页搜索', replacement: '多源搜索（search）' },
+    { name: 'generate_image', label: '生成图片' },
+  ]
+  let nativeAppendSystem = false
+  let nativeExcludedTools = nativeToolOptions.map(tool => tool.name)
   const service = {
     status: async () => ({
       state: 'ready',
@@ -816,6 +824,9 @@ function recordingService(windowValue = 0, decodeValue = 3, degradeValue = 'trun
       longDecodeContinuations: decodeValue,
       degradeAction: degradeValue,
       engineMode: engineValue,
+      nativeToolOptions,
+      nativeAppendSystem,
+      nativeExcludedTools,
       promptCloak: cloakValue,
       quotaSource: quotaSourceValue,
       quotaSwitchThreshold: quotaSwitchValue,
@@ -829,6 +840,8 @@ function recordingService(windowValue = 0, decodeValue = 3, degradeValue = 'trun
       if ('longDecodeContinuations' in patch) decodeValue = patch.longDecodeContinuations
       if ('degradeAction' in patch) degradeValue = patch.degradeAction
       if ('engineMode' in patch) engineValue = patch.engineMode
+      if ('nativeAppendSystem' in patch) nativeAppendSystem = patch.nativeAppendSystem
+      if ('nativeExcludedTools' in patch) nativeExcludedTools = patch.nativeExcludedTools
       if ('promptCloak' in patch) cloakValue = patch.promptCloak
       if ('quotaSource' in patch) quotaSourceValue = patch.quotaSource
       if ('quotaSwitchThreshold' in patch) quotaSwitchValue = patch.quotaSwitchThreshold
@@ -894,6 +907,8 @@ test('SettingsCard renders live settings as value rows that apply the chosen opt
   const rows = findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)
   assert.deepEqual(rows.map(textOf), [
     '智能体模式Antigravity (native)',
+    '追加 DSH 系统提示词关闭',
+    '排除原生工具4/4',
     '上下文窗口自动 (1M)',
     '超长续写3 段',
     '降智处理128K截断重答',
@@ -913,14 +928,14 @@ test('SettingsCard renders live settings as value rows that apply the chosen opt
     /使用 DSH 系统提示词/,
     /切换后从下一条消息起生效/,
   ])
-  assert.ok(hint(rows[2]), 'the label carries the hint glyph')
-  assertOptionTooltip(rows[2], [/自动继续生成的次数/, /写满上限直接停下/, /最多续写 3 次或 8 次/])
-  assertOptionTooltip(rows[3], [/低配线路或截断上下文/, /128K截断重答/, /全量降智拦截重答/, /只在额度胶囊上标记/])
-  assertOptionTooltip(rows[4], [/选择插件读取套餐剩余额度的方式/, /官方 CLI/, /额度仍然走本机 agy；套餐档位向官方核对一次后会一直显示/, /Cloud Code 直连/, /同时显示档位和模型权限/])
-  assertOptionTooltip(rows[5], [/识别每周与 5 小时窗口额度/, /≤ 5% \/ 10% \/ 20%/, /仅耗尽时切号/])
+  assert.ok(hint(rows[4]), 'the label carries the hint glyph')
+  assertOptionTooltip(rows[4], [/自动继续生成的次数/, /写满上限直接停下/, /最多续写 3 次或 8 次/])
+  assertOptionTooltip(rows[5], [/低配线路或截断上下文/, /128K截断重答/, /全量降智拦截重答/, /只在额度胶囊上标记/])
+  assertOptionTooltip(rows[6], [/选择插件读取套餐剩余额度的方式/, /官方 CLI/, /额度仍然走本机 agy；套餐档位向官方核对一次后会一直显示/, /Cloud Code 直连/, /同时显示档位和模型权限/])
+  assertOptionTooltip(rows[7], [/识别每周与 5 小时窗口额度/, /≤ 5% \/ 10% \/ 20%/, /仅耗尽时切号/])
 
   // The row opens the choice list inline; the current value carries the check.
-  rows[1].props.onClick()
+  rows[3].props.onClick()
   await flush()
   const options = findAll(view.tree, (node) => node.tag === 'button' && node.props['aria-checked'] !== undefined)
   assert.deepEqual(options.map(textOf), ['自动 (1M)', '900K', '512K', '256K'])
@@ -929,15 +944,77 @@ test('SettingsCard renders live settings as value rows that apply the chosen opt
   options[2].props.onClick()
   await flush()
   assert.deepEqual(JSON.parse(JSON.stringify(patches)), [{ contextWindow: 512000 }])
-  assert.match(textOf(findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)[1]), /上下文窗口512K/)
+  assert.match(textOf(findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)[3]), /上下文窗口512K/)
 
   // The list collapses after a choice and the next row applies its own patch.
   assert.equal(findAll(view.tree, (node) => node.props['aria-checked'] !== undefined).length, 0)
-  findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)[2].props.onClick()
+  findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)[4].props.onClick()
   await flush()
   findAll(view.tree, (node) => node.tag === 'button' && node.props['aria-checked'] !== undefined)[2].props.onClick()
   await flush()
   assert.deepEqual(JSON.parse(JSON.stringify(patches)), [{ contextWindow: 512000 }, { longDecodeContinuations: 8 }])
+  view.unmount()
+})
+
+test('native settings persist prompt append and edit individual or filtered exclusions without losing hidden tools', async () => {
+  const { service, patches } = recordingService()
+  const { registered, mount } = loadClientPlugin({ remoteService: service })
+  const slot = registered.get('settings.section')
+  const view = mount(slot.Component, slot.meta.inject())
+  await flush()
+  const button = text => findOne(view.tree, node => node.tag === 'button' && textOf(node) === text)
+  const click = async text => {
+    const target = button(text)
+    assert.ok(target && !target.props.disabled, text)
+    target.props.onClick()
+    await flush()
+  }
+  const checks = () => findAll(view.tree, node => node.tag === 'input' && node.props.type === 'checkbox')
+  const filter = value => findOne(view.tree, node => node.tag === 'input' && node.props.type === 'search').props.onChange({ target: { value } })
+  const lastPatch = () => JSON.parse(JSON.stringify(patches.at(-1)))
+
+  await click('追加 DSH 系统提示词关闭')
+  await click('开启')
+  assert.deepEqual(lastPatch(), { nativeAppendSystem: true })
+  await click('追加 DSH 系统提示词开启')
+  await click('关闭')
+  assert.deepEqual(lastPatch(), { nativeAppendSystem: false })
+
+  await click('排除原生工具4/4')
+  assert.match(textOf(view.tree), /保持勾选 search_web.*DSH 多源搜索插件/)
+  assert.match(textOf(view.tree), /agy 发起的审批会交给 DSH.*可能不触发审批.*不会生成完整的 DSH 工具记录/)
+  assert.match(textOf(view.tree), /read_file.*→ DSH · read/)
+  assert.match(textOf(view.tree), /search_web网页搜索→ DSH · 多源搜索（search）/)
+  assert.match(textOf(view.tree), /generate_image生成图片无对应工具/)
+  assert.deepEqual(checks().map(node => node.props.value), ['search_web', 'read_file', 'run_command', 'generate_image'])
+  assert.ok(checks().every(node => node.props.checked))
+  assert.equal(button('全部排除').props.disabled, true)
+  checks()[1].props.onChange({ target: { checked: false } })
+  assert.ok(checks().every(node => node.props.disabled), 'save must finish before a second toggle')
+  await flush()
+  assert.deepEqual(lastPatch(), { nativeExcludedTools: ['run_command', 'search_web', 'generate_image'] })
+  assert.equal(button('排除原生工具3/4').props['aria-expanded'], true)
+  assert.equal(checks()[1].props.checked, false)
+
+  filter('BASH')
+  assert.deepEqual(checks().map(node => node.props.value), ['run_command'])
+  await click('取消排除匹配项')
+  assert.deepEqual(lastPatch(), { nativeExcludedTools: ['search_web', 'generate_image'] })
+  filter('多源搜索')
+  assert.deepEqual(checks().map(node => node.props.value), ['search_web'])
+  assert.ok(checks()[0].props.checked)
+  filter('missing_tool')
+  assert.match(textOf(view.tree), /没有匹配的工具/)
+  assert.equal(button('排除匹配项').props.disabled, true)
+  filter('')
+  await click('取消全部排除')
+  assert.deepEqual(lastPatch(), { nativeExcludedTools: [] })
+  assert.ok(checks().every(node => !node.props.checked))
+  await click('全部排除')
+  assert.ok(checks().every(node => node.props.checked))
+  assert.deepEqual(lastPatch(), { nativeExcludedTools: ['search_web', 'read_file', 'run_command', 'generate_image'] })
+  await click('追加 DSH 系统提示词关闭')
+  assert.equal(checks().length, 0, 'opening another setting closes the native tool picker')
   view.unmount()
 })
 
@@ -1161,7 +1238,9 @@ test('SettingsCard switches the degraded-route level, engine mode, prompt cloaki
   const degradeRow = () => choiceRows().at(-3)
   const quotaSourceRow = () => choiceRows().at(-2)
   const quotaSwitchRow = () => choiceRows().at(-1)
-  assert.equal(choiceRows().length, 6, 'Prompt cloaking row is hidden in default native mode')
+  assert.equal(choiceRows().length, 8, 'native mode exposes prompt append and tool exclusions')
+  assert.equal(textOf(choiceRows()[1]), 'Append DSH system promptOff')
+  assert.equal(textOf(choiceRows()[2]), 'Exclude native tools4/4')
   assert.equal(choiceRows().some((node) => textOf(node).startsWith('Default effort')), false)
   assert.equal(choiceRows().some((node) => textOf(node).startsWith('Prompt cloaking')), false)
   assert.equal(textOf(degradeRow()), 'Degraded routeRe-answer on 128K truncation')
@@ -1175,7 +1254,7 @@ test('SettingsCard switches the degraded-route level, engine mode, prompt cloaki
     /Uses the DSH system prompt/,
     /Takes effect from the next message/,
   ])
-  assertOptionTooltip(choiceRows()[2], [/auto-continues when cut off/, /Stops immediately at the output limit/, /up to 3 or 8 times/])
+  assertOptionTooltip(choiceRows()[4], [/auto-continues when cut off/, /Stops immediately at the output limit/, /up to 3 or 8 times/])
   assertOptionTooltip(degradeRow(), [/suspected downgraded routes/, /128K truncation/, /Any flag/, /Observe only/])
   assertOptionTooltip(quotaSourceRow(), [/reads remaining plan quota/, /Quota stays on local agy/, /including model entitlements/])
   assertOptionTooltip(quotaSwitchRow(), [/Monitors both weekly and 5-hour quota windows/, /≤ 5% \/ 10% \/ 20%/, /Exhausted only/])
@@ -1223,6 +1302,7 @@ test('SettingsCard switches the degraded-route level, engine mode, prompt cloaki
   assert.deepEqual(JSON.parse(JSON.stringify(patches)), [{ degradeAction: 'observe' }, { quotaSource: 'cloudcode' }, { quotaSwitchThreshold: 20 }, { engineMode: 'bridge' }])
   assert.equal(textOf(engineRow()), 'Agent modeDSH (bridge)')
   assert.equal(choiceRows().length, 7)
+  assert.doesNotMatch(textOf(view.tree), /Append DSH system prompt|Exclude native tools/)
   assert.equal(textOf(cloakRow()), 'Prompt cloakingOn')
   assertOptionTooltip(cloakRow(), [/Hides DSH wording in prompts/, /splits long English words/, /verbatim with no extra token cost/])
 
@@ -1241,7 +1321,7 @@ test('SettingsCard switches the degraded-route level, engine mode, prompt cloaki
   await flush()
   findAll(view.tree, (node) => node.tag === 'button' && node.props['aria-checked'] !== undefined)[0].props.onClick()
   await flush()
-  assert.equal(choiceRows().length, 6)
+  assert.equal(choiceRows().length, 8)
   assert.equal(choiceRows().some((node) => textOf(node).startsWith('Prompt cloaking')), false)
 
   // Switching back to DSH (bridge) restores the Prompt cloaking row with its remembered Off state.
@@ -1282,9 +1362,10 @@ test('SettingsCard paints status with interactive choice rows while quota is sti
   // The status half is already on screen ...
   assert.match(textOf(view.tree), /已连接/)
   const rows = findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)
-  assert.equal(rows.length, 6, 'all six default native choice rows render before quota resolves')
+  assert.equal(rows.length, 7, 'missing tool catalog hides only the native tool picker')
   assert.deepEqual(rows.map(textOf), [
     '智能体模式Antigravity (native)',
+    '追加 DSH 系统提示词关闭',
     '上下文窗口自动 (1M)',
     '超长续写3 段',
     '降智处理128K截断重答',

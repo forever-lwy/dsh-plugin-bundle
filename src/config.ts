@@ -7,6 +7,7 @@
 
 import type { Volatile } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
+import { NATIVE_TOOL_NAMES } from './native-tools.ts'
 import { DEFAULT_FAST_DECODE_WALL_TPS, type FastDecodeCeilings } from './usage-db.ts'
 
 /** Reasoning effort ids accepted by the Antigravity ACP `thought_level` option. */
@@ -66,7 +67,7 @@ export type DegradeAction = typeof DEGRADE_ACTIONS[number]
  * - `bridge`: launch `agy acp --agent dsh-bridge`, disabling built-in tools and
  *   identity so DSH owns the system prompt and every tool call.
  * - `native`: launch `agy acp --agent dsh-native` with Antigravity's default
- *   prompt components and session working directory. DSH still owns every tool.
+ *   prompt components and session working directory. Built-ins are disabled unless explicitly selected.
  */
 export const ENGINE_MODES = ['bridge', 'native'] as const
 /** One Antigravity ACP agent engine mode. */
@@ -150,6 +151,10 @@ export interface Config {
   fastDecodeWallTps: Volatile<FastDecodeCeilings>
   /** Agent engine mode (`bridge` or `native`); see {@link ENGINE_MODES}. */
   engineMode: Volatile<EngineMode>
+  /** Include DSH's full agent-loop instructions alongside the native system prompt. */
+  nativeAppendSystem: Volatile<boolean>
+  /** Disabled built-ins. The effective allowlist is restricted to known CLI tools. */
+  nativeExcludedTools: Volatile<string[]>
   /** Whether to rewrite known DSH prompt sentences and insert zero-width spaces into prose words in `bridge` mode (ignored in `native` mode). */
   promptCloak: Volatile<boolean>
   /** How plan quota is queried (`cli` or `cloudcode`); see {@link QUOTA_SOURCES}. */
@@ -207,6 +212,8 @@ export const Config: z<Config> = z.object({
     argon: z.number().min(0).default(DEFAULT_FAST_DECODE_WALL_TPS.argon),
   }).default({})),
   engineMode: maybeVolatile(z.union(ENGINE_MODES).default('native')),
+  nativeAppendSystem: maybeVolatile(z.boolean().default(false)),
+  nativeExcludedTools: maybeVolatile(z.array(z.union(NATIVE_TOOL_NAMES)).default([...NATIVE_TOOL_NAMES])),
   promptCloak: maybeVolatile(z.boolean().default(true)),
   quotaSource: maybeVolatile(z.union(QUOTA_SOURCES).default('cli')),
   quotaSwitchThreshold: maybeVolatile(z.number().step(1).min(0).max(50).default(DEFAULT_QUOTA_SWITCH_THRESHOLD)),

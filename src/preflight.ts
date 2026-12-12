@@ -13,10 +13,12 @@ import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, read
 import { homedir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import type { EngineMode } from './config.ts'
+import { readPluginVersion } from './run-fingerprint.ts'
 
 /** Agent id installed in the isolated home. */
 export const BRIDGE_AGENT = 'dsh-bridge'
 export const NATIVE_AGENT = 'dsh-native'
+export const REVIEW_AGENT = 'dsh-native-review'
 /** Minimum official CLI version supporting `agy acp --process-per-session`. */
 export const MIN_AGY_VERSION: readonly [number, number, number] = [1, 4, 12]
 /** Default model display name pre-seeded into isolated `settings.json` files. */
@@ -444,11 +446,11 @@ export function syncOAuthToken(home: string, userHome: string = homedir(), mirro
 }
 
 /**
- * Both agents delegate tool execution to the DSH loop. Only bridge replaces
+ * Native defaults to DSH tools, with an optional CLI allowlist. Only bridge replaces
  * Antigravity's default prompt components. Keep the inactive agent out of
  * discovery when switching modes in the same account home.
  */
-export function syncBridgeAgent(home: string, engineMode: EngineMode): void {
+export function syncBridgeAgent(home: string, engineMode: EngineMode, nativeTools: readonly string[] = []): void {
   const native = engineMode === 'native'
   const name = native ? NATIVE_AGENT : BRIDGE_AGENT
   const inactive = native ? BRIDGE_AGENT : NATIVE_AGENT
@@ -457,9 +459,12 @@ export function syncBridgeAgent(home: string, engineMode: EngineMode): void {
   const pluginDir = join(home, 'config', 'plugins', name)
   const agentDir = join(pluginDir, 'agents')
   mkdirSync(agentDir, { recursive: true })
-  writeIfChanged(join(pluginDir, 'plugin.json'), `${JSON.stringify({ name }, null, 2)}\n`)
+  writeIfChanged(join(pluginDir, 'plugin.json'), `${JSON.stringify({ name, version: readPluginVersion() }, null, 2)}\n`)
+  const allowed = native ? nativeTools : []
   const body = native
-    ? ['Use only the DSH MCP tools offered for this session. DSH manages workspace access and tool approvals.']
+    ? [allowed.length
+        ? 'Only use enabled built-ins and the DSH MCP tools offered for this session. Respect DSH approvals and workspace restrictions.'
+        : 'Use only the DSH MCP tools offered for this session. DSH manages workspace access and tool approvals.']
     : [
         '<identity>',
         'You are Antigravity, a powerful agentic AI coding assistant designed by the Google DeepMind team working on Advanced Agentic Coding.',
@@ -471,7 +476,7 @@ export function syncBridgeAgent(home: string, engineMode: EngineMode): void {
     '---',
     `name: ${name}`,
     'description: "Primary agent with DSH-managed tools"',
-    'tools: []',
+    `tools: ${JSON.stringify(allowed)}`,
     `excludeDefaultComponents: ${!native}`,
     'mainAgent: true',
     ...(native ? ['subagent: false', 'commandExecutionPolicy: "off"'] : []),
@@ -479,6 +484,19 @@ export function syncBridgeAgent(home: string, engineMode: EngineMode): void {
     ...body,
     '',
   ].join('\n'))
+  const reviewFile = join(agentDir, `${REVIEW_AGENT}.md`)
+  if (allowed.length) {
+    // A reviewer must never inherit tools from the main account's agent.
+    writeIfChanged(reviewFile, [
+      '---', `name: ${REVIEW_AGENT}`, 'description: "DSH auxiliary requests without tools"',
+      'tools: []', 'excludeDefaultComponents: false', 'mainAgent: true',
+      'subagent: false', 'commandExecutionPolicy: "off"', '---',
+      'Follow the supplied instructions. No tools are available.', '',
+    ].join('\n'))
+  } else if (native && existsSync(reviewFile)) {
+    rmSync(reviewFile)
+  }
+  syncAcpPermissions(home, allowed)
 }
 
 /**
@@ -489,15 +507,15 @@ export function syncBridgeAgent(home: string, engineMode: EngineMode): void {
  * @param engineMode - active ACP engine mode (`'native'` by default).
  * @returns the empty workspace directory used as every session's cwd.
  */
-export function prepareHome(home: string, userHome: string = homedir(), engineMode: EngineMode = 'native'): string {
-  syncBridgeAgent(home, engineMode)
+export function prepareHome(home: string, userHome: string = homedir(), engineMode: EngineMode = 'native', nativeTools: readonly string[] = []): string {
   const appData = join(home, 'agy')
   mkdirSync(join(appData, 'conversations'), { recursive: true })
   mkdirSync(join(home, 'antigravity', 'conversations'), { recursive: true })
   syncOAuthToken(home, userHome)
   const hostUseAiCredits = readHostUseAiCredits(userHome)
   seedHostAiCreditsConfig(join(home, 'config', 'config.json'), hostUseAiCredits)
-  seedCliSettingsFile(join(appData, 'settings.json'), userHome, hostUseAiCredits, true)
+  seedCliSettingsFile(join(appData, 'settings.json'), userHome, hostUseAiCredits)
+  syncBridgeAgent(home, engineMode, nativeTools)
   const defaultCliAppData = join(home, 'antigravity-cli')
   mkdirSync(defaultCliAppData, { recursive: true })
   seedCliSettingsFile(join(defaultCliAppData, 'settings.json'), userHome, hostUseAiCredits)
@@ -570,21 +588,49 @@ function seedHostAiCreditsConfig(configPath: string, useAiCredits: boolean | und
   )
 }
 
-// ACP can execute workspace operations without sending request_permission.
-// Deny local access in the provider's --app-data-dir as a second line of
-// defence if a CLI version adds default tools to the empty agent allowlist.
-// Do not change the user's CLI permissions or pre-approve MCP calls.
-function acpPermissions(raw: unknown): Record<string, unknown> {
+// Some agy actions can run without an ACP request. Ask for selected operations
+// explicitly and deny the rest. Keep pre-existing rules in the isolated home.
+function syncAcpPermissions(home: string, tools: readonly string[]): void {
+  const file = join(home, 'agy', 'settings.json')
+  if (!existsSync(file)) return
+  const settings = readJson(file)
+  const raw = settings.permissions
   const existing = raw !== null && typeof raw === 'object' && !Array.isArray(raw)
     ? raw as Record<string, unknown> : {}
-  const deny = new Set<unknown>(Array.isArray(existing.deny) ? existing.deny : [])
-  for (const action of ['read_file', 'write_file', 'command', 'unsandboxed', 'read_url', 'execute_url']) {
-    deny.add(`${action}(*)`)
+  const rules: Record<string, string[]> = {
+    read_file: ['read_file', 'list_dir', 'find_by_name', 'grep_search'],
+    write_file: ['write_file', 'edit_file'],
+    command: ['run_command'],
+    unsandboxed: [],
+    read_url: ['read_url_content', 'search_web'],
+    execute_url: [],
   }
-  return { ...existing, deny: [...deny] }
+  const marker = join(home, 'agy', '.dsh-permissions.json')
+  const previous = readJson(marker)
+  // 0.5.0 appended this exact set as a block, before recording ownership.
+  // Never remove a partial or individually configured deny list.
+  const legacy = Object.keys(rules).map(action => `${action}(*)`)
+  if (!existsSync(marker) && Array.isArray(existing.deny)
+    && JSON.stringify(existing.deny.slice(-legacy.length)) === JSON.stringify(legacy)) {
+    previous.deny = legacy
+  }
+  const managed: Record<string, string[]> = {}
+  const permissions = { ...existing }
+  for (const kind of ['deny', 'ask']) {
+    const prior = previous[kind]
+    const old: unknown[] = Array.isArray(existing[kind]) ? existing[kind] : []
+    const retained = new Set(old.filter(v => !Array.isArray(prior) || !prior.includes(v)))
+    const add = Object.entries(rules)
+      .filter(([, names]) => names.some(name => tools.includes(name)) === (kind === 'ask'))
+      .map(([action]) => `${action}(*)`).filter(v => !retained.has(v))
+    managed[kind] = add
+    if (retained.size || add.length || Array.isArray(existing[kind])) permissions[kind] = [...retained, ...add]
+  }
+  writeIfChanged(file, `${JSON.stringify({ ...settings, permissions }, null, 2)}\n`)
+  writeIfChanged(marker, `${JSON.stringify(managed)}\n`)
 }
 
-function seedCliSettingsFile(settingsPath: string, userHome: string, hostUseAiCredits?: boolean, acp = false): void {
+function seedCliSettingsFile(settingsPath: string, userHome: string, hostUseAiCredits?: boolean): void {
   const settings = readJson(settingsPath)
   const hostCliSettings = readJson(join(userHome, '.gemini', 'antigravity-cli', 'settings.json'))
   const rawModel = typeof settings.model === 'string' ? settings.model.trim() : ''
@@ -606,7 +652,6 @@ function seedCliSettingsFile(settingsPath: string, userHome: string, hostUseAiCr
       ...(useG1Credits !== undefined ? { useG1Credits } : {}),
       contextWindow,
       model,
-      ...(acp ? { permissions: acpPermissions(settings.permissions) } : {}),
       toolPermission: 'request-review',
       agentMode: '',
     }, null, 2)}\n`,

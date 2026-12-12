@@ -25,6 +25,8 @@ export interface AccountSlot {
   starting: Promise<AcpProcess> | undefined
   /** Engine mode the running ACP front was started with, or undefined while idle. */
   engineMode: EngineMode | undefined
+  nativeTools?: readonly string[]
+  launch?: symbol
   /** Working directory the running ACP front process was spawned in, or undefined while idle. */
   frontCwd: string | undefined
   state: 'idle' | 'starting' | 'ready' | 'error'

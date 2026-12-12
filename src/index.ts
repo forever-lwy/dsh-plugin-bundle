@@ -128,6 +128,30 @@ export function liveAccounts(
   }
 }
 
+/** Native ACP calls have no DSH tool card. Include the arguments in the
+ * approval reason so both the user and an approval plugin can review them. */
+export async function approveNativeTool(
+  ctx: Context, sessionId: string, toolName: string, details: string, signal: AbortSignal,
+): Promise<boolean> {
+  if (!sessionId || !toolName || !details.trim() || signal.aborted) return false
+  try {
+    const agents = ctx.get('agents') as { get(id: string): object | undefined } | undefined
+    const approval = ctx.get('approval') as {
+      request(input: { agent: object; toolName: string; reason: string; signal: AbortSignal }): Promise<string>
+    } | undefined
+    const agent = agents?.get(sessionId)
+    if (!agent || !approval) return false
+    const outcome = await approval.request({
+      agent, toolName, signal,
+      reason: `Antigravity 原生工具 ${toolName} 将由 agy 直接执行，未经 DSH 沙箱限制。调用参数 ${details}`,
+    })
+    return outcome === 'allowed-once' && !signal.aborted && agents?.get(sessionId) === agent
+  } catch {
+    // The turn may already have closed, or the approval service may have unloaded.
+    return false
+  }
+}
+
 /**
  * Plugin entry.
  * @param ctx - plugin context.
@@ -156,6 +180,8 @@ export function apply(ctx: Context, config: Config): void {
     degradeAction: config.degradeAction,
     fastDecodeWallTps: config.fastDecodeWallTps,
     engineMode: config.engineMode,
+    nativeAppendSystem: config.nativeAppendSystem,
+    nativeExcludedTools: config.nativeExcludedTools,
     promptCloak: config.promptCloak,
     quotaSource: config.quotaSource,
     quotaSwitchThreshold: config.quotaSwitchThreshold,
@@ -247,6 +273,7 @@ export function apply(ctx: Context, config: Config): void {
       warn: message => ctx.logger.warn(message),
     },
     onModelsChanged: () => ctx.emit('llm/models-updated', config.provider),
+    approveNative: (sessionId, toolName, details, signal) => approveNativeTool(ctx, sessionId, toolName, details, signal),
     isSubagentSession: (sessionId) => {
       const sessions = ctx.get('sessions') as { get?(id: string): { header?: { origin?: string; parentSession?: string } } | undefined } | undefined
       const header = sessions?.get?.(sessionId)?.header

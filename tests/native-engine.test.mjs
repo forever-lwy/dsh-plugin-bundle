@@ -992,3 +992,125 @@ test('isolated ACP denies local operations even without an ACP prompt, without c
     deny: [...permissions.deny, 'read_file(*)', 'write_file(*)', 'command(*)', 'unsandboxed(*)', 'read_url(*)', 'execute_url(*)'],
   })
 })
+
+test('native exclusion settings replace overlapping tools, retain DSH search, and isolate auxiliary prompts', async () => {
+  const approvals = []
+  const { adapter, runtime, home, prompts, argvs, mcps } = makeRuntime({
+    host: { approveNative: async (session, name, details, signal) => {
+      approvals.push({ session, name, args: JSON.parse(details).rawInput, aborted: signal.aborted })
+      return name === 'read_file'
+    } },
+  })
+  const defaults = runtime.status()
+  assert.deepEqual(defaults.nativeExcludedTools, defaults.nativeToolOptions.map(t => t.name))
+  assert.deepEqual(current(Config({}).nativeExcludedTools), defaults.nativeExcludedTools)
+  assert.equal(defaults.nativeAppendSystem, false)
+  assert.equal(current(Config({}).nativeAppendSystem), false)
+  const tools = ['read', 'write', 'edit', 'bash', 'glob', 'grep', 'fetch', 'search', 'web_search', 'todo_write'].map(name => schema(name))
+  tools.find(t => t.name === 'search').parameters.properties = { queries: { type: 'array' } }
+  tools.find(t => t.name === 'fetch').parameters.properties = { urls: { type: 'array' } }
+  const request = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'profile', tools }
+  const send = text => collect(adapter.stream({ ...request, messages: [dshSysMsg(), user('u1', text)] }))
+  const retained = ['read_file', 'run_command', 'list_dir']
+  const exclusions = defaults.nativeExcludedTools.filter(name => !retained.includes(name))
+  runtime.configure({ nativeAppendSystem: true, nativeExcludedTools: exclusions })
+  const nativePath = join(home, 'config', 'plugins', 'dsh-native', 'agents')
+  const readAgent = name => readFileSync(join(nativePath, name + '.md'), 'utf8')
+  const permissions = () => JSON.parse(readFileSync(join(home, 'agy', 'settings.json'), 'utf8')).permissions
+  const directives = [
+    { name: 'read_file', kind: 'read', rawInput: { Path: 'sample' } },
+    { name: 'run_command', kind: 'execute', rawInput: { CommandLine: 'pwd' } },
+    { name: 'search_web', rawInput: { query: 'news' } },
+    { name: 'generate_image', rawInput: { prompt: 'sky' } },
+  ].map(spec => 'BUILTIN ' + JSON.stringify(spec)).join('\n')
+  const first = await send(directives)
+  assert.match(textOf(first), /BUILTIN\(read_file\)=ALLOWED:allow/)
+  for (const name of ['run_command', 'search_web', 'generate_image']) assert.ok(textOf(first).includes('BUILTIN(' + name + ')=PERMISSION_REJECTED'))
+  assert.deepEqual(approvals, [
+    { session: 'profile', name: 'read_file', args: { Path: 'sample' }, aborted: false },
+    { session: 'profile', name: 'run_command', args: { CommandLine: 'pwd' }, aborted: false },
+  ])
+  const list = JSON.parse(readAgent('dsh-native').match(/^tools: (.*)$/m)[1])
+  assert.deepEqual(new Set(list), new Set(retained))
+  assert.deepEqual(permissions().ask, ['read_file(*)', 'command(*)'])
+  assert.ok(permissions().deny.includes('write_file(*)'))
+  assert.deepEqual(prompts()[0].tools, ['write', 'edit', 'glob', 'grep', 'fetch', 'search', 'web_search', 'todo_write', 'dsh_await_result', 'dsh_call_tool'])
+  assert.match(prompts()[0].system, /powered by DeepSeek Harness/)
+  assert.match(prompts()[0].system, /prefer .mcp_dsh_search./)
+  assert.match(prompts()[0].system, /prefer .mcp_dsh_fetch./)
+
+  await collect(adapter.stream({
+    provider: request.provider, model: request.model, system: 'Review this tool.',
+    messages: [user('review', 'Check the proposed operation.')],
+  }))
+  assert.equal(argvs()[1][argvs()[1].indexOf('--agent') + 1], 'dsh-native-review')
+  assert.match(readAgent('dsh-native-review'), /^tools: \[\]$/m)
+  assert.equal(prompts()[1].system, 'Review this tool.')
+  assert.deepEqual(prompts()[1].tools, [])
+  assert.equal(mcps()[1].url, undefined)
+
+  runtime.configure({ nativeAppendSystem: false })
+  await send('Next turn without the prompt')
+  assert.equal(argvs().length, 2)
+  assert.doesNotMatch(prompts()[2].system, /powered by DeepSeek Harness/)
+  assert.match(prompts()[2].system, /prefer .mcp_dsh_search./)
+  runtime.configure({ nativeExcludedTools: defaults.nativeExcludedTools })
+  await send('Restore DSH defaults')
+  assert.equal(argvs().length, 3)
+  assert.match(readAgent('dsh-native'), /^tools: \[\]$/m)
+  assert.ok(permissions().deny.includes('command(*)'))
+  assert.ok(!permissions().ask?.length)
+  assert.ok(prompts()[3].tools.includes('read') && prompts()[3].tools.includes('bash'))
+})
+
+test('switching native tools invalidates persisted ACP tools and restores the DSH equivalents on disk resume', async () => {
+  const first = makeRuntime()
+  const excluded = first.runtime.status().nativeExcludedTools.filter(name => name !== 'edit_file')
+  first.runtime.configure({ nativeExcludedTools: excluded })
+  const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'resume-tools', tools: [schema('read'), schema('edit')] }
+  const input = user('u1', 'Initial')
+  const result = await collect(first.adapter.stream({ ...base, messages: [input] }))
+  assert.ok(!first.prompts()[0].tools.includes('edit'))
+  await first.runtime.dispose()
+  const second = makeRuntime({ config: { home: first.home } })
+  await collect(second.adapter.stream({ ...base, messages: [input, assistantFrom('a1', result), user('u2', 'Continue')] }))
+  assert.equal(second.mcps()[0].op, 'new')
+  assert.ok(second.prompts()[0].tools.includes('edit'))
+  assert.match(second.prompts()[0].text, /<dsh_history>[\s\S]*Initial/)
+})
+
+test('bridge ignores native settings, even when changed between two requests', async () => {
+  const { runtime, adapter, prompts, argvs } = makeRuntime({ config: { engineMode: 'bridge', nativeExcludedTools: [] } })
+  const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'bridge-options', tools: [schema('read'), schema('bash')] }
+  const messages = [dshSysMsg(), user('u1', 'First')]
+  const result = await collect(adapter.stream({ ...base, messages }))
+  runtime.configure({ nativeAppendSystem: true, nativeExcludedTools: ['search_web'] })
+  await collect(adapter.stream({ ...base, messages: [...messages, assistantFrom('a1', result), user('u2', 'Next')] }))
+  assert.equal(argvs().length, 1)
+  assert.equal(prompts()[0].session, prompts()[1].session)
+  assert.ok(prompts()[0].tools.includes('read') && prompts()[0].tools.includes('bash'))
+})
+
+test('switching native permissions migrates the complete 0.5.0 block while preserving independent deny rules', () => {
+  const home = makeTempDir('agy-auth-migration-')
+  const file = join(home, 'agy', 'settings.json')
+  const independent = ['mcp(foreign/*)', 'command(sudo)']
+  const legacy = ['read_file(*)', 'write_file(*)', 'command(*)', 'unsandboxed(*)', 'read_url(*)', 'execute_url(*)']
+  mkdirSync(dirname(file), { recursive: true })
+  writeFileSync(file, JSON.stringify({ permissions: { deny: [...independent, ...legacy] } }))
+  prepareHome(home, home, 'native', ['run_command'])
+  const read = () => JSON.parse(readFileSync(file)).permissions
+  assert.deepEqual(read().ask, ['command(*)'])
+  assert.deepEqual(read().deny, [...independent, ...legacy.filter(v => v !== 'command(*)')])
+  prepareHome(home, home, 'bridge')
+  assert.deepEqual(read().deny, [...independent, ...legacy])
+  assert.ok(!read().ask?.length)
+
+  const other = makeTempDir('agy-auth-managed-')
+  const second = join(other, 'agy', 'settings.json')
+  mkdirSync(dirname(second), { recursive: true })
+  writeFileSync(second, JSON.stringify({ permissions: { deny: ['command(*)'] } }))
+  prepareHome(other, other, 'native')
+  prepareHome(other, other, 'native', ['run_command'])
+  assert.ok(JSON.parse(readFileSync(second)).permissions.deny.includes('command(*)'))
+})

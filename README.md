@@ -1,6 +1,6 @@
 # @forever-lwy/dsh-llm-antigravity-acp
 
-把本机已登录的 Google Antigravity CLI（`agy`）作为 DeepSeek Harness 的一级模型 provider 接入。模型出现在输入框右下角的模型选择器里，与 DeepSeek、GLM 等直连 provider 同级使用；工具、权限、压缩、子代理全部由 DSH 负责。
+把本机已登录的 Google Antigravity CLI（`agy`）作为 DeepSeek Harness 的一级模型 provider 接入。模型出现在输入框右下角的模型选择器里，与 DeepSeek、GLM 等直连 provider 同级使用；默认由 DSH 执行工具、检查权限、管理压缩和子代理。
 
 ## 使用前请先看
 
@@ -28,7 +28,7 @@ flowchart LR
 | 工具 | DSH 工具经每会话独立的 MCP 端点暴露为 `mcp_dsh_<name>`，超出 eager 阈值的工具完整描述同步写入 `<mcp_tool_contracts>` 或 `<harness_tool_contracts>`；声明 `toolUpdate: in-history`，中途动态增删工具通过 `<harness_tool_update>` 与 `dsh_call_tool` 原地执行，让同一 ACP 会话的前缀保持稳定 |
 | 长时工具 | agy 对单次 MCP 调用有 180 秒上限且 Gemini 隐式缓存存在空闲 TTL；默认超过 85 秒（`relayAfterMs`）的调用先返回“仍在运行”提示，模型调用 `dsh_await_result` 继续等待同一结果并刷新缓存活跃度，DSH 侧只看到一次工具调用 |
 | 历史 | 同一 DSH 会话持续复用同一 ACP 会话，并在 `session-index.json` 持久化绑定，空闲回收或 DSH 重启后经原生 `session/load` 恢复原 SQLite 会话与 `thoughtSignature`；在上下文压缩、切换提供商或历史改写时以 `<dsh_history>` 转录重建（解锁时预算 2.2MB，未解锁时 160KB） |
-| 系统提示 | 首次经 `_meta.antigravity.systemPrompt.append` 注入，同时将首轮 `AGENTS.md`（`agent-instructions`）提升至 `<user_rules>` 系统级槽位；在 `native` 下仅转发当前沙箱说明和团队身份等会话信息，`bridge` 下以 `<system_update>` 增量发送系统提示更新。`bridge` 模式的隔离 agent 带 Antigravity `<identity>` 头。`bridge`（DSH 提示）模式下默认开启「提示词混淆」（`promptCloak: true`，可在设置页关闭），在送出前改写已知特征英文句（`@` 路径说明、Harness 身份句、RFC 2119 首行、Web GUI 段落的 `The browser provides no implicit DOM…` 句），并在系统提示词与工具描述的 5 字母以上英文散文词中插入零宽空格；`native`（Antigravity 原生提示）模式下强制不做混淆、原样发送，并在设置页隐藏该开关；工具名、`mcp_dsh_` 前缀、参数名、代码片段和路径始终保持原样 |
+| 系统提示 | 首次经 `_meta.antigravity.systemPrompt.append` 注入，同时将首轮 `AGENTS.md`（`agent-instructions`）提升至 `<user_rules>` 系统级槽位；`native` 默认保留沙箱说明和团队身份等会话信息，可另行追加 DSH 系统提示。`bridge` 和启用追加的 `native` 以 `<system_update>` 增量发送后续系统提示更新。`bridge` 模式的隔离 agent 带 Antigravity `<identity>` 头。`bridge`（DSH 提示）模式下默认开启「提示词混淆」（`promptCloak: true`，可在设置页关闭），在送出前改写已知特征英文句（`@` 路径说明、Harness 身份句、RFC 2119 首行、Web GUI 段落的 `The browser provides no implicit DOM…` 句），并在系统提示词与工具描述的 5 字母以上英文散文词中插入零宽空格；`native`（Antigravity 原生提示）模式下强制不做混淆、原样发送，并在设置页隐藏该开关；工具名、`mcp_dsh_` 前缀、参数名、代码片段和路径始终保持原样 |
 
 > 背景：早期 Antigravity ACP 服务按 `clientInfo.name` 白名单下发第三方模型（[antigravity-cli#1318](https://github.com/google-antigravity/antigravity-cli/issues/1318)）；实测 `agy` 1.5.5 对 `antigravity`、`jetbrains.dsh` 与任意名称均下发 Claude 与 GPT-OSS。插件在 `native` 模式下以 `deepseek-harness` 标识握手并保留 `agy` 默认 `User-Agent`，在 `bridge` 模式下使用 `antigravity` 标识。模型与套餐矩阵见 [Choose a model](https://antigravity.google/docs/models/)。
 
@@ -37,22 +37,36 @@ flowchart LR
 | 项目 | `native`（默认） | `bridge` |
 |---|---|---|
 | 启动参数 | `--agent dsh-native` | `--agent dsh-bridge` |
-| 系统提示 | 保留 Antigravity 默认组件，附加工作区规则和工具指引 | 关闭默认组件，采用 DSH 的完整系统提示 |
+| 系统提示 | 保留 Antigravity 默认组件、工作区规则和工具指引，可追加 DSH 系统提示 | 关闭默认组件，采用 DSH 的完整系统提示 |
 | 会话工作目录 | 绑定 DSH 当前目录 | 绑定账号隔离目录 |
 | 提示词混淆 | 始终关闭 | 可配置 |
-| 文件、命令及其他工具 | DSH 审批和执行 | DSH 审批和执行 |
+| 文件、命令及其他工具 | 默认由 DSH 执行，可逐项保留 agy 原生工具 | DSH 审批和执行 |
+
+### Native 工具和提示词
+
+在「智能体模式」选择 Native，展开「排除原生工具」。**勾选表示排除**。默认勾选全部，保留原生提示、会话和工作目录。只想优先使用多源搜索时，保持默认即可。
+
+| 设置 | 效果 |
+|---|---|
+| 追加 DSH 系统提示词 | 默认关闭。开启后原样追加 DSH 的系统提示和已启用插件提供的指引，并按顺序转发中途更新。两种状态都保留工作区规则和工具指引。 |
+| 勾选 `search_web` | 禁用 agy 内置搜索。会话提供多源搜索插件时，提示模型优先调用 `search`，支持识别改名后的工具。 |
+| 勾选 `read_url_content` | 禁用 agy 读取网页。优先用多源搜索的 `fetch` 读取原文。这一项可以和搜索分开设置。 |
+| 勾选 `read_file`、`write_file`、`edit_file`、`run_command` | 分别使用 DSH 的 `read`、`write`、`edit`、`bash`。只有 DSH 向当前会话提供的工具才可用。 |
+| 勾选没有对应工具的项目 | 直接从 agy 可用工具中移除，例如 `generate_image`。独立的 DSH 插件仍由 DSH 控制。 |
+
+多源搜索偏好独立于系统提示词开关。插件根据本次实际提供的工具生成指引，优先匹配多源搜索参数，缺少时可使用 DSH 的 `web_search` 和 `web_fetch`。工具停用后不再推荐。请在没有运行中任务时调整设置。修改提示词会重建 Native 会话，修改工具还会重建插件的 ACP 进程，下一轮从 DSH 记录恢复。
 
 ### 工作区权限和自动审批
 
-两种模式都通过 [自定义 agent 的工具清单](https://antigravity.google/docs/subagents/) 设定 `tools: []`。插件只把 DSH 当前提供的工具经 MCP 交给模型，包括 `read`、`write`、`edit`、`bash`、`glob`、`grep`、`working_directory` 和后台任务等。DSH 未提供的操作不能交回 agy 执行。
+插件用[自定义 agent 的工具清单](https://antigravity.google/docs/subagents/)明确指定允许的原生工具。默认 Native 和 Bridge 都写入 `tools: []`。例如模型调用 `mcp_dsh_bash` 时，插件挂起调用并向 DSH 输出带原始参数的 `bash` 工具块。DSH 按会话的工作区权限、工具规则和审批设置决定执行或拒绝，再把结果发回 ACP。
 
-以 `bash` 为例，模型调用 `mcp_dsh_bash`，插件挂起调用并向 DSH 输出带原始参数的 `bash` 工具块。DSH 按当前会话的权限、工具规则和审批设置决定执行或拒绝，再把结果发回 ACP。向 ACP 放行一次 MCP 转接只允许把请求送到 DSH。工作区和提权范围由 DSH 在执行时检查。插件会拒绝 agy 的内置工具请求，并在隔离目录的 `agy/settings.json` 中加入[本地文件、命令及 URL 操作的拒绝规则](https://antigravity.google/docs/permissions/)，覆盖 CLI 可能自行放行的操作。
+**取消勾选的原生工具由 agy 执行。** 插件只在隔离目录中调整 [agy 权限规则](https://antigravity.google/docs/permissions/)，对允许的文件、命令或网页操作要求询问。收到 ACP 审批请求时，插件核对工具名、调用记录和参数，向 DSH 发起单次审批。缺少审批服务、参数冲突或审批未通过时拒绝。原生操作不经过 DSH 工具沙箱，agy 也可能不发起审批，DSH 无法为它生成完整的工具卡片。需要严格工作区权限、逐次审批和跨模型记录时，请保持相应原生工具勾选。
 
-启用 `@forever-lwy/dsh-auto-review` 后，继续在 DSH 的权限菜单中选择审批方式。是否逐次审查取决于该插件的“逐次把关”和免审工具设置。需要每次检查命令时，可将“逐次把关”设为“始终”，并选择“模型审批”。审查模型也可以选择 Antigravity。无工具的独立审查请求保留审查提示，不挂载 DSH 工具。
+启用 `@forever-lwy/dsh-auto-review` 后，继续在 DSH 的权限菜单中选择审批方式。是否逐次审查取决于该插件的“逐次把关”和免审工具设置。需要每次检查命令时，可将“逐次把关”设为“始终”，并选择“模型审批”。审查模型也可以选择 Antigravity。无工具的独立审查请求保留审查提示，不挂载 DSH 工具。主会话启用原生工具时，审查会话使用单独的无工具 agent。
 
 ### 模型交接
 
-- DSH 以正常工具卡片记录调用、参数、结果和错误状态。可在工具结果写入后，在原会话切换提供商继续。接手模型可见 DSH 保留的历史，仍受上下文压缩、工具输出限制及各提供商的消息处理规则影响。
+- 由 DSH 执行的操作以工具卡片记录调用、参数、结果和错误状态。可在工具结果写入后，在原会话切换提供商继续。接手模型可见 DSH 保留的历史，仍受上下文压缩、工具输出限制及各提供商的消息处理规则影响。
 - 其他提供商接到这次工具结果时，插件释放正在等待回填的 ACP 会话。切回 Antigravity 后，插件按 DSH 历史重建，包含中途其他模型的回答和工具结果。
 - 第一次从上游版迁移时，旧版原生工具绑定会失效。仅存在于旧 agy 会话中的内部步骤无法补录。切换模式也会重建会话。
 
@@ -71,7 +85,7 @@ flowchart LR
 | 取消与重试 | 取消发送 `session/cancel` 并释放挂起调用；错误映射到 `AUTH` / `QUOTA` / `RATE_LIMIT` / `TIMEOUT` / `TRANSPORT` / `SERVER`，由 `dsh-llm-retry` 退避重试。对话进行中切换智能体模式、提示词混淆或移除账号时，当前步骤以 `TRANSPORT` 立即结束并由 DSH 按新配置自动重试；`agy` 自身重试耗尽后输出的 `⚠ RESOURCE_EXHAUSTED (code 429)` 按 `RATE_LIMIT` 处理（换号或重试），不会当作回答显示 |
 | 额度 | 输入框旁药丸默认优先显示当前模型组每周剩余比例；当 5 小时窗口归零（`≤ 0.5%`）或进入低余量瓶颈（`< 15%` 且低于每周）时，药丸自动切换为显示 5 小时瓶颈并变红预警。点击展开可查看每周主卡与 5 小时次行详情及重置倒计时（默认 `quotaSource: cli` 仅调官方 `agy -p /usage --output-format json`，不读取 OAuth 凭据也不消耗模型额度，套餐档位向官方核对一次后本地缓存复用；切到 `cloudcode` 时直连 Cloud Code PA 接口并附加套餐徽标与预拉取模型权限）；药丸每 30 秒同步缓存状态，按**当前选中模型**用调度器同一规则解析服务账号后只读该账号自己的窗口，展开面板标注数字所属账号与套餐；账号未开通该模型时显示「未开通」而不是任何百分比；切换模型时旧读会被清空并按模型丢弃迟到的应答 |
 | 降级线路判定与自动重答 | Gemini 4 旗舰（Hydrogen / Neon / Carbon / Argon）的每次生成都会留下 `gen_metadata` 账单，插件据此检查五类信号：128K 截断、缓存断崖、解码过快（按 wall 速度与该模型的上限比较，上限见 `fastDecodeWallTps`；正文常在思考后一次性吐出，不看正文 stream 速度）、2048 块缓存、High 及以上档位零思考。128K 截断单独即判为降级；其余信号在正常线路上也会单独出现，同一步至少命中两类才判为降级。默认上限取官方 Antigravity App 本地 60 天会话中各模型 wall 速度的 p99 再上浮约 20%（Hydrogen 274→330、Neon 146→175、Carbon 106→130、Argon 97→120 tok/s）；按这套规则，官方 App 的 Hydrogen 步骤误判率从 9.1% 降到 0.07%。判定点有两个：回答结束时，以及工具调用执行前。指纹只是对线路的统计推断，并不能证明这次回答质量差，所以是否干预由 `degradeAction` 决定，可在设置页「降智处理」行即时切换，无需重启。默认 `truncation`：只有计费输入被截到 128K 上限（`context_truncated`）时才拒收并重答，因为这说明模型没有看到完整请求。其余判定只记录、在额度胶囊里显示，回答照常交付，工具调用照常交给 DSH，并继续受 DSH 原有权限和审批约束。`observe` 只记录，从不拒收。`legacy` 对任何降级判定都拒收。拒收后本步以 `DEGRADED_ROUTE` 失败，DSH 的模型请求重试层约 1 秒后重跑同一步，插件在原 ACP 会话里发出重答指令。以下两种情况会换新会话重发：首轮刚被拦下、会话还没完成过一轮时，原样重发原问题；同会话重答已失败一次时，换一个带 `[reanswer:…]` 标记的新会话，并全量回放对话历史。预算有两层：同一请求最多 4 次，同一用户轮次的所有工具步骤合计最多 4 次。预算用满后，文字回答和工具调用都照常交付，并标记可能降级，不再以错误中止任务。整个过程不让账号冷却、不换号 |
-| 设置行 | 智能体模式、提示词混淆（仅 bridge 显示）、上下文窗口、超长续写、降智处理、额度查询、额度切号在设置页使用统一行式控件：左侧标签、右侧当前值与 `›`，点开在同一张卡片内展开候选值（当前项打勾），选中即通过 `configure` 生效；其中「超长续写」仅在设置页卡片内提供，输入框模型菜单只保留「上下文」。显示别名在同一张卡片里编辑：分组名和各模型显示名只改菜单文案，路由 id 不变；保存失败时保留草稿 |
+| 设置行 | 智能体模式、追加 DSH 系统提示词和排除原生工具（仅 native 显示）、提示词混淆（仅 bridge 显示）、上下文窗口、超长续写、降智处理、额度查询、额度切号在设置页使用统一行式控件：左侧标签、右侧当前值与 `›`，点开在同一张卡片内展开候选值（当前项打勾），选中即通过 `configure` 生效；其中「超长续写」仅在设置页卡片内提供，输入框模型菜单只保留「上下文」。显示别名在同一张卡片里编辑：分组名和各模型显示名只改菜单文案，路由 id 不变；保存失败时保留草稿 |
 
 ## 多账号
 
@@ -133,7 +147,9 @@ flowchart LR
 | `relayAfterMs` | `85000` | 长耗时工具返回“仍在运行”中继提示前的等待时间（毫秒，`5000..165000`），用于在 Gemini 缓存 TTL 过期与 `agy` 180 秒上限前续期保活 |
 | `degradeAction` | `truncation` | Gemini 4 旗舰（Hydrogen / Neon / Carbon / Argon）路由指纹的干预等级：`truncation` 只在 128K 截断时拒收重答，`observe` 只记录不干预，`legacy` 对任何降级判定都拒收（可即时修改） |
 | `fastDecodeWallTps` | `{ hydrogen: 330, neon: 175, carbon: 130, argon: 120 }` | 「解码过快」信号的 wall 速度上限（tok/s），按模型族设置，填 `0` 关闭该族的这一信号（可即时修改） |
-| `engineMode` | `native` | 智能体模式可选 `native` 或 `bridge`，两种模式均由 DSH 执行工具和审批。 |
+| `engineMode` | `native` | 智能体模式可选 `native` 或 `bridge`，两种模式默认都由 DSH 执行工具。 |
+| `nativeAppendSystem` | `false` | Native 是否追加 DSH 完整系统提示。 |
+| `nativeExcludedTools` | 全部列出的工具 | 仅 Native 生效。工具名数组，勾选即排除。空数组会允许列表中的所有原生工具。 |
 | `promptCloak` | `true` | 提示词混淆：仅在 `engineMode: bridge`（DSH 提示）下生效并默认开启（替换 5 句已知特征英文并在 5 字母以上英文散文词中插入零宽空格），可在设置页关闭；`engineMode: native`（Antigravity 原生提示）下强制关闭且隐藏该设置项（可即时修改） |
 | `quotaSource` | `cli` | 额度查询方式：默认 `cli` 仅调用本机 `agy -p /usage`（不提取 OAuth 凭据）；设为 `cloudcode` 则读取本机 OAuth 凭据直连 Cloud Code 接口获取套餐档位与预拉取模型权限（可即时修改） |
 | `quotaSwitchThreshold` | `5` | 额度切号阈值（`0..50` 整数百分比，默认 `5`）：每周或 5 小时任一活跃窗口剩余不高于该百分比且池内存在更充裕账号时，提前轮询切到其他账号；设为 `0` 时仅在归零或上游报额度耗尽时切号（可在设置页「额度切号」即时修改） |

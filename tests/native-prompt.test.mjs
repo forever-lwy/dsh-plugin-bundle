@@ -1,0 +1,115 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mountBridge } from '../lib/acp-session.js'
+import { inputPrompt, nativeSearchGuidance, prepareNativeRequest, renderTranscript } from '../lib/history.js'
+import { resolveActiveToolSchemas, toBridgeTools } from '../lib/tool-bridge.js'
+
+const message = (id, role, text, kind) => ({ id, role, content: [{ type: 'text', text }], source: { kind } })
+const system = (id, text) => message(id, 'system', text, 'system-prompt')
+const user = (id, text) => message(id, 'user', text, 'user')
+const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'chat' }
+
+test('native system prompt opt-in preserves the initial ACP prefix and forwards updates in order', async () => {
+  const messages = [
+    system('s1', 'Host identity.'),
+    system('s2', 'search: prefer primary sources.'),
+    message('rules', 'user', '<system-reminder>Keep edits small.</system-reminder>', 'agent-instructions'),
+    message('cwd', 'user', 'Current working directory: "/project".\n\nCurrent DSH file policy: read-only.', 'runtime-context'),
+    user('u1', 'Inspect the project.'),
+  ]
+  const request = { ...base, system: 'Request policy.', messages }
+  const first = prepareNativeRequest(request, true)
+  assert.equal(first.rulesText, 'Request policy.\n\nHost identity.\n\nsearch: prefer primary sources.\n\nKeep edits small.')
+  assert.deepEqual(first.messages.map(m => m.id), ['cwd', 'u1'])
+  const updated = {
+    ...request,
+    messages: [
+      ...messages,
+      message('a1', 'assistant', 'Project inspected.', 'model'),
+      system('s3', 'New host instructions.'),
+      user('u2', 'Continue.'),
+    ],
+  }
+  const second = prepareNativeRequest(updated, true)
+  assert.equal(second.rulesText, first.rulesText)
+  assert.deepEqual(second.messages.map(m => m.id), ['cwd', 'u1', 'a1', 's3', 'u2'])
+  const live = await inputPrompt(second.messages.slice(-2), async () => undefined)
+  assert.equal(live.map(b => b.text).join(''), '<system_update>\nNew host instructions.\n</system_update>\n\nContinue.')
+  assert.match(renderTranscript(second.messages), /Project inspected\.[\s\S]*<system_update>\nNew host instructions\.\n<\/system_update>[\s\S]*Continue\./)
+
+  const disabled = prepareNativeRequest(updated)
+  assert.equal(disabled.rulesText, 'Keep edits small.')
+  assert.deepEqual(disabled.messages.map(m => m.id), ['cwd', 'u1', 'a1', 'u2'])
+  assert.equal(disabled.sessionContext.cwd, '/project')
+  assert.deepEqual(disabled.messages[0], first.messages[0])
+  assert.equal(disabled.messages[0].content[0].text, 'Current DSH file policy: read-only.')
+})
+
+test('auxiliary instructions survive the native opt-out without attaching the conversation tool bridge', () => {
+  const input = { role: 'user', content: [{ type: 'text', text: 'Review this command.' }] }
+  const request = { system: 'Return a verdict.', messages: [system('s', 'Follow the review policy.'), input] }
+  for (const options of [request, { ...base, ...request, purpose: 'review' }]) {
+    const prepared = prepareNativeRequest(options, false)
+    assert.equal(prepared.rulesText, 'Return a verdict.\n\nFollow the review policy.')
+    assert.deepEqual(prepared.messages, [input])
+    const mount = mountBridge(
+      { purpose: options.purpose ?? 'main', dshSessionId: options.sessionId, advertisedTools: [] },
+      { engineMode: 'native', system: prepared.rulesText, nativeTools: [] },
+    )
+    assert.equal(mount.systemAppend, prepared.rulesText)
+    assert.deepEqual(mount.mcpServers, [])
+  }
+})
+
+const schema = (name, fields = []) => ({
+  name, description: `Tool ${name}`,
+  parameters: { type: 'object', properties: Object.fromEntries(fields.map(field => [field, { type: 'string' }])) },
+})
+const web = [schema('web_search', ['queries']), schema('web_fetch', ['url'])]
+const multisearch = [schema('search', ['queries', 'source_types', 'prefer_official']), schema('fetch', ['urls', 'keywords', 'services'])]
+
+test('native web preferences are independent and only refer to available DSH search tools', () => {
+  const tools = toBridgeTools([...web, ...multisearch])
+  const both = nativeSearchGuidance(tools, [])
+  assert.match(both, /prefer `mcp_dsh_search`/)
+  assert.match(both, /prefer `mcp_dsh_fetch`/)
+  assert.doesNotMatch(both, /mcp_dsh_web_/)
+  const onlySearch = nativeSearchGuidance(tools, ['read_url_content'])
+  assert.match(onlySearch, /mcp_dsh_search/)
+  assert.doesNotMatch(onlySearch, /mcp_dsh_fetch/)
+  const onlyFetch = nativeSearchGuidance(tools, ['search_web'])
+  assert.match(onlyFetch, /mcp_dsh_fetch/)
+  assert.doesNotMatch(onlyFetch, /mcp_dsh_search/)
+  assert.equal(nativeSearchGuidance(tools, ['search_web', 'read_url_content']), '')
+  assert.equal(nativeSearchGuidance([], []), '')
+  const fallback = nativeSearchGuidance(toBridgeTools(web), [])
+  assert.match(fallback, /mcp_dsh_web_search/)
+  assert.match(fallback, /mcp_dsh_web_fetch.*`url`/)
+  assert.doesNotMatch(fallback, /`urls`/)
+})
+
+test('renamed multisearch tools are selected by their schemas after activation, and dropped on removal', () => {
+  const schemas = [
+    ...web,
+    { ...multisearch[0], name: 'lookup', deferLoading: true, description: 'Search. '.repeat(400) },
+    { ...multisearch[1], name: 'read_pages', deferLoading: true, description: 'Read. '.repeat(400) },
+  ]
+  const change = type => ({ role: 'developer', content: ['lookup', 'read_pages'].map(toolName => ({ type, toolName })) })
+  const add = change('tool-addition')
+  const active = messages => toBridgeTools(resolveActiveToolSchemas(schemas, messages))
+  assert.doesNotMatch(nativeSearchGuidance(active([]), []), /lookup|read_pages/)
+  const advertisedTools = active([add])
+  const { systemAppend } = mountBridge(
+    { purpose: 'main', dshSessionId: 'chat', advertisedTools },
+    {
+      engineMode: 'native', system: 'Workspace rules.', toolContracts: '', bridgeUrl: 'http://localhost',
+      nativeTools: ['read_file', 'generate_image'], registerTenant() {},
+    },
+  )
+  assert.match(systemAppend, /`read_file`.*`generate_image`/)
+  assert.doesNotMatch(systemAppend, /Only use tools offered by DSH|search_web/)
+  assert.match(systemAppend, /prefer `mcp_dsh_lookup`/)
+  assert.match(systemAppend, /prefer `mcp_dsh_read_pages`/)
+  assert.match(systemAppend, /Workspace rules\./)
+  assert.equal(nativeSearchGuidance(active([add, change('tool-removal')]), []), nativeSearchGuidance(active([]), []))
+})

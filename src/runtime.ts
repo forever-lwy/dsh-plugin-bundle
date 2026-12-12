@@ -30,15 +30,16 @@ import { AcpTurn, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degrad
 import { readSubscriptionPlan, VerificationRequiredError, type CloudCodeTransport } from './cloudcode.ts'
 import { forgetCachedPlan, readCachedPlan, writeCachedPlan } from './plan-cache.ts'
 import {
-  AGENT_TOOL_PREFIX, inputPrompt, LOCKED_REPLAY_BUDGET_BYTES, prepareNativeRequest,
+  AGENT_TOOL_PREFIX, inputPrompt, LOCKED_REPLAY_BUDGET_BYTES, nativeSearchGuidance, prepareNativeRequest,
   renderFullToolContracts, renderTranscript, replayPrompt, splitSystem, UNLOCKED_REPLAY_BUDGET_BYTES,
   type AcpPromptBlock, type ImageResolver,
 } from './history.ts'
 import { labeled } from './labels.ts'
 import { JsonRpcClosedError, JsonRpcRemoteError } from './jsonrpc.ts'
+import { NATIVE_TOOL_NAMES, NATIVE_TOOL_OPTIONS, parseNativeExclusions, selectDshTools } from './native-tools.ts'
 import { McpBridge, type BridgeCallRequest, type BridgeContent, type BridgeTool, type BridgeToolResult } from './mcp-bridge.ts'
 import {
-  assertSupportedAgyVersion, BRIDGE_AGENT, NATIVE_AGENT, checkUnlock, defaultPatchScript, GPT_OSS_CONTEXT_WINDOW, LOCKED_CONTEXT_WINDOW,
+  assertSupportedAgyVersion, BRIDGE_AGENT, NATIVE_AGENT, REVIEW_AGENT, checkUnlock, defaultPatchScript, GPT_OSS_CONTEXT_WINDOW, LOCKED_CONTEXT_WINDOW,
   readVersion, resolveAgyBinary, syncBridgeAgent, syncOAuthToken, UNLOCKED_CONTEXT_WINDOW, type CommandRunner, type PreflightResult, type UnlockState,
 } from './preflight.ts'
 import { blockingExhaustedBucket, effectiveRemainingFraction, groupKindOf, QUOTA_EXHAUSTED_FRACTION, QuotaReader, resolveModelQuota, type QuotaSnapshot } from './quota.ts'
@@ -116,6 +117,7 @@ const REROLL_CONTINUATION_PROMPT = '[HARNESS_NOTICE] Your previous attempt was d
 export interface RuntimeHost {
   config: Config
   spawnAcp: AcpSpawner
+  approveNative?(sessionId: string, name: string, details: string, signal: AbortSignal): Promise<boolean>
   runCommand: CommandRunner
   readImage: ImageResolver
   canReadImages(): boolean
@@ -141,6 +143,8 @@ export interface LiveOverrides {
   degradeAction?: DegradeAction
   /** ACP agent engine mode (`bridge` or `native`); see {@link EngineMode}. */
   engineMode?: EngineMode
+  nativeAppendSystem?: boolean
+  nativeExcludedTools?: string[]
   /** Whether to rewrite known DSH prompt sentences and insert zero-width spaces into prose. */
   promptCloak?: boolean
   /** How plan quota is queried (`cli` or `cloudcode`); see {@link QuotaSource}. */
@@ -185,6 +189,9 @@ export interface RuntimeStatus {
   degradeAction: DegradeAction
   /** Live ACP agent engine mode (`bridge` or `native`). */
   engineMode: EngineMode
+  nativeAppendSystem: boolean
+  nativeExcludedTools: string[]
+  nativeToolOptions: typeof NATIVE_TOOL_OPTIONS
   /** Whether prompt sentence rewriting and zero-width spacing are enabled. */
   promptCloak: boolean
   /** Live quota query source (`cli` or `cloudcode`). */
@@ -264,6 +271,8 @@ export class AntigravityRuntime implements AccountAdmin {
   private warmupInFlight: Promise<void> | undefined
   /** Shared binary-level preflight (`agy --version` and unlock patch), avoiding concurrent writes to `agy.exe` on Windows. */
   private binaryPreflight: { key: string; promise: Promise<{ binary: string; version: string; unlock: UnlockState }> } | undefined
+  /** One tool-free ACP front per native account, used only when built-ins were enabled. */
+  private readonly reviewers = new Map<AcpProcess, { process: AcpProcess; ready: Promise<AcpProcess> }>()
   private disposed = false
   private disposing: Promise<void> | undefined
 
@@ -319,7 +328,7 @@ export class AntigravityRuntime implements AccountAdmin {
       acpSessionId: conv.sessionId,
       accountId: conv.accountId,
       engineMode: conv.engineMode ?? this.engineMode(),
-      ...(conv.engineMode === 'native' ? { nativeAgent: NATIVE_AGENT } : {}),
+      ...(conv.engineMode === 'native' ? { nativeAgent: conv.nativeIdentity ?? NATIVE_AGENT } : {}),
       promptCloak: conv.promptCloak ?? (conv.engineMode === 'native' ? false : true),
       ...(conv.sessionCwd !== undefined ? { sessionCwd: conv.sessionCwd } : {}),
       systemHash: conv.systemHash,
@@ -454,6 +463,21 @@ export class AntigravityRuntime implements AccountAdmin {
       ?? 'native'
   }
 
+  private nativeAppendSystem(): boolean {
+    return this.overrides.nativeAppendSystem ?? (current(this.host.config.nativeAppendSystem) === true)
+  }
+
+  private nativeExclusions(): string[] {
+    const raw = this.overrides.nativeExcludedTools ?? current(this.host.config.nativeExcludedTools)
+    return raw === undefined ? [...NATIVE_TOOL_NAMES] : parseNativeExclusions(raw)
+  }
+
+  private nativeTools(mode = this.engineMode()): string[] {
+    if (mode !== 'native') return []
+    const excluded = new Set(this.nativeExclusions())
+    return NATIVE_TOOL_NAMES.filter(name => !excluded.has(name))
+  }
+
   /**
    * Configured `bridge`-mode prompt-cloaking preference: the settings-card
    * override, then the volatile config field, then `true`.
@@ -545,9 +569,12 @@ export class AntigravityRuntime implements AccountAdmin {
    */
   configure(patch: LiveOverrides): RuntimeStatus {
     const prevEngineMode = this.engineMode()
+    const prevNativeTools = this.nativeTools(prevEngineMode).join(',')
+    const prevAppend = this.nativeAppendSystem()
     const prevEffectiveCloak = this.effectivePromptCloak(prevEngineMode)
     const prevQuotaSource = this.quotaSource()
     const next: LiveOverrides = { ...patch }
+    if (next.nativeExcludedTools !== undefined) next.nativeExcludedTools = parseNativeExclusions(next.nativeExcludedTools)
     if (next.visibleModels !== undefined) next.visibleModels = accountVisibleModels(next.visibleModels)
     let accounts = next.accounts
     if (accounts !== undefined) {
@@ -562,6 +589,17 @@ export class AntigravityRuntime implements AccountAdmin {
     this.overrides = { ...this.overrides, ...next, ...accounts !== undefined ? { accounts } : {} }
     const nextEngineMode = this.engineMode()
     if (prevEngineMode !== nextEngineMode) this.applyEngineModeChange(nextEngineMode)
+    else if (nextEngineMode === 'native') {
+      if (prevNativeTools !== this.nativeTools().join(',')) {
+        for (const slot of this.slots.values()) this.stopSlotProcess(slot, 'Native tool settings changed; restarting ACP front.')
+      } else if (prevAppend !== this.nativeAppendSystem()) {
+        for (const conv of this.conversations.values()) {
+          if (conv.engineMode !== 'native') continue
+          this.dropTurn(conv, 'Native system instructions changed; restarting ACP session.')
+          void this.resetSession(conv)
+        }
+      }
+    }
     const nextEffectiveCloak = this.effectivePromptCloak(nextEngineMode)
     if (prevEffectiveCloak !== nextEffectiveCloak) this.applyPromptCloakChange(nextEffectiveCloak)
     const nextQuotaSource = this.quotaSource()
@@ -613,6 +651,7 @@ export class AntigravityRuntime implements AccountAdmin {
         void this.resetSession(conv)
       }
     }
+    delete slot.launch
     slot.process = undefined
     slot.starting = undefined
     slot.engineMode = undefined
@@ -1005,6 +1044,9 @@ export class AntigravityRuntime implements AccountAdmin {
       longDecodeContinuations: this.longDecodeContinuations(),
       degradeAction: this.degradeAction(),
       engineMode: this.engineMode(),
+      nativeAppendSystem: this.nativeAppendSystem(),
+      nativeExcludedTools: this.nativeExclusions(),
+      nativeToolOptions: NATIVE_TOOL_OPTIONS,
       promptCloak: this.promptCloak(),
       quotaSource: this.quotaSource(),
       quotaSwitchThreshold: this.quotaSwitchThreshold(),
@@ -1325,7 +1367,8 @@ export class AntigravityRuntime implements AccountAdmin {
   private async ensureSlotReady(slot: AccountSlot, preferredCwd?: string): Promise<AcpProcess> {
     if (this.disposed) throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT')
     const activeMode = this.engineMode()
-    if (slot.engineMode !== undefined && slot.engineMode !== activeMode) {
+    if (slot.engineMode !== undefined && (slot.engineMode !== activeMode
+      || slot.nativeTools?.join(',') !== this.nativeTools(activeMode).join(','))) {
       this.stopSlotProcess(slot, 'Antigravity engine mode changed; restarting ACP front.')
     } else if (
       activeMode === 'native'
@@ -1338,14 +1381,12 @@ export class AntigravityRuntime implements AccountAdmin {
       this.stopSlotProcess(slot, 'Restarting idle native ACP front in session working directory.')
     }
     if (slot.process?.alive === true) return slot.process
-    slot.starting ??= this.startSlot(slot, preferredCwd).finally(() => { slot.starting = undefined })
-    const proc = await slot.starting
-    if (slot.engineMode !== this.engineMode()) {
-      this.stopSlotProcess(slot, 'Antigravity engine mode changed during startup; restarting ACP front.')
-      slot.starting ??= this.startSlot(slot, preferredCwd).finally(() => { slot.starting = undefined })
-      return slot.starting
-    }
-    return proc
+    if (slot.starting) return slot.starting
+    const launch = slot.launch = Symbol()
+    slot.starting = this.startSlot(slot, launch, preferredCwd).finally(() => {
+      if (slot.launch === launch) slot.starting = undefined
+    })
+    return slot.starting
   }
 
   /**
@@ -1535,11 +1576,14 @@ export class AntigravityRuntime implements AccountAdmin {
     }
     this.logins.clear()
     for (const conv of this.conversations.values()) {
+      conv.reviewController?.abort()
       if (conv.turn === undefined) this.persistConversation(conv)
       else conv.turn.abandon('The harness provider was unloaded.')
     }
     this.conversations.clear()
     this.tenants.clear()
+    for (const reviewer of this.reviewers.values()) pendingExits.push(reviewer.process.stop())
+    this.reviewers.clear()
     const inFlightStarts = [...this.slots.values()]
       .map(slot => slot.starting)
       .filter((task): task is Promise<AcpProcess> => task !== undefined)
@@ -1706,6 +1750,7 @@ export class AntigravityRuntime implements AccountAdmin {
     let emitted = false
     try {
       conv = await this.acquireConversation(key, purpose, options.sessionId)
+      conv.requestSignal = options.signal
       conv.lastUsed = Date.now()
       for (;;) {
         const now = Date.now()
@@ -1822,6 +1867,8 @@ export class AntigravityRuntime implements AccountAdmin {
         }
       }
     } finally {
+      conv?.reviewController?.abort()
+      if (conv) conv.requestSignal = undefined
       release()
       if (conv !== undefined) {
         conv.opening = false
@@ -1954,12 +2001,13 @@ export class AntigravityRuntime implements AccountAdmin {
       conv.accountId = slot.layout.id
     }
     const desiredMode = this.engineMode()
+    const appendSystem = this.nativeAppendSystem()
     let promptCloak = this.effectivePromptCloak(desiredMode)
     let systemText: string
     let preparedMessages: readonly RequestMessage[]
     let preferredNativeCwd: string | undefined
     if (desiredMode === 'native') {
-      const nativeReq = prepareNativeRequest(options)
+      const nativeReq = prepareNativeRequest(options, this.nativeAppendSystem())
       systemText = nativeReq.rulesText
       preparedMessages = nativeReq.messages
       preferredNativeCwd = canonicalizeExistingDir(nativeReq.sessionContext.cwd)
@@ -1980,14 +2028,14 @@ export class AntigravityRuntime implements AccountAdmin {
       this.dropTurn(conv, 'Session engine mode, prompt cloaking, or working directory changed; rebuilding ACP session.')
       await this.resetSession(conv)
     }
-    const proc = await this.ensureSlotReady(slot, desiredMode === 'native' ? preferredNativeCwd : undefined)
+    let proc = await this.ensureSlotReady(slot, desiredMode === 'native' ? preferredNativeCwd : undefined)
     const engineMode = slot.engineMode ?? desiredMode
     const activeCloak = this.effectivePromptCloak(engineMode)
-    if (engineMode !== desiredMode || activeCloak !== promptCloak) {
+    if (engineMode !== desiredMode || activeCloak !== promptCloak || appendSystem !== this.nativeAppendSystem()) {
       promptCloak = activeCloak
       // Mode or cloaking flipped while ensureSlotReady awaited; align prepared request to the running state.
       if (engineMode === 'native') {
-        const nativeReq = prepareNativeRequest(options)
+        const nativeReq = prepareNativeRequest(options, this.nativeAppendSystem())
         systemText = nativeReq.rulesText
         preparedMessages = nativeReq.messages
         preferredNativeCwd = canonicalizeExistingDir(nativeReq.sessionContext.cwd)
@@ -2009,7 +2057,21 @@ export class AntigravityRuntime implements AccountAdmin {
       this.dropTurn(conv, 'Session engine mode, prompt cloaking, or working directory changed; rebuilding ACP session.')
       await this.resetSession(conv)
     }
-    const activeSchemas = resolveActiveToolSchemas(options.tools, preparedMessages)
+    const offered = resolveActiveToolSchemas(options.tools, preparedMessages)
+    const enabled = slot.nativeTools ?? []
+    // A reviewer, auxiliary request or tool-free turn must never gain access
+    // to tools merely because its account also serves an interactive session.
+    const restricted = enabled.length > 0 && (!conv.dshSessionId || conv.purpose !== MAIN_PURPOSE || !offered.length)
+    const nativeTools = restricted ? [] : enabled
+    if (restricted) proc = await this.reviewerFront(slot, proc)
+    const identity = [NATIVE_AGENT, ...nativeTools, ...(this.nativeAppendSystem() ? ['+system'] : [])].join(':')
+    if (conv.sessionId && (conv.process !== proc || (engineMode === 'native' && conv.nativeIdentity !== identity))) {
+      this.dropTurn(conv, 'Native tool or prompt selection changed.')
+      await this.resetSession(conv)
+    }
+    conv.nativeTools = nativeTools
+    conv.nativeIdentity = identity
+    const activeSchemas = selectDshTools(offered, nativeTools)
     const tools = toBridgeTools(activeSchemas, promptCloak)
     conv.toolNames = new Set(tools.map(t => t.name))
     const effort = this.effectiveEffort(options.model, asEffort(options.reasoningEffort) ?? this.defaultEffort())
@@ -2070,7 +2132,7 @@ export class AntigravityRuntime implements AccountAdmin {
       blocks = await replayPrompt(plan.history, plan.input, this.host.readImage, replayBudget, promptCloak)
     } else {
       blocks = await inputPrompt(plan.input, this.host.readImage, { omitPureToolUpdates: true, cloak: promptCloak })
-      const toolDelta = consumeToolDelta(conv, tools)
+      const toolDelta = this.toolUpdate(conv, tools)
       if (toolDelta.length > 0) blocks.unshift({ type: 'text', text: `${toolDelta}\n\n` })
     }
     const nextKnownIds = messageIds(preparedMessages)
@@ -2197,7 +2259,7 @@ export class AntigravityRuntime implements AccountAdmin {
     if (persisted === undefined || persisted.accountId !== slot.layout.id) return false
     // Pre-fork native sessions can retain built-ins and omit DSH workspace tools.
     if ((persisted.engineMode ?? 'bridge') !== engineMode
-      || (engineMode === 'native' && persisted.nativeAgent !== NATIVE_AGENT)) {
+      || (engineMode === 'native' && persisted.nativeAgent !== conv.nativeIdentity)) {
       this.sessions.forget(dshId)
       return false
     }
@@ -2413,18 +2475,53 @@ export class AntigravityRuntime implements AccountAdmin {
     return conv
   }
 
-  private async startSlot(slot: AccountSlot, preferredCwd?: string): Promise<AcpProcess> {
+  /** Keep the tool-free agent on a separate front since --agent is process-wide. */
+  private reviewerFront(slot: AccountSlot, parent: AcpProcess): Promise<AcpProcess> {
+    const existing = this.reviewers.get(parent)
+    if (existing) return existing.ready
+    const preflight = slot.preflight
+    if (!preflight || parent !== slot.process || !parent.alive) {
+      throw new LlmError(labeled('TRANSPORT', 'Native front closed before auxiliary request'), 'TRANSPORT')
+    }
+    const proc = new AcpProcess({
+      argv: [
+        preflight.binary, 'acp', '--gemini-dir', preflight.home, '--app-data-dir', 'agy',
+        '--agent', REVIEW_AGENT, '--process-per-session', '--disable-telemetry', '--log-file', preflight.logFile,
+      ],
+      cwd: preflight.workspace, env: slot.env, spawn: this.host.spawnAcp,
+      clientName: NATIVE_ACP_CLIENT_NAME, clientVersion: this.fingerprints.pluginVersion(),
+      log: message => this.host.log.warn(message),
+    })
+    const detach = parent.onExit(() => { void proc.stop() })
+    proc.onExit(error => {
+      detach()
+      this.reviewers.delete(parent)
+      this.onProcessExit(proc, error)
+    })
+    const ready = proc.start(120_000).then(() => proc).catch(async error => {
+      await proc.stop()
+      throw mapError(error)
+    })
+    this.reviewers.set(parent, { process: proc, ready })
+    return ready
+  }
+
+  private async startSlot(slot: AccountSlot, launch: symbol, preferredCwd?: string): Promise<AcpProcess> {
     if (this.disposed) throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT')
     slot.state = 'starting'
     slot.error = undefined
     const engineMode = this.engineMode()
     slot.engineMode = engineMode
+    const nativeTools = slot.nativeTools = this.nativeTools(engineMode)
+    const stale = () => slot.launch !== launch || engineMode !== this.engineMode()
+      || nativeTools.join(',') !== this.nativeTools().join(',')
     let proc: AcpProcess | undefined
     try {
       const preflight = await this.runPreflightSlot(slot, engineMode)
       if (this.disposed) throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT')
-      syncBridgeAgent(preflight.home, engineMode)
       await this.bridge.start()
+      if (stale()) throw new LlmError(labeled('TRANSPORT', 'ACP settings changed during startup'), 'TRANSPORT')
+      syncBridgeAgent(preflight.home, engineMode, nativeTools)
       if (this.disposed) throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT')
       const defaultWorkspace = engineMode === 'native'
         ? (canonicalizeExistingDir(preflight.workspace) ?? preflight.workspace)
@@ -2454,6 +2551,7 @@ export class AntigravityRuntime implements AccountAdmin {
       })
       proc.onExit(error => this.onProcessExit(proc as AcpProcess, error))
       await proc.start(120_000)
+      if (stale()) throw new LlmError(labeled('TRANSPORT', 'ACP settings changed during startup'), 'TRANSPORT')
       if (this.disposed) {
         await proc.stop()
         throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT')
@@ -2471,6 +2569,7 @@ export class AntigravityRuntime implements AccountAdmin {
       return proc
     } catch (error) {
       if (proc !== undefined) await proc.stop()
+      if (slot.launch !== launch) throw mapError(error)
       slot.engineMode = undefined
       slot.frontCwd = undefined
       if (!this.disposed) {
@@ -2519,7 +2618,7 @@ export class AntigravityRuntime implements AccountAdmin {
           `antigravity-acp: [${slot.layout.id}] contextWindow ${configuredWindow} capped at ${LOCKED_CONTEXT_WINDOW} while agy context unlock status is ${unlock.status} (${unlock.detail})`,
         )
       }
-      await ensureLayout(slot.layout, this.host.runCommand, process.platform, engineMode)
+      await ensureLayout(slot.layout, this.host.runCommand, process.platform, engineMode, this.nativeTools(engineMode))
       const email = await readAccountEmail(slot.layout, this.host.runCommand).catch(() => undefined)
       slot.email = email
       const result: PreflightResult = {
@@ -2552,6 +2651,7 @@ export class AntigravityRuntime implements AccountAdmin {
     }
     for (const conv of this.conversations.values()) {
       if (conv.process !== proc) continue
+      conv.reviewController?.abort()
       const crashedMidTurn = conv.turn !== undefined && !conv.turn.finished
       if (crashedMidTurn) {
         this.sessions.forget(conv.dshSessionId)
@@ -2593,6 +2693,7 @@ export class AntigravityRuntime implements AccountAdmin {
       engineMode,
       promptCloak,
       system,
+      nativeTools: conv.nativeTools ?? [],
       toolContracts: renderFullToolContracts(activeSchemas, MAX_EAGER_BRIDGE_TOOL_BYTES),
       registerTenant: (tenantKey, tenant) => this.tenants.set(tenantKey, tenant),
       observeConfigOptions: options => this.observeSlotCatalog(slot, options, undefined),
@@ -2669,8 +2770,24 @@ export class AntigravityRuntime implements AccountAdmin {
     this.bridge.forgetTenant(conv.tenantKey)
   }
 
-  private answerPermission(conv: Conversation, request: AcpPermissionRequest): AcpPermissionOutcome {
+  private toolUpdate(conv: Conversation, tools: readonly BridgeTool[]): string {
+    const delta = consumeToolDelta(conv, tools)
+    if (!delta || conv.engineMode !== 'native') return delta
+    return [delta, nativeSearchGuidance(tools, conv.nativeTools ?? [])].filter(Boolean).join('\n')
+  }
+
+  private answerPermission(conv: Conversation, request: AcpPermissionRequest): AcpPermissionOutcome | Promise<AcpPermissionOutcome> {
+    const turn = conv.turn
     return decidePermission(permissionState(conv), request, {
+      nativeTools: conv.nativeTools ?? [],
+      approveNative: async (name, details) => {
+        if (!turn || !conv.dshSessionId || !this.host.approveNative || !conv.opening) return false
+        if (!conv.reviewController || conv.reviewController.signal.aborted) conv.reviewController = new AbortController()
+        const lifetime = conv.reviewController.signal
+        const signal = conv.requestSignal ? AbortSignal.any([lifetime, conv.requestSignal]) : lifetime
+        const approved = await this.host.approveNative(conv.dshSessionId, name, details, signal)
+        return approved && !signal.aborted && conv.turn === turn && !turn.finished && conv.sessionId === request.sessionId
+      },
       hasHandshake: tenantKey => this.bridge.hasHandshake(tenantKey),
       warn: message => this.host.log.warn(message),
       onNativeBuiltinRejected: denial => conv.turn?.noteNativeDenial(denial),
@@ -2689,6 +2806,7 @@ export class AntigravityRuntime implements AccountAdmin {
   }
 
   private async resetSession(conv: Conversation, keepPersisted = false): Promise<void> {
+    conv.reviewController?.abort()
     if (!keepPersisted) this.sessions.forget(conv.dshSessionId)
     if (conv.sessionId !== undefined && conv.process !== undefined) {
       void conv.process.closeSession(conv.sessionId)
@@ -2981,7 +3099,7 @@ export class AntigravityRuntime implements AccountAdmin {
       m => !(m.role === 'developer' && m.content.length > 0 && m.content.every(b => b.type === 'tool-addition' || b.type === 'tool-removal')),
     )
     const extraText = nonPureExtras.length > 0 ? renderTranscript(nonPureExtras, promptCloak) : ''
-    const toolDelta = consumeToolDelta(conv, tools)
+    const toolDelta = this.toolUpdate(conv, tools)
     const suffix = [toolDelta, extraText].filter(Boolean).join('\n\n')
     const pending = [...turn.pendingCalls.values()]
     turn.pendingCalls.clear()
@@ -3039,6 +3157,7 @@ export class AntigravityRuntime implements AccountAdmin {
 
   /** Abandon the live turn and end any in-flight step with a retryable `TRANSPORT` failure. */
   private dropTurn(conv: Conversation, reason: string): void {
+    conv.reviewController?.abort()
     const turn = conv.turn
     if (turn === undefined) return
     if (!turn.finished && conv.sessionId !== undefined) conv.process?.cancel(conv.sessionId)
@@ -3416,7 +3535,7 @@ export class AntigravityRuntime implements AccountAdmin {
     const slot = this.slotFor(accountId)
     const binary = this.binary ?? resolveAgyBinary(this.host.config.command)
     this.binary = binary
-    await ensureLayout(slot.layout, this.host.runCommand, process.platform, this.engineMode())
+    await ensureLayout(slot.layout, this.host.runCommand, process.platform, this.engineMode(), this.nativeTools())
     if (this.disposed) throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT')
     const command = loginCommand(slot.layout, binary)
     this.logins.get(accountId)?.child.terminate()
@@ -3687,6 +3806,9 @@ function canonicalizeExistingDir(dir: string | undefined): string | undefined {
 
 function formatPermissionDenialContinuation(denials: readonly NativePermissionDenial[]): string {
   const tools = denials.map(d => d.tool).join(', ')
+  if (denials.some(d => d.reason !== 'Use the available DSH tools for this operation.')) {
+    return `[HARNESS_TOOL_NOTICE] Native action refused: ${tools}. Do not retry the denied operation with a different tool. Explain the refusal or continue with independent work.`
+  }
   return `[HARNESS_TOOL_NOTICE] Built-in tool disabled: ${tools}. Use only the offered mcp_dsh_* tools. If no suitable DSH tool is available, explain the limitation. Respect any DSH approval denial.`
 }
 

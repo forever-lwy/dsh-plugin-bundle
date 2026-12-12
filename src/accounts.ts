@@ -606,9 +606,10 @@ export async function ensureLayout(
   run: CommandRunner,
   platform: NodeJS.Platform = process.platform,
   engineMode: EngineMode = 'native',
+  nativeTools: readonly string[] = [],
 ): Promise<boolean> {
   mkdirSync(layout.homeDir, { recursive: true })
-  prepareHome(layout.geminiDir, layout.homeDir, engineMode)
+  prepareHome(layout.geminiDir, layout.homeDir, engineMode, nativeTools)
   if (layout.system || platform !== 'darwin') return false
   return ensureLoginKeychain(layout, run)
 }

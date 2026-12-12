@@ -408,6 +408,14 @@ window.__ModuleLoader__.load({
       '.antigravity-settings-card .dsh-agy-options{margin:2px 4px 6px 10px;padding:4px;border-left:0;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-module-platform)}',
       '.antigravity-settings-card .dsh-agy-options .dsh-agy-option{min-height:32px;padding:0 10px;border-radius:var(--dsw-radius-sm)}',
       '.antigravity-settings-card .dsh-agy-options .dsh-agy-option[aria-checked="true"]{background:var(--dsw-alias-interactive-bg-hover)}',
+      '.dsh-agy-tools{display:grid;gap:8px;padding:6px;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px}',
+      '.dsh-agy-tools .dsh-agy-input{flex:1 1 140px}',
+      '.dsh-agy-tool-list{display:grid;gap:2px;max-height:280px;overflow-y:auto;overscroll-behavior:contain}',
+      '.dsh-agy-tool{display:flex;align-items:center;flex-wrap:wrap;gap:2px 8px;min-height:34px;padding:4px 6px;border-radius:var(--dsw-radius-sm);cursor:pointer;overflow-wrap:anywhere}',
+      '.dsh-agy-tool:hover,.dsh-agy-tool:focus-within{background:var(--dsw-alias-interactive-bg-hover)}',
+      '.dsh-agy-tool input{margin:0;accent-color:var(--dsw-alias-state-business-primary)}',
+      '.dsh-agy-tool code{color:var(--dsw-alias-label-primary)}',
+      '.dsh-agy-tool .dsh-agy-muted{margin-left:auto}',
       // Buttons and inputs: one shared surface driven by DSH theme tokens.
       '.dsh-agy-btn{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;gap:5px;font:inherit;font-size:11px;line-height:18px;padding:1px 8px;border-radius:var(--dsw-radius-sm);white-space:nowrap;border:0.5px solid var(--dsw-alias-border-l3);background:transparent;color:var(--dsw-alias-label-primary);outline:none;cursor:pointer;transition:background 120ms ease,border-color 120ms ease,box-shadow 120ms ease}',
       '.dsh-agy-btn > svg{flex-shrink:0}',
@@ -674,7 +682,8 @@ window.__ModuleLoader__.load({
           setInnerOpen(next)
         }
       }
-      const current = props.options.find((option) => option.value === props.value)
+      // A multi-select can supply its own summary and expanded contents.
+      const currentLabel = props.summary ?? props.options.find((option) => option.value === props.value)?.label
       const menu = props.menu === true
       return h('div', { className: 'dsh-agy-list' },
         h('button', {
@@ -682,7 +691,7 @@ window.__ModuleLoader__.load({
           ref: props.buttonRef || undefined,
           ...(menu ? { role: 'menuitem' } : {}),
           'aria-expanded': isOpen,
-          'aria-label': `${props.label} ${current ? current.label : ''}`.trim(),
+          'aria-label': `${props.label} ${currentLabel ?? ''}`.trim(),
           // The hover bubble is not reachable from the keyboard, so the row
           // itself carries the same explanation as its accessible description.
           'aria-description': props.hint || undefined,
@@ -696,10 +705,10 @@ window.__ModuleLoader__.load({
             (props.hint || props.hintContent)
               ? h(Hint, { text: props.hint, content: props.hintContent, maxWidth: props.hintMaxWidth })
               : null),
-          h('span', { className: 'dsh-agy-value' }, current ? current.label : '—'),
+          h('span', { className: 'dsh-agy-value' }, currentLabel ?? '—'),
           chevron(isOpen)),
         isOpen ? h('div', { className: 'dsh-agy-options' },
-          ...props.options.map((option) => h('button', {
+          props.children ?? props.options.map((option) => h('button', {
             key: String(option.value),
             type: 'button',
             ...(menu ? { role: 'menuitemradio' } : {}),
@@ -2149,7 +2158,7 @@ window.__ModuleLoader__.load({
       { value: 'observe', label: t('Observe only', '仅监测提示') },
     ]
 
-    /** Both modes delegate tool execution and approvals to DSH. */
+    /** Both modes delegate tool execution and approvals to DSH by default. */
     const engineOptions = () => [
       { value: 'native', label: 'Antigravity (native)' },
       { value: 'bridge', label: 'DSH (bridge)' },
@@ -2269,12 +2278,12 @@ window.__ModuleLoader__.load({
 
     const engineModeHintProps = () => {
       const shared = t(
-        'Both modes disable agy’s built-in tools. DSH applies workspace permissions and approval rules, including automatic review, and runs file and shell tools.',
-        '两种模式都关闭 agy 内置工具。DSH 按工作区权限和审批规则执行文件操作与命令，支持自动审批插件。',
+        'Both modes disable agy’s built-in tools by default. DSH applies workspace permissions and approval rules, including automatic review, and runs file and shell tools.',
+        '两种模式默认都关闭 agy 内置工具。DSH 按工作区权限和审批规则执行文件操作与命令，支持自动审批插件。',
       )
       const history = t(
-        'DSH records tool calls and results so another model can continue the session.',
-        'DSH 将工具调用和结果写入会话记录，方便切换模型后继续工作。',
+        'DSH records tool calls and results so another model can continue the session. In native mode you can let agy run selected tools.',
+        'DSH 将工具调用和结果写入会话记录，方便切换模型后继续工作。原生模式下可以指定部分工具交给 agy 执行。',
       )
       const foot = t('Takes effect from the next message.', '切换后从下一条消息起生效。')
       const modes = engineOptions().map(({ value, label }) => ({
@@ -2300,11 +2309,75 @@ window.__ModuleLoader__.load({
       }
     }
 
-    /** Prompt-cloaking choices in `bridge` mode (hidden in `native` mode). */
-    const cloakOptions = () => [
+    const booleanOptions = () => [
       { value: true, label: t('On', '开启') },
       { value: false, label: t('Off', '关闭') },
     ]
+
+    /** Checked tools are excluded from agy. The host owns the tool ids and their DSH mappings. */
+    function NativeToolRow({ status, disabled, open, onToggle, onChange }) {
+      const tools = status.nativeToolOptions
+      if (!Array.isArray(tools) || tools.length === 0) return null
+      const excluded = new Set(status.nativeExcludedTools ?? tools.map(tool => tool.name))
+      const count = tools.filter(tool => excluded.has(tool.name)).length
+      const hint = t(
+        'By default all native tools are excluded. DSH supplies available replacements. Tools without a replacement stay excluded.',
+        '默认排除所有原生工具。有可用的对应工具时自动改用 DSH 工具，其余直接排除。',
+      )
+      const update = (items, checked) => {
+        if (disabled) return
+        const next = new Set(excluded)
+        for (const item of items) {
+          if (checked) next.add(item.name)
+          else next.delete(item.name)
+        }
+        onChange([...next])
+      }
+      return h(ChoiceRow, {
+        label: t('Exclude native tools', '排除原生工具'),
+        summary: `${count}/${tools.length}`,
+        hint, disabled, open, onToggle,
+      }, h(NativeToolList, { tools, excluded, disabled, hint, update }))
+    }
+
+    function NativeToolList({ tools, excluded, disabled, hint, update }) {
+      const [query, setQuery] = React.useState('')
+      const filter = query.trim().toLowerCase()
+      const search = t('Filter tools', '筛选工具')
+      const visible = tools.filter(({ label, name, replacement }) =>
+        [label, name, replacement, name === 'search_web' ? '网页搜索 多源搜索' : ''].join(' ').toLowerCase().includes(filter),
+      ).sort((a, b) => Number(b.name === 'search_web') - Number(a.name === 'search_web'))
+      const bulkButton = (checked, text) => h('button', {
+        type: 'button', className: 'dsh-agy-btn',
+        disabled: disabled || visible.every(tool => excluded.has(tool.name) === checked),
+        onClick: () => update(visible, checked),
+      }, text)
+      return h('div', { className: 'dsh-agy-tools' },
+        h('div', null, hint, ' ', t(
+          'Keep search_web checked to prefer the DSH multisearch plugin when available.',
+          '保持勾选 search_web，可优先使用已启用的 DSH 多源搜索插件。',
+        )),
+        h('div', { style: { color: 'var(--dsw-alias-state-warning-primary, #b45309)' } }, t(
+          'agy runs unchecked tools and forwards approval requests to DSH. Native operations may proceed without a request or DSH workspace checks. DSH cannot record the full tool call and result.',
+          '取消勾选的工具由 agy 执行。agy 发起的审批会交给 DSH，但原生操作可能不触发审批或 DSH 工作区权限检查，也不会生成完整的 DSH 工具记录。',
+        )),
+        h('div', { className: 'dsh-agy-stack', style: { gap: 6 } },
+          h('input', { type: 'search', className: 'dsh-agy-input', 'aria-label': search, placeholder: search,
+            value: query, onChange: e => setQuery(e.target.value) }),
+          bulkButton(true, filter ? t('Exclude matches', '排除匹配项') : t('Exclude all', '全部排除')),
+          bulkButton(false, filter ? t('Uncheck matches', '取消排除匹配项') : t('Uncheck all', '取消全部排除'))),
+        h('div', { className: 'dsh-agy-tool-list' },
+          visible.length === 0 ? h('span', { className: 'dsh-agy-muted' }, t('No matching tools', '没有匹配的工具')) : null,
+          visible.map(tool => h('label', { key: tool.name, className: 'dsh-agy-tool' },
+            h('input', {
+              type: 'checkbox', value: tool.name, disabled, checked: excluded.has(tool.name),
+              onChange: e => update([tool], e.target.checked),
+            }),
+            h('code', null, tool.name),
+            tool.label !== tool.name ? tool.label : null,
+            h('span', { className: 'dsh-agy-muted' },
+              tool.replacement ? `→ DSH · ${tool.replacement}` : t('No replacement', '无对应工具'))))))
+    }
 
     /** Quota source choices: local `agy -p /usage` CLI vs direct Cloud Code PA inspection. */
     const quotaSourceOptions = () => [
@@ -2460,6 +2533,7 @@ window.__ModuleLoader__.load({
       React.useEffect(() => { void load(false) }, [load])
       // Outside pointerdown or Escape collapses the open settings sub-list.
       useDismissOpenKey(openKey, setOpenKey, rootRef, null)
+      const native = (status?.engineMode || 'native') === 'native'
       const stateText = status ? { idle: t('Idle', '待命'), starting: t('Starting', '启动中'), ready: t('Connected', '已连接'), error: t('Error', '异常') }[status.state] : '…'
       // Status row: a semantic-color dot badge plus version / context / unlock
       // tags. All decoration is text-free so textOf() stays readable.
@@ -2492,15 +2566,34 @@ window.__ModuleLoader__.load({
               onToggle: (next) => setOpenKey(next ? 'engine' : null),
               onChange: (v) => void applyPatch({ engineMode: v }),
             }),
-            (status.engineMode || 'native') === 'bridge' ? h(ChoiceRow, {
+            native ? h(ChoiceRow, {
+              label: t('Append DSH system prompt', '追加 DSH 系统提示词'),
+              hint: t(
+                'Append the DSH system prompt after Antigravity’s default instructions. Off by default.',
+                '开启后，在 Antigravity 默认系统提示词后追加 DSH 系统提示词。默认关闭。',
+              ),
+              options: booleanOptions(),
+              value: status.nativeAppendSystem === true,
+              disabled: busy,
+              open: openKey === 'appendSystem',
+              onToggle: (next) => setOpenKey(next ? 'appendSystem' : null),
+              onChange: (v) => void applyPatch({ nativeAppendSystem: v }),
+            }) : h(ChoiceRow, {
               label: t('Prompt cloaking', '提示词混淆'),
               ...cloakHintProps(),
-              options: cloakOptions(),
+              options: booleanOptions(),
               value: status.promptCloak !== false,
               disabled: busy,
               open: openKey === 'cloak',
               onToggle: (next) => setOpenKey(next ? 'cloak' : null),
               onChange: (v) => void applyPatch({ promptCloak: v }),
+            }),
+            native ? h(NativeToolRow, {
+              status,
+              disabled: busy,
+              open: openKey === 'nativeTools',
+              onToggle: (next) => setOpenKey(next ? 'nativeTools' : null),
+              onChange: (v) => void applyPatch({ nativeExcludedTools: v }),
             }) : null,
             h(ChoiceRow, {
               label: t('Window', '上下文窗口'),

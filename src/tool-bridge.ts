@@ -3,12 +3,12 @@
  * the incremental tool deltas appended to keep the agent's view current, and the
  * permission gate that decides which agent tool calls may touch DSH tools.
  *
- * Everything here is pure: the live tenant registry, the bridge transport, and
- * the conversation objects stay with the runtime, which passes in only the
- * facts a decision needs.
+ * The runtime owns the live tenant registry, transport and DSH approval
+ * channel. An explicitly enabled built-in must receive its own one-time grant.
  * @module dsh-llm-antigravity-acp/tool-bridge
  */
 
+import { isDeepStrictEqual } from 'node:util'
 import type { RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { AcpPermissionOutcome, AcpPermissionRequest, AcpSessionUpdate, AcpToolCallMeta } from './acp-process.ts'
 import type { EngineMode } from './config.ts'
@@ -23,6 +23,11 @@ export interface ReportedToolCall {
   serverName?: string
   toolName?: string
   name?: string
+  rawInput?: unknown
+  locations?: AcpSessionUpdate['locations']
+  finished?: boolean
+  /** Unique to one request, preserved across status updates but not turn resets. */
+  nativeReview?: symbol
   /** Set when later updates contradicted an already established field. */
   conflict?: boolean
 }
@@ -67,7 +72,8 @@ function extractMcpIdentity(
   const name = nonEmpty(carrier?.name) ?? nonEmpty(meta?.name)
   // agy >= 1.5.8 reports `name: "mcp_dsh_<tool>"` without `mcpServerName`/`mcpToolName` or `_meta`.
   const parsed = parseAgentMcpName(name)
-  const conflict = (parsed !== undefined && explicitServer !== undefined && explicitServer !== parsed.serverName)
+  const conflict = (name !== undefined && nonEmpty(meta?.name) !== undefined && name !== meta?.name)
+    || (parsed !== undefined && explicitServer !== undefined && explicitServer !== parsed.serverName)
     || (parsed !== undefined && explicitTool !== undefined && explicitTool !== parsed.toolName)
   const serverName = explicitServer ?? parsed?.serverName
   const toolName = explicitTool ?? parsed?.toolName
@@ -113,6 +119,17 @@ export function recordReportedToolCall(
     if (merged.name !== undefined && merged.name !== name) conflict = true
     else merged.name = name
   }
+  if (merged.serverName === undefined && merged.toolName === undefined) {
+    if (!isEmptyInput(update.rawInput)) {
+      if (merged.rawInput !== undefined && !isDeepStrictEqual(update.rawInput, merged.rawInput)) conflict = true
+      else merged.rawInput = update.rawInput
+    }
+    if (update.locations?.length) {
+      if (merged.locations && !isDeepStrictEqual(update.locations, merged.locations)) conflict = true
+      else merged.locations = update.locations
+    }
+    if (['completed', 'failed', 'refused', 'cancelled'].includes(update.status ?? '')) merged.finished = true
+  }
   if (conflict) merged.conflict = true
   conv.reportedToolCalls.set(update.toolCallId, merged)
   if (conflict) return 'conflict'
@@ -128,9 +145,8 @@ function isEmptyInput(rawInput: unknown): boolean {
 }
 
 /**
- * Decide one `session/request_permission`. Only a tool call the agent reported
- * itself, carrying this bridge's server name, on a tool this session offers, and
- * during a live turn may run; every other request is refused.
+ * Decide one `session/request_permission`. MCP transport grants let DSH
+ * evaluate the actual call. Native execution requires explicit DSH approval.
  * @param state - live conversation facts.
  * @param request - the agent's permission request.
  * @param port - bridge handshake lookup and the warning sink for refusals.
@@ -142,13 +158,16 @@ export function answerPermission(
   port: {
     hasHandshake(tenantKey: string): boolean
     warn(message: string): void
+    nativeTools?: readonly string[]
+    approveNative?(name: string, details: string): Promise<boolean>
     onNativeBuiltinRejected?(denial: NativePermissionDenial): void
     onMcpRejected?(denial: McpPermissionDenial): void
   },
-): AcpPermissionOutcome {
+): AcpPermissionOutcome | Promise<AcpPermissionOutcome> {
   const pick = (kind: string): AcpPermissionOutcome | undefined => {
-    const option = request.options.find(o => o.kind === kind)
-    return option === undefined ? undefined : { outcome: 'selected', optionId: option.optionId }
+    const option = request.options?.find(o => o.kind === kind)
+    if (!option?.optionId || request.options.some(o => o !== option && o.optionId === option.optionId)) return
+    return { outcome: 'selected', optionId: option.optionId }
   }
   const reject = (reason: string): AcpPermissionOutcome => {
     port.warn(`antigravity-acp: refused permission request (${reason}): ${request.toolCall?.title ?? 'unknown'}`)
@@ -168,9 +187,6 @@ export function answerPermission(
   if (typeof toolCallId !== 'string' || toolCallId.length === 0) return rejectMcp('missing toolCallId')
   const reported = state.reportedToolCalls.get(toolCallId)
   const claimed = extractMcpIdentity(request.toolCall)
-  // ACP approval only opens the transport to our MCP server. Never grant
-  // native file/command execution here, even for a full-access DSH session.
-  // The DSH tool loop checks the actual arguments, policy and approvals.
   // agy may probe the MCP connection before reporting any tool. Only the
   // empty loading probe is eligible, and only after a tenant handshake.
   const loadingProbe = reported === undefined && claimed.serverName === undefined
@@ -182,11 +198,48 @@ export function answerPermission(
     return pick('allow_once') ?? { outcome: 'cancelled' }
   }
   if (state.engineMode === 'native') {
-    const name = claimed.name ?? reported?.name
     if (reported?.serverName === undefined && claimed.serverName === undefined) {
-      const reason = 'Use the available DSH tools for this operation.'
-      port.onNativeBuiltinRejected?.({ tool: name ?? reported?.kind ?? 'unknown', reason })
-      return reject(reason)
+      const name = reported?.name
+      const deny = (reason: string): AcpPermissionOutcome => {
+        port.onNativeBuiltinRejected?.({ tool: name ?? claimed.name ?? reported?.kind ?? 'unknown', reason })
+        return reject(reason)
+      }
+      if (!reported || !name || !/^[a-z][a-z0-9_]*$/.test(name) || name.startsWith('mcp_') || name === 'call_mcp_tool'
+        || reported.toolName !== undefined || claimed.toolName !== undefined || !port.nativeTools?.includes(name)) {
+        return deny('Use the available DSH tools for this operation.')
+      }
+      if (reported.conflict || claimed.conflict || reported.finished || reported.nativeReview
+        || (claimed.name !== undefined && claimed.name !== name)
+        || (reported.kind && request.toolCall?.kind && reported.kind !== request.toolCall.kind)) {
+        return deny('stale or conflicting native tool call')
+      }
+      const { rawInput, locations } = request.toolCall ?? {}
+      if ((!isEmptyInput(rawInput) && reported.rawInput !== undefined && !isDeepStrictEqual(rawInput, reported.rawInput))
+        || (locations?.length && reported.locations && !isDeepStrictEqual(locations, reported.locations))) {
+        return deny('native tool arguments changed')
+      }
+      const args = isEmptyInput(rawInput) ? reported.rawInput : rawInput
+      if (!args || typeof args !== 'object' || Array.isArray(args) || isEmptyInput(args)) {
+        return deny('missing native tool arguments')
+      }
+      const allow = pick('allow_once')
+      const approve = port.approveNative
+      if (!allow || !approve) return deny('no one-time DSH approval available')
+      // Pin request-only arguments too. A subsequent update must agree with
+      // the exact action sent to the reviewer, even while we await the grant.
+      reported.rawInput = args
+      if (locations?.length) reported.locations = locations
+      const details = JSON.stringify({ rawInput: args, locations: reported.locations })
+      const review = Symbol()
+      reported.nativeReview = review
+      return (async () => {
+        let approved = false
+        try { approved = await approve(name, details) } catch { /* unavailable approval fails closed */ }
+        const current = state.reportedToolCalls.get(toolCallId)
+        if (current?.nativeReview !== review || current.finished) return { outcome: 'cancelled' } as const
+        if (current.conflict || current.serverName || current.toolName) return deny('native tool identity changed')
+        return approved === true ? allow : deny('DSH did not approve this native tool call')
+      })()
     }
     if ([reported?.name, claimed.name].some(n => n !== undefined && !n.startsWith(AGENT_TOOL_PREFIX))) {
       return rejectMcp('unexpected native tool name')

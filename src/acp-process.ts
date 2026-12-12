@@ -28,7 +28,7 @@ export type AcpSpawner = (argv: readonly string[], cwd: string, env?: Readonly<N
 /** Per-session observer of agent notifications and requests. */
 export interface AcpSessionListener {
   onUpdate(update: AcpSessionUpdate): void
-  onPermission?(request: AcpPermissionRequest): AcpPermissionOutcome | undefined
+  onPermission?(request: AcpPermissionRequest): AcpPermissionOutcome | Promise<AcpPermissionOutcome> | undefined
 }
 
 /** File or resource location reported on an ACP tool call. */
@@ -324,10 +324,12 @@ export class AcpProcess {
     this.listeners.get(record.sessionId)?.onUpdate(record.update)
   }
 
-  private onRequest(method: string, params: unknown): unknown {
+  private async onRequest(method: string, params: unknown): Promise<unknown> {
     if (method === 'session/request_permission') {
       const request = params as AcpPermissionRequest
-      const outcome = this.listeners.get(request.sessionId)?.onPermission?.(request)
+      const listener = this.listeners.get(request.sessionId)
+      const outcome = await listener?.onPermission?.(request)
+      if (this.listeners.get(request.sessionId) !== listener) return { outcome: { outcome: 'cancelled' } }
       return { outcome: outcome ?? { outcome: 'cancelled' } }
     }
     // File-system, terminal, and elicitation capabilities are not advertised.

@@ -30,6 +30,11 @@ export const MAIN_PURPOSE = 'main'
 /** One DSH conversation bound to at most one live ACP session. */
 export interface Conversation {
   readonly key: string
+  /** The CLI allowlist of the front serving this request. */
+  nativeTools?: readonly string[]
+  nativeIdentity?: string
+  reviewController?: AbortController
+  requestSignal?: AbortSignal | undefined
   readonly dshSessionId: string | undefined
   readonly isSubagent?: boolean
   readonly purpose: string
@@ -242,9 +247,11 @@ export interface BridgeMountPort {
   system: string
   /** Rendered tool contracts appended to the agent system prompt. */
   toolContracts: string
+  /** Antigravity built-ins enabled for this particular session. */
+  nativeTools?: readonly string[]
   registerTenant(tenantKey: string, conv: Conversation): void
   observeConfigOptions(options: AcpConfigOption[]): void
-  permission(request: AcpPermissionRequest): AcpPermissionOutcome | undefined
+  permission(request: AcpPermissionRequest): AcpPermissionOutcome | Promise<AcpPermissionOutcome> | undefined
   warn(message: string): void
 }
 
@@ -288,7 +295,7 @@ export function mountBridge(conv: Conversation, port: BridgeMountPort): BridgeMo
   if (toolFree) return { mcpServers, systemAppend: port.system, listener }
   const cloak = port.promptCloak ?? conv.promptCloak ?? false
   const systemAppend = mode === 'native'
-    ? nativeBridgeSystemPrompt(port.system, port.toolContracts, conv.sessionCwd, cloak)
+    ? nativeBridgeSystemPrompt(port.system, port.toolContracts, conv.sessionCwd, cloak, port.nativeTools, conv.advertisedTools)
     : bridgeSystemPrompt(port.system, port.toolContracts, cloak)
   return { mcpServers, systemAppend, listener }
 }
