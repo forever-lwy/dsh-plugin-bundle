@@ -11,6 +11,8 @@ import { fileURLToPath } from 'node:url'
 import { BlockAssembler, createAssistantMessage, createToolResultMessage } from '@deepseek-ai/dsh-llm'
 import { AntigravityAdapter } from '../lib/adapter.js'
 import { asEngineMode, Config, current, ENGINE_MODES } from '../lib/config.js'
+import { approveNativeTool } from '../lib/index.js'
+import { nativeApprovals } from '../lib/native-approval.js'
 import {
   extractNativeSessionContext, nativeBridgeSystemPrompt, prepareNativeRequest,
 } from '../lib/history.js'
@@ -726,6 +728,49 @@ test('session-index.json resumes native sessions in effectiveCwd via session/loa
   assert.match(prompts().at(-1).text, /<dsh_history>/)
 })
 
+test('a rejected Native call gets fixed rework guidance only on unanimous rework, without leaking review text', async () => {
+  for (const hints of [['rework'], ['block'], ['rework', 'block'], ['rework', undefined]]) {
+    const agent = { session: {} }
+    let calls = 0
+    const services = {
+      agents: { get: () => agent },
+      approval: { async request(req) {
+        const meta = nativeApprovals.get(req)
+        const kind = hints[calls++]
+        if (kind) meta.reportDenial(kind)
+        meta.showReview({ zh: 'PRIVATE_REASON', en: 'PRIVATE_REASON' })
+        return 'rejected'
+      } },
+    }
+    const ctx = { get: key => services[key] }
+    const { adapter, prompts } = makeRuntime({
+      host: { approveNative: (...args) => approveNativeTool(ctx, ...args) },
+      plan: [{
+        builtins: hints.map((_, index) => ({
+          name: 'run_command', rawInput: { CommandLine: 'PRIVATE_COMMAND' }, title: 'PRIVATE_TITLE',
+          abortOnReject: index === hints.length - 1,
+        })),
+      }, { text: 'Understood.' }],
+    })
+    const out = await collect(adapter.stream({
+      provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'review-hints',
+      tools: [schema('todo_write')], messages: [user('u1', 'Inspect the project.')],
+    }))
+    assert.equal(textOf(out), 'Understood.')
+    assert.equal(calls, hints.length)
+    const [initial, continuation] = prompts()
+    assert.equal(continuation.session, initial.session)
+    assert.doesNotMatch(continuation.text, /PRIVATE_|mcp_dsh_/)
+    assert.match(continuation.text, /Do not retry/)
+    if (hints.every(h => h === 'rework')) {
+      assert.match(continuation.text, /materially safer alternative.*switch tools to bypass/)
+    } else {
+      assert.match(continuation.text, /blocked.*independent work/)
+      assert.doesNotMatch(continuation.text, /safer alternative/)
+    }
+  }
+})
+
 test('native built-in permission denial that aborts session/prompt with zero text continues in-place instead of failing with EMPTY_RESPONSE', async () => {
   const projectDir = makeTempDir('agy-abort-reject-proj-')
   const plan = [
@@ -1244,6 +1289,7 @@ test('native approval, PostToolUse and ACP results reach DSH as history, with no
   assert.equal(textOf(out), 'The operation finished.')
   assert.equal(reasoningOf(out), '')
   assert.equal(notices.length, 4)
+  assert.deepEqual(notices.map(n => n.source.position), [0, 1, 2, 3].map(order => ({ block: 0, offset: 0, order })))
   const history = notices.map(n => n.content[0].text).join('\n')
   for (const text of ['main.ts', 'only-in-post', 'npm test', 'only-in-acp', 'mock-results', 'notes.txt']) {
     assert.ok(history.includes(text), text)

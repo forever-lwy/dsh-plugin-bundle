@@ -3,6 +3,7 @@ import { PassThrough } from 'node:stream'
 import test from 'node:test'
 import { AcpProcess } from '../lib/acp-process.js'
 import { approveNativeTool } from '../lib/index.js'
+import { nativeApprovals } from '../lib/native-approval.js'
 import { answerPermission, recordReportedToolCall } from '../lib/tool-bridge.js'
 
 const rawInput = { query: 'actual search' }
@@ -182,7 +183,6 @@ test('workspace auto-approval uses the live session policy and ACP cwd and respe
 })
 
 test('Native review metadata belongs to one live question and only the display copy carries the handoff', async () => {
-  const { nativeApprovals } = await import('../lib/native-approval.js')
   const agent = { session: {} }
   const signal = new AbortController().signal
   const tasks = []
@@ -226,4 +226,54 @@ test('Native review metadata belongs to one live question and only the display c
   b.reject(Error('review cancelled'))
   assert.equal(await second, false)
   assert.equal(nativeApprovals.get(b.request), undefined)
+})
+
+test('denial hints stay local to the rejected request and never grant execution', async () => {
+  const agent = { session: {} }
+  const queue = []
+  const services = {
+    agents: { get: () => agent },
+    approval: { request(request) {
+      const waiter = Promise.withResolvers()
+      queue.push({ ...waiter, metadata: nativeApprovals.get(request) })
+      return waiter.promise
+    } },
+  }
+  const ctx = { get: key => services[key] }
+  const ask = () => {
+    const notes = []
+    const controller = new AbortController()
+    const result = approveNativeTool(ctx, 'one', 'run_command', JSON.stringify({ rawInput }), controller.signal, '/work', kind => notes.push(kind))
+    return { ...queue.shift(), notes, controller, result }
+  }
+  const a = ask(), b = ask()
+  a.metadata.reportDenial('rework')
+  b.metadata.reportDenial('block')
+  b.metadata.reportDenial('rework')
+  assert.deepEqual(a.notes, [])
+  b.resolve('rejected')
+  a.resolve('rejected')
+  assert.deepEqual(await Promise.all([a.result, b.result]), [false, false])
+  a.metadata.reportDenial('block')
+  assert.deepEqual(a.notes, ['rework'])
+  assert.deepEqual(b.notes, ['block'])
+  for (const outcome of ['allowed-once', 'cancelled', 'unavailable', 'rejected']) {
+    const pending = ask()
+    pending.metadata.reportDenial(outcome === 'rejected' ? 'untrusted text' : 'rework')
+    pending.resolve(outcome)
+    assert.equal(await pending.result, outcome === 'allowed-once')
+    assert.deepEqual(pending.notes, [])
+  }
+  const cancelled = ask()
+  cancelled.metadata.reportDenial('rework')
+  cancelled.controller.abort()
+  cancelled.resolve('rejected')
+  assert.equal(await cancelled.result, false)
+  assert.deepEqual(cancelled.notes, [])
+  const stale = ask()
+  stale.metadata.reportDenial('rework')
+  services.agents.get = () => undefined
+  stale.resolve('rejected')
+  assert.equal(await stale.result, false)
+  assert.deepEqual(stale.notes, [])
 })
