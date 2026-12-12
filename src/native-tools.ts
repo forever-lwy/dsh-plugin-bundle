@@ -16,16 +16,18 @@ export const NATIVE_TOOL_OPTIONS: readonly { name: string; label: string; replac
   { name: 'grep_search', label: '搜索文件内容', replacement: 'grep' },
   { name: 'run_command', label: '执行命令', replacement: 'bash' },
   { name: 'manage_task', label: '管理后台任务', replacement: 'job_list、job_output、job_kill' },
-  { name: 'list_resources', label: '列出 MCP 资源', replacement: 'list_mcp_resources' },
-  { name: 'read_resource', label: '读取 MCP 资源', replacement: 'read_mcp_resource' },
   { name: 'generate_image', label: '生成图片' },
 ]
 
 export const NATIVE_TOOL_NAMES = NATIVE_TOOL_OPTIONS.map(tool => tool.name)
 
+// agy 1.5.30 can reject these MCP resource helpers at executor creation.
+// Accept old exclusions on input only. DSH supplies its own resource tools.
+export const ACCEPTED_NATIVE_EXCLUSIONS = [...NATIVE_TOOL_NAMES, 'list_resources', 'read_resource']
+
 /** Validate before inverting an exclusion list. A typo must never enable a tool. */
 export function parseNativeExclusions(raw: unknown): string[] {
-  if (!Array.isArray(raw) || raw.some(name => typeof name !== 'string' || !NATIVE_TOOL_NAMES.includes(name))) {
+  if (!Array.isArray(raw) || raw.some(name => typeof name !== 'string' || !ACCEPTED_NATIVE_EXCLUSIONS.includes(name))) {
     throw new TypeError('Invalid antigravity nativeExcludedTools')
   }
   return NATIVE_TOOL_NAMES.filter(name => raw.includes(name))
@@ -38,7 +40,7 @@ export function selectDshTools(schemas: ToolSchema[], nativeTools: readonly stri
   const duplicates = new Set<string>()
   for (const [builtin, dsh] of Object.entries({
     read_file: 'read', write_file: 'write', edit_file: 'edit', run_command: 'bash',
-    grep_search: 'grep', list_resources: 'list_mcp_resources', read_resource: 'read_mcp_resource',
+    grep_search: 'grep',
   })) {
     if (native.has(builtin)) duplicates.add(dsh)
   }

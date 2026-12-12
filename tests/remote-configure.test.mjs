@@ -313,6 +313,9 @@ test('remote validates, canonicalizes and persists only the selected native sett
   for (const value of ['read_file', ['run-command'], ['read_file', 4], ['other'], null]) {
     assert.throws(() => parseConfigureRequest({ nativeExcludedTools: value }), /nativeExcludedTools/)
   }
+  assert.deepEqual(parseConfigureRequest({ nativeExcludedTools: ['list_resources', 'search_web', 'read_resource'] }),
+    { nativeExcludedTools: ['search_web'] })
+  assert.throws(() => parseConfigureRequest({ nativeExcludedTools: ['list_resources', 'read_resourc'] }), /nativeExcludedTools/)
   const patch = { nativeAppendSystem: true, nativeExcludedTools: ['search_web', 'run_command'] }
   await remote.configure({ ...patch, nativeExcludedTools: ['run_command', 'search_web', 'run_command'] })
   assert.deepEqual(patches, [patch])

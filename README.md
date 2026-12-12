@@ -47,7 +47,7 @@ flowchart LR
 
 ### Native 工具和提示词
 
-在「智能体模式」选择 Native，展开「排除原生工具」。**勾选表示排除**。默认不勾选任何一项，主会话优先使用列表中的 13 个原生工具。已保存的排除项继续生效。若要优先使用 DSH 多源搜索，勾选 `search_web`。需要同时用多源搜索插件读取网页时，再勾选 `read_url_content`。
+在「智能体模式」选择 Native，展开「排除原生工具」。**勾选表示排除**。默认不勾选任何一项，主会话优先使用列表中的 11 个原生工具。已保存的排除项继续生效。若要优先使用 DSH 多源搜索，勾选 `search_web`。需要同时用多源搜索插件读取网页时，再勾选 `read_url_content`。
 
 | 设置 | 效果 |
 |---|---|
@@ -56,6 +56,8 @@ flowchart LR
 | 勾选 `read_url_content` | 禁用 agy 读取网页。优先用多源搜索的 `fetch` 读取原文。这一项可以和搜索分开设置。 |
 | 勾选 `read_file`、`write_file`、`edit_file`、`run_command` | 分别使用 DSH 的 `read`、`write`、`edit`、`bash`。只有 DSH 向当前会话提供的工具才可用。 |
 | 勾选没有对应工具的项目 | 直接从 agy 可用工具中移除，例如 `generate_image`。独立的 DSH 插件仍由 DSH 控制。 |
+
+从 0.8.1 起，Native 模式通过 DSH 使用当前会话提供的 MCP 资源工具（`list_mcp_resources`、`list_mcp_resource_templates`、`read_mcp_resource`）。插件不再向 agy 的自定义 agent 声明 `list_resources` 和 `read_resource`，避免在创建执行器时报 `unknown component`。旧配置中针对这两项的排除记录会被忽略，无需手动清理。
 
 多源搜索偏好独立于系统提示词开关。插件根据本次实际提供的工具生成指引，优先匹配多源搜索参数，缺少时可使用 DSH 的 `web_search` 和 `web_fetch`。工具停用后不再推荐。请在没有运行中任务时调整设置。修改提示词会重建 Native 会话，修改工具还会重建插件的 ACP 进程，下一轮从 DSH 记录恢复。
 

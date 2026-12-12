@@ -7,7 +7,7 @@
 
 import type { Volatile } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import { NATIVE_TOOL_NAMES } from './native-tools.ts'
+import { ACCEPTED_NATIVE_EXCLUSIONS } from './native-tools.ts'
 import { DEFAULT_FAST_DECODE_WALL_TPS, type FastDecodeCeilings } from './usage-db.ts'
 
 /** Reasoning effort ids accepted by the Antigravity ACP `thought_level` option. */
@@ -213,7 +213,7 @@ export const Config: z<Config> = z.object({
   }).default({})),
   engineMode: maybeVolatile(z.union(ENGINE_MODES).default('native')),
   nativeAppendSystem: maybeVolatile(z.boolean().default(false)),
-  nativeExcludedTools: maybeVolatile(z.array(z.union(NATIVE_TOOL_NAMES)).default([])),
+  nativeExcludedTools: maybeVolatile(z.array(z.union(ACCEPTED_NATIVE_EXCLUSIONS)).default([])),
   promptCloak: maybeVolatile(z.boolean().default(true)),
   quotaSource: maybeVolatile(z.union(QUOTA_SOURCES).default('cli')),
   quotaSwitchThreshold: maybeVolatile(z.number().step(1).min(0).max(50).default(DEFAULT_QUOTA_SWITCH_THRESHOLD)),
