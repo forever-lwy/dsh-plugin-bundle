@@ -67,7 +67,7 @@ export type DegradeAction = typeof DEGRADE_ACTIONS[number]
  * - `bridge`: launch `agy acp --agent dsh-bridge`, disabling built-in tools and
  *   identity so DSH owns the system prompt and every tool call.
  * - `native`: launch `agy acp --agent dsh-native` with Antigravity's default
- *   prompt components and session working directory. Built-ins are disabled unless explicitly selected.
+ *   prompt components and session working directory. Built-ins are enabled unless explicitly excluded.
  */
 export const ENGINE_MODES = ['bridge', 'native'] as const
 /** One Antigravity ACP agent engine mode. */
@@ -213,7 +213,7 @@ export const Config: z<Config> = z.object({
   }).default({})),
   engineMode: maybeVolatile(z.union(ENGINE_MODES).default('native')),
   nativeAppendSystem: maybeVolatile(z.boolean().default(false)),
-  nativeExcludedTools: maybeVolatile(z.array(z.union(NATIVE_TOOL_NAMES)).default([...NATIVE_TOOL_NAMES])),
+  nativeExcludedTools: maybeVolatile(z.array(z.union(NATIVE_TOOL_NAMES)).default([])),
   promptCloak: maybeVolatile(z.boolean().default(true)),
   quotaSource: maybeVolatile(z.union(QUOTA_SOURCES).default('cli')),
   quotaSwitchThreshold: maybeVolatile(z.number().step(1).min(0).max(50).default(DEFAULT_QUOTA_SWITCH_THRESHOLD)),

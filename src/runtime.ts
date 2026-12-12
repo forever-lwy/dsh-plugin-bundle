@@ -469,7 +469,7 @@ export class AntigravityRuntime implements AccountAdmin {
 
   private nativeExclusions(): string[] {
     const raw = this.overrides.nativeExcludedTools ?? current(this.host.config.nativeExcludedTools)
-    return raw === undefined ? [...NATIVE_TOOL_NAMES] : parseNativeExclusions(raw)
+    return raw === undefined ? [] : parseNativeExclusions(raw)
   }
 
   private nativeTools(mode = this.engineMode()): string[] {
@@ -2064,7 +2064,7 @@ export class AntigravityRuntime implements AccountAdmin {
     const restricted = enabled.length > 0 && (!conv.dshSessionId || conv.purpose !== MAIN_PURPOSE || !offered.length)
     const nativeTools = restricted ? [] : enabled
     if (restricted) proc = await this.reviewerFront(slot, proc)
-    const identity = [NATIVE_AGENT, ...nativeTools, ...(this.nativeAppendSystem() ? ['+system'] : [])].join(':')
+    const identity = [NATIVE_AGENT, ...(nativeTools.length ? ['review-v1'] : []), ...nativeTools, ...(this.nativeAppendSystem() ? ['+system'] : [])].join(':')
     if (conv.sessionId && (conv.process !== proc || (engineMode === 'native' && conv.nativeIdentity !== identity))) {
       this.dropTurn(conv, 'Native tool or prompt selection changed.')
       await this.resetSession(conv)
@@ -2540,16 +2540,22 @@ export class AntigravityRuntime implements AccountAdmin {
         ...(engineMode === 'bridge' ? ['--override_user_agent_name', 'antigravity'] : []),
         '--log-file', preflight.logFile,
       ]
+      const results = nativeTools.length ? this.bridge.nativeResults(event => {
+        if (proc && slot.process === proc) this.receiveNativeResult(proc, event)
+      }) : undefined
       proc = new AcpProcess({
         argv,
         cwd: frontCwd,
         spawn: this.host.spawnAcp,
-        env: slot.env,
+        env: results ? { ...slot.env, ...results.env } : slot.env,
         clientName: engineMode === 'native' ? NATIVE_ACP_CLIENT_NAME : ACP_CLIENT_NAME,
         clientVersion: engineMode === 'native' ? this.fingerprints.pluginVersion() : acpClientVersion(preflight.version),
         log: message => this.host.log.warn(message),
       })
-      proc.onExit(error => this.onProcessExit(proc as AcpProcess, error))
+      proc.onExit(error => {
+        results?.close()
+        this.onProcessExit(proc as AcpProcess, error)
+      })
       await proc.start(120_000)
       if (stale()) throw new LlmError(labeled('TRANSPORT', 'ACP settings changed during startup'), 'TRANSPORT')
       if (this.disposed) {
@@ -2770,6 +2776,26 @@ export class AntigravityRuntime implements AccountAdmin {
     this.bridge.forgetTenant(conv.tenantKey)
   }
 
+  /** Only enrich a call already reported by this front in the exact live ACP
+   * session. Never create calls or consult the approval service for hook data. */
+  private receiveNativeResult(proc: AcpProcess, event: Record<string, unknown>): void {
+    const { session, id, name, result, error } = event
+    if (typeof session !== 'string' || typeof id !== 'string' || typeof name !== 'string') return
+    for (const conv of this.conversations.values()) {
+      if (conv.process !== proc || conv.sessionId !== session || conv.engineMode !== 'native') continue
+      const turn = conv.turn
+      const call = conv.reportedToolCalls.get(id)
+      if (!turn || turn.finished || !call || call.name !== name || call.conflict || call.serverName
+        || call.toolName || !conv.nativeTools?.includes(name) || call.postReceived || !call.nativeApproved) return
+      call.postReceived = true
+      turn.onUpdate({
+        sessionUpdate: 'tool_call_update', toolCallId: id, name,
+        status: error ? 'failed' : 'completed', rawOutput: result, error,
+      })
+      return
+    }
+  }
+
   private toolUpdate(conv: Conversation, tools: readonly BridgeTool[]): string {
     const delta = consumeToolDelta(conv, tools)
     if (!delta || conv.engineMode !== 'native') return delta
@@ -2791,6 +2817,11 @@ export class AntigravityRuntime implements AccountAdmin {
       hasHandshake: tenantKey => this.bridge.hasHandshake(tenantKey),
       warn: message => this.host.log.warn(message),
       onNativeBuiltinRejected: denial => conv.turn?.noteNativeDenial(denial),
+      onNativeDecision: (id, name, outcome, details) => {
+        if (turn && conv.turn === turn && conv.sessionId === request.sessionId && !turn.finished) {
+          turn.noteNativeApproval(id, name, outcome, details)
+        }
+      },
       onMcpRejected: denial => conv.turn?.noteMcpDenial(denial),
     })
   }
@@ -3068,7 +3099,7 @@ export class AntigravityRuntime implements AccountAdmin {
       conv.knownIds = ctx.nextKnownIds
       return
     }
-    if (finishKind === 'aborted') {
+    if (finishKind === 'aborted' || turn.nativeInterrupted) {
       await turnSettled(turn, 5_000)
       conv.dirty = true
       this.sessions.forget(conv.dshSessionId)
@@ -3333,9 +3364,9 @@ export class AntigravityRuntime implements AccountAdmin {
     // route, not about this tool call: outside the intervention level, or once the
     // user turn's re-answer budget is spent, the call goes to the harness, whose own
     // permissions and approvals still apply, and the verdict stays on record.
-    if (!this.intervenes(verdict) || !this.spendReanswer(conv)) {
+    if (turn.hasNativeActivity || !this.intervenes(verdict) || !this.spendReanswer(conv)) {
       conv.health.recordDeliveredHit(verdict, model)
-      if (this.intervenes(verdict)) {
+      if (!turn.hasNativeActivity && this.intervenes(verdict)) {
         this.host.log.warn(`antigravity-acp: re-answer budget spent for ${conv.key}; handing the flagged tool call to the harness (${describeVerdict(verdict)})`)
       }
       return undefined

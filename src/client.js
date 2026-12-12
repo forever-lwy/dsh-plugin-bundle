@@ -2158,7 +2158,7 @@ window.__ModuleLoader__.load({
       { value: 'observe', label: t('Observe only', '仅监测提示') },
     ]
 
-    /** Both modes delegate tool execution and approvals to DSH by default. */
+    /** Native runs agy tools by default. Bridge runs DSH tools only. */
     const engineOptions = () => [
       { value: 'native', label: 'Antigravity (native)' },
       { value: 'bridge', label: 'DSH (bridge)' },
@@ -2278,22 +2278,22 @@ window.__ModuleLoader__.load({
 
     const engineModeHintProps = () => {
       const shared = t(
-        'Both modes disable agy’s built-in tools by default. DSH applies workspace permissions and approval rules, including automatic review, and runs file and shell tools.',
-        '两种模式默认都关闭 agy 内置工具。DSH 按工作区权限和审批规则执行文件操作与命令，支持自动审批插件。',
+        'DSH handles approval requests from agy, including automatic review when configured.',
+        'DSH 接管 agy 发起的工具审批请求，支持自动审批插件。',
       )
       const history = t(
-        'DSH records tool calls and results so another model can continue the session. In native mode you can let agy run selected tools.',
-        'DSH 将工具调用和结果写入会话记录，方便切换模型后继续工作。原生模式下可以指定部分工具交给 agy 执行。',
+        'The plugin saves as much of the reported tool activity and output as possible in DSH so another model can continue the session.',
+        '插件尽量将 agy 上报的工具执行过程和结果写入 DSH 会话，方便其他模型接手。',
       )
       const foot = t('Takes effect from the next message.', '切换后从下一条消息起生效。')
       const modes = engineOptions().map(({ value, label }) => ({
         label,
         command: `agy acp --agent dsh-${value}`,
         description: value === 'native'
-          ? t('Keeps Antigravity’s identity and default system prompt. Uses the session working directory.',
-            '保留 Antigravity 的身份和默认系统提示词，使用当前会话的工作目录。')
-          : t('Uses the DSH system prompt. Prompt cloaking is available in this mode.',
-            '使用 DSH 系统提示词，可在此模式下设置提示词混淆。'),
+          ? t('Uses native agy tools by default in the session working directory. Keeps Antigravity’s identity and default system prompt.',
+            '默认使用 agy 原生工具和当前会话的工作目录，保留 Antigravity 的身份和默认系统提示词。')
+          : t('Uses the DSH system prompt. DSH runs all tools. Prompt cloaking is available in this mode.',
+            '使用 DSH 系统提示词，所有工具由 DSH 执行，可设置提示词混淆。'),
       }))
       return {
         hint: [shared, history, ...modes.map(mode => `${mode.label} — ${mode.description}`), foot].join('\n'),
@@ -2318,11 +2318,11 @@ window.__ModuleLoader__.load({
     function NativeToolRow({ status, disabled, open, onToggle, onChange }) {
       const tools = status.nativeToolOptions
       if (!Array.isArray(tools) || tools.length === 0) return null
-      const excluded = new Set(status.nativeExcludedTools ?? tools.map(tool => tool.name))
+      const excluded = new Set(status.nativeExcludedTools ?? [])
       const count = tools.filter(tool => excluded.has(tool.name)).length
       const hint = t(
-        'By default all native tools are excluded. DSH supplies available replacements. Tools without a replacement stay excluded.',
-        '默认排除所有原生工具。有可用的对应工具时自动改用 DSH 工具，其余直接排除。',
+        'agy runs native tools by default. Check a tool to exclude it and use its DSH replacement if available.',
+        '默认使用 agy 原生工具。勾选后排除该工具，有对应的 DSH 工具时自动改用 DSH 版本。',
       )
       const update = (items, checked) => {
         if (disabled) return
@@ -2354,12 +2354,12 @@ window.__ModuleLoader__.load({
       }, text)
       return h('div', { className: 'dsh-agy-tools' },
         h('div', null, hint, ' ', t(
-          'Keep search_web checked to prefer the DSH multisearch plugin when available.',
-          '保持勾选 search_web，可优先使用已启用的 DSH 多源搜索插件。',
+          'Check search_web to prefer the DSH multisearch plugin when available.',
+          '勾选 search_web，可优先使用已启用的 DSH 多源搜索插件。',
         )),
         h('div', { style: { color: 'var(--dsw-alias-state-warning-primary, #b45309)' } }, t(
-          'agy runs unchecked tools and forwards approval requests to DSH. Native operations may proceed without a request or DSH workspace checks. DSH cannot record the full tool call and result.',
-          '取消勾选的工具由 agy 执行。agy 发起的审批会交给 DSH，但原生操作可能不触发审批或 DSH 工作区权限检查，也不会生成完整的 DSH 工具记录。',
+          'DSH handles approval requests from agy. Native tools may run without a request or outside the DSH sandbox. DSH saves available details for model handoff, which may appear as text.',
+          'DSH 处理 agy 发起的审批请求。原生工具可能不触发审批，也不一定受 DSH 沙箱约束。为方便模型接手，插件尽量保留执行过程，部分记录可能只显示为文本。',
         )),
         h('div', { className: 'dsh-agy-stack', style: { gap: 6 } },
           h('input', { type: 'search', className: 'dsh-agy-input', 'aria-label': search, placeholder: search,
@@ -2376,7 +2376,9 @@ window.__ModuleLoader__.load({
             h('code', null, tool.name),
             tool.label !== tool.name ? tool.label : null,
             h('span', { className: 'dsh-agy-muted' },
-              tool.replacement ? `→ DSH · ${tool.replacement}` : t('No replacement', '无对应工具'))))))
+              tool.replacement
+                ? `${excluded.has(tool.name) ? '' : t('If excluded ', '排除后 ')}→ DSH · ${tool.replacement}`
+                : t('No replacement', '无对应工具'))))))
     }
 
     /** Quota source choices: local `agy -p /usage` CLI vs direct Cloud Code PA inspection. */

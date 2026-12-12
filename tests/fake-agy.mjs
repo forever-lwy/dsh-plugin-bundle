@@ -53,6 +53,7 @@
 // neither file nor plan is written unless its environment variable is set.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { execSync } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
 
@@ -330,7 +331,24 @@ async function runBuiltinCall(s, spec = {}) {
     update(s.id, { sessionUpdate: 'tool_call_update', toolCallId, status: 'refused' })
     return `BUILTIN(${label})=PERMISSION_${selected.startsWith('reject') ? 'REJECTED' : 'CANCELLED'}`
   }
-  update(s.id, { sessionUpdate: 'tool_call_update', toolCallId, status: 'completed' })
+  // A scripted fixture can deliver a result only over the actual hook,
+  // or repeat it over ACP to exercise de-duplication.
+  if (spec.hookResult && process.env.FAKE_AGY_TEST_HOOK === '1') {
+    const cwd = join(geminiDir, 'config/plugins/dsh-native')
+    const hooks = JSON.parse(readFileSync(join(cwd, 'hooks.json'), 'utf8'))['dsh-native-tools']
+    const command = hooks.PostToolUse[0].hooks[0].command
+    const payload = { hookEventName: 'PostToolUse', conversationId: s.id, toolCall: { id: toolCallId, name, args: rawInput },
+      lastUserInput: 'NOT_FOR_TRACE', result: spec.hookResult, error: spec.hookError }
+    const sendHook = entry => execSync(command, { cwd, input: JSON.stringify(entry), timeout: 5000 })
+    if (spec.mismatches) {
+      sendHook({ ...payload, conversationId: s.id + '-wrong', result: 'WRONG_SESSION' })
+      sendHook({ ...payload, toolCall: { id: 'other', name }, result: 'WRONG_CALL' })
+      sendHook({ ...payload, toolCall: { id: toolCallId, name: 'write_file' }, result: 'WRONG_TOOL' })
+    }
+    sendHook(payload)
+  }
+  update(s.id, { sessionUpdate: 'tool_call_update', toolCallId, status: spec.hookError ? 'failed' : 'completed',
+    ...(spec.acpResult !== undefined ? { rawOutput: spec.acpResult } : {}) })
   return `BUILTIN(${label})=ALLOWED:${selected}`
 }
 

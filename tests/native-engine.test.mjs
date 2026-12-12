@@ -1,7 +1,7 @@
 // Contract and end-to-end tests for Native Agent Engine Mode (`engineMode: 'bridge' | 'native'`).
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execSync, spawn } from 'node:child_process'
 import {
   chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync,
 } from 'node:fs'
@@ -14,6 +14,7 @@ import { asEngineMode, Config, current, ENGINE_MODES } from '../lib/config.js'
 import {
   extractNativeSessionContext, nativeBridgeSystemPrompt, prepareNativeRequest,
 } from '../lib/history.js'
+import { NATIVE_TOOL_NAMES } from '../lib/native-tools.js'
 import { prepareHome } from '../lib/preflight.js'
 import { AntigravityRuntime } from '../lib/runtime.js'
 
@@ -64,11 +65,13 @@ function makeRuntime({ config: configExtra = {}, host = {}, plan, env: envExtra 
   }
   const runtime = new AntigravityRuntime({
     config,
-    spawnAcp: (argv, cwd) => {
+    spawnAcp: (argv, cwd, env) => {
       const child = spawn(process.execPath, [argv[0], ...argv.slice(1)], {
         cwd,
         env: {
           ...process.env,
+          DSH_AGY_RESULT_PORT: env?.DSH_AGY_RESULT_PORT,
+          DSH_AGY_RESULT_TOKEN: env?.DSH_AGY_RESULT_TOKEN,
           FAKE_AGY_LOG: log,
           FAKE_AGY_INIT: initLog,
           FAKE_AGY_ARGV: argvLog,
@@ -252,10 +255,10 @@ test('prepareHome syncs userSettings.useAiCredits into isolated config.json and 
   assert.equal(JSON.parse(readFileSync(join(isolatedHome2, 'config', 'config.json'), 'utf8')).userSettings.useAiCredits, true)
 })
 
-test('prepareHome disables built-ins while retaining the native default components', () => {
+test('prepareHome with an explicit empty allowlist disables built-ins while retaining the native default components', () => {
   const home = makeTempDir('agy-bridge-clean-')
   const nativeFile = join(home, 'config', 'plugins', 'dsh-native', 'agents', 'dsh-native.md')
-  prepareHome(home, home)
+  prepareHome(home, home, 'native', [])
   const native = readFileSync(nativeFile, 'utf8')
   assert.match(native, /^name: dsh-native$/m)
   assert.match(native, /^tools: \[\]$/m)
@@ -276,7 +279,7 @@ test('prepareHome disables built-ins while retaining the native default componen
   //    leaving `agy/settings.json` and `agy/conversations` intact.
   mkdirSync(join(home, 'agy', 'plugin_data', 'dsh-bridge'), { recursive: true })
   writeFileSync(join(home, 'agy', 'plugin_data', 'dsh-bridge', 'state.json'), '{"legacy":true}')
-  prepareHome(home, home, 'native')
+  prepareHome(home, home, 'native', [])
   assert.equal(readFileSync(nativeFile, 'utf8'), native)
   assert.equal(existsSync(join(home, 'config', 'plugins', 'dsh-bridge')), false)
   assert.equal(existsSync(join(home, 'agy', 'plugin_data', 'dsh-bridge')), false)
@@ -349,7 +352,7 @@ test('extractNativeSessionContext, prepareNativeRequest, and nativeBridgeSystemP
   assert.match(prompt, /<mcp_tool_contracts>[\s\S]*mcp_dsh_subagent[\s\S]*<\/mcp_tool_contracts>/)
 })
 
-test('native retains its client identity and cwd, exposes all DSH tools and resumes the same ACP session', async () => {
+test('native with all built-ins excluded retains its client identity and cwd, exposes all DSH tools and resumes the same ACP session', async () => {
   const projectDir = makeTempDir('agy-native-proj-')
   const canonicalProjectDir = realpathSync(projectDir)
 
@@ -381,7 +384,7 @@ test('native retains its client identity and cwd, exposes all DSH tools and resu
   ]
 
   const { adapter, runtime, prompts, inits, argvs, procCwds, lifecycle, infoLogs } = makeRuntime({
-    config: { engineMode: 'native' },
+    config: { engineMode: 'native', nativeExcludedTools: NATIVE_TOOL_NAMES },
     plan,
   })
   assert.equal(runtime.status().engineMode, 'native')
@@ -473,7 +476,7 @@ test('native routes read and bash to DSH and preserves both tool results across 
   const readArgs = { file_path: 'sample.txt' }
   const bashArgs = { command: 'npm test', description: 'Run project tests' }
   const { adapter, prompts } = makeRuntime({
-    config: { engineMode: 'native' },
+    config: { engineMode: 'native', nativeExcludedTools: ['read_file', 'run_command'] },
     plan: [
       {
         tool: { name: 'read', args: readArgs },
@@ -538,7 +541,7 @@ test('native routes read and bash to DSH and preserves both tool results across 
 })
 
 test('a denied DSH bash result resumes the parked native request once, without a second tool dispatch', async () => {
-  const { adapter, prompts } = makeRuntime({ config: { engineMode: 'native' } })
+  const { adapter, prompts } = makeRuntime({ config: { engineMode: 'native', nativeExcludedTools: ['run_command'] } })
   const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'S-deny-bash', tools: [schema('bash')] }
   const messages = [user('u1', 'NAMEONLYCALL bash {"command":"pwd","description":"Show current directory"}')]
   const first = await collect(adapter.stream({ ...base, messages }))
@@ -552,9 +555,9 @@ test('a denied DSH bash result resumes the parked native request once, without a
   assert.equal(prompts().length, 1)
 })
 
-test('native refuses every built-in and spoofed MCP request under all DSH workspace policies', async () => {
+test('excluded native tools and spoofed MCP requests are refused under all DSH workspace policies', async () => {
   const projectDir = makeTempDir('agy-perm-proj-')
-  const { adapter } = makeRuntime({ config: { engineMode: 'native' } })
+  const { adapter } = makeRuntime({ config: { engineMode: 'native', nativeExcludedTools: NATIVE_TOOL_NAMES } })
   const builtins = [
     { name: 'read_file', kind: 'read', rawInput: { Path: 'a.txt' } },
     { name: 'search_web', kind: 'search', rawInput: { query: 'acp' } },
@@ -579,7 +582,9 @@ test('native refuses every built-in and spoofed MCP request under all DSH worksp
     }))
     assert.equal(finishOf(chunks).reason.kind, 'stop')
     assert.deepEqual(callsOf(chunks), [])
-    assert.deepEqual(textOf(chunks).split(' | '), [
+    assert.match(textOf(chunks), /\[agy\] read_file/)
+    const reply = textOf(chunks).slice(textOf(chunks).indexOf('BUILTIN('))
+    assert.deepEqual(reply.split(' | '), [
       ...builtins.map(({ name }) => `BUILTIN(${name})=PERMISSION_REJECTED`),
       'RESULT(bash)=PERMISSION_REJECTED',
     ], policy)
@@ -644,7 +649,7 @@ test('live configure({ engineMode }) and idle native frontCwd changes restart AC
   assert.deepEqual(inits()[1].clientInfo, { name: 'deepseek-harness', version: expectedPluginVersion })
   assert.equal(procCwds()[1], canonicalDir1)
   assert.equal(prompts()[1].cwd, canonicalDir1)
-  assert.deepEqual(prompts()[1].tools, ['read', 'todo_write', 'dsh_await_result', 'dsh_call_tool'])
+  assert.deepEqual(prompts()[1].tools, ['todo_write', 'dsh_await_result', 'dsh_call_tool'])
   assert.equal(existsSync(join(home, 'config', 'plugins', 'dsh-bridge')), false)
   assert.equal(existsSync(join(home, 'agy', 'plugin_data', 'dsh-bridge')), false)
 
@@ -756,7 +761,7 @@ test('native built-in permission denial that aborts session/prompt with zero tex
   ]
 
   const { adapter, prompts, lifecycle } = makeRuntime({
-    config: { engineMode: 'native' },
+    config: { engineMode: 'native', nativeExcludedTools: ['write_file'] },
     plan,
   })
 
@@ -774,7 +779,7 @@ test('native built-in permission denial that aborts session/prompt with zero tex
     messages: turn1Msgs,
   }))
   assert.equal(finishOf(turn1).reason.kind, 'stop')
-  assert.equal(textOf(turn1), 'The built-in writer is disabled.')
+  assert.match(textOf(turn1), /\[agy\] write_file[\s\S]*The built-in writer is disabled\.$/)
   assert.equal(prompts().length, 2, 'initial prompt + 1 in-place tool refusal continuation')
   assert.equal(prompts()[0].session, prompts()[1].session, 'continuation stayed in the exact same ACP session')
   assert.match(prompts()[1].text, /\[HARNESS_TOOL_NOTICE\]/)
@@ -902,6 +907,7 @@ test('native accounts receive DSH agent guidance without a HOME override', async
 
 test('a native reviewer can run beside a parked command with its own system instructions and no MCP tools', async () => {
   const { adapter, prompts, mcps, runtime } = makeRuntime({
+    config: { nativeExcludedTools: NATIVE_TOOL_NAMES },
     plan: [
       { tool: { name: 'bash', args: { command: 'pwd' } } },
       { text: '{"decision":"deny","risk":"high","reason":"test rejection"}' },
@@ -932,7 +938,7 @@ test('a native reviewer can run beside a parked command with its own system inst
 })
 
 test('only a provider taking over this native tool result releases its parked ACP prompt', async () => {
-  const { runtime, adapter } = makeRuntime({ config: { maxLiveSessions: 1 } })
+  const { runtime, adapter } = makeRuntime({ config: { maxLiveSessions: 1, nativeExcludedTools: ['run_command'] } })
   const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'switch', tools: [schema('bash')] }
   const input = user('u1', 'CALL bash {"command":"pwd"}')
   const pending = await collect(adapter.stream({ ...base, messages: [input] }))
@@ -955,7 +961,7 @@ test('only a provider taking over this native tool result releases its parked AC
 })
 
 test('native never reloads pre-fork bindings even when the transcript and cwd match', async () => {
-  const first = makeRuntime()
+  const first = makeRuntime({ config: { nativeExcludedTools: NATIVE_TOOL_NAMES } })
   const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'legacy', tools: [schema('read')] }
   const input = user('u1', 'Original message')
   const output = await collect(first.adapter.stream({ ...base, messages: [input] }))
@@ -966,7 +972,7 @@ test('native never reloads pre-fork bindings even when the transcript and cwd ma
   delete index.legacy.nativeAgent
   index.legacy.advertisedTools = []
   writeFileSync(file, JSON.stringify(index))
-  const second = makeRuntime({ config: { home: first.home } })
+  const second = makeRuntime({ config: { home: first.home, nativeExcludedTools: NATIVE_TOOL_NAMES } })
   await collect(second.adapter.stream({ ...base, messages: [input, assistantFrom('a1', output), user('u2', 'Continue')] }))
   assert.equal(second.mcps()[0].op, 'new')
   assert.ok(second.prompts()[0].tools.includes('read'))
@@ -983,8 +989,8 @@ test('isolated ACP denies local operations even without an ACP prompt, without c
     mkdirSync(dirname(file), { recursive: true })
     writeFileSync(file, JSON.stringify({ permissions }))
   }
-  prepareHome(home, userHome)
-  prepareHome(home, userHome)
+  prepareHome(home, userHome, 'native', [])
+  prepareHome(home, userHome, 'native', [])
   const read = file => JSON.parse(readFileSync(file, 'utf8')).permissions
   assert.deepEqual(read(cliFile), permissions)
   assert.deepEqual(read(acpFile), {
@@ -1002,7 +1008,8 @@ test('native exclusion settings replace overlapping tools, retain DSH search, an
     } },
   })
   const defaults = runtime.status()
-  assert.deepEqual(defaults.nativeExcludedTools, defaults.nativeToolOptions.map(t => t.name))
+  assert.deepEqual(defaults.nativeExcludedTools, [])
+  assert.deepEqual(defaults.nativeToolOptions.map(t => t.name), NATIVE_TOOL_NAMES)
   assert.deepEqual(current(Config({}).nativeExcludedTools), defaults.nativeExcludedTools)
   assert.equal(defaults.nativeAppendSystem, false)
   assert.equal(current(Config({}).nativeAppendSystem), false)
@@ -1012,7 +1019,7 @@ test('native exclusion settings replace overlapping tools, retain DSH search, an
   const request = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'profile', tools }
   const send = text => collect(adapter.stream({ ...request, messages: [dshSysMsg(), user('u1', text)] }))
   const retained = ['read_file', 'run_command', 'list_dir']
-  const exclusions = defaults.nativeExcludedTools.filter(name => !retained.includes(name))
+  const exclusions = NATIVE_TOOL_NAMES.filter(name => !retained.includes(name))
   runtime.configure({ nativeAppendSystem: true, nativeExcludedTools: exclusions })
   const nativePath = join(home, 'config', 'plugins', 'dsh-native', 'agents')
   const readAgent = name => readFileSync(join(nativePath, name + '.md'), 'utf8')
@@ -1054,7 +1061,7 @@ test('native exclusion settings replace overlapping tools, retain DSH search, an
   assert.equal(argvs().length, 2)
   assert.doesNotMatch(prompts()[2].system, /powered by DeepSeek Harness/)
   assert.match(prompts()[2].system, /prefer .mcp_dsh_search./)
-  runtime.configure({ nativeExcludedTools: defaults.nativeExcludedTools })
+  runtime.configure({ nativeExcludedTools: NATIVE_TOOL_NAMES })
   await send('Restore DSH defaults')
   assert.equal(argvs().length, 3)
   assert.match(readAgent('dsh-native'), /^tools: \[\]$/m)
@@ -1065,14 +1072,12 @@ test('native exclusion settings replace overlapping tools, retain DSH search, an
 
 test('switching native tools invalidates persisted ACP tools and restores the DSH equivalents on disk resume', async () => {
   const first = makeRuntime()
-  const excluded = first.runtime.status().nativeExcludedTools.filter(name => name !== 'edit_file')
-  first.runtime.configure({ nativeExcludedTools: excluded })
   const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'resume-tools', tools: [schema('read'), schema('edit')] }
   const input = user('u1', 'Initial')
   const result = await collect(first.adapter.stream({ ...base, messages: [input] }))
   assert.ok(!first.prompts()[0].tools.includes('edit'))
   await first.runtime.dispose()
-  const second = makeRuntime({ config: { home: first.home } })
+  const second = makeRuntime({ config: { home: first.home, nativeExcludedTools: ['edit_file'] } })
   await collect(second.adapter.stream({ ...base, messages: [input, assistantFrom('a1', result), user('u2', 'Continue')] }))
   assert.equal(second.mcps()[0].op, 'new')
   assert.ok(second.prompts()[0].tools.includes('edit'))
@@ -1110,7 +1115,80 @@ test('switching native permissions migrates the complete 0.5.0 block while prese
   const second = join(other, 'agy', 'settings.json')
   mkdirSync(dirname(second), { recursive: true })
   writeFileSync(second, JSON.stringify({ permissions: { deny: ['command(*)'] } }))
-  prepareHome(other, other, 'native')
+  prepareHome(other, other, 'native', [])
   prepareHome(other, other, 'native', ['run_command'])
   assert.ok(JSON.parse(readFileSync(second)).permissions.deny.includes('command(*)'))
+})
+
+test('native defaults ask DSH for every selected built-in and keep the hook inside the isolated plugin', () => {
+  const home = makeTempDir('agy-hook-default-')
+  const plugin = join(home, 'config/plugins/dsh-native')
+  const hooks = join(plugin, 'hooks.json')
+  const userHooks = join(home, 'config/hooks.json')
+  mkdirSync(dirname(userHooks), { recursive: true })
+  writeFileSync(userHooks, '{"other":{}}')
+  prepareHome(home, home)
+  const read = () => JSON.parse(readFileSync(hooks, 'utf8'))['dsh-native-tools']
+  const pre = read().PreToolUse[0]
+  const post = read().PostToolUse[0]
+  const agent = readFileSync(join(plugin, 'agents/dsh-native.md'), 'utf8')
+  assert.deepEqual(JSON.parse(agent.match(/^tools: (.*)$/m)[1]), NATIVE_TOOL_NAMES)
+  for (const name of NATIVE_TOOL_NAMES) {
+    assert.match(name, new RegExp(pre.matcher))
+    assert.match(name, new RegExp(post.matcher))
+  }
+  for (const name of ['mcp_dsh_search', 'call_mcp_tool', 'other_run_command']) assert.doesNotMatch(name, new RegExp(pre.matcher))
+  assert.deepEqual(JSON.parse(execSync(pre.hooks[0].command, { cwd: plugin })), { decision: 'force_ask' })
+  const rules = JSON.parse(readFileSync(join(home, 'agy/settings.json'), 'utf8')).permissions
+  assert.deepEqual(rules.ask, ['read_file(*)', 'write_file(*)', 'command(*)', 'read_url(*)'])
+  assert.deepEqual(rules.deny, ['unsandboxed(*)', 'execute_url(*)'])
+  prepareHome(home, home, 'native', ['read_file'])
+  assert.doesNotMatch('search_web', new RegExp(read().PreToolUse[0].matcher))
+  prepareHome(home, home, 'native', [])
+  assert.ok(!existsSync(hooks))
+  prepareHome(home, home, 'bridge')
+  assert.equal(readFileSync(userHooks, 'utf8'), '{"other":{}}')
+})
+
+test('native approval, PostToolUse and ACP results reach DSH as history, with no second execution', async () => {
+  const seen = []
+  const { adapter, prompts, runtime } = makeRuntime({
+    env: { FAKE_AGY_TEST_HOOK: '1' },
+    host: { approveNative: async (session, name, details) => {
+      seen.push({ session, name, args: JSON.parse(details).rawInput })
+      return name !== 'write_file'
+    } },
+    plan: [{
+      builtins: [
+        { name: 'read_file', rawInput: { Path: 'main.ts' }, hookResult: 'only-in-post', mismatches: true },
+        { name: 'run_command', rawInput: { CommandLine: 'npm test' }, hookResult: 'mock-results', acpResult: 'mock-results' },
+        { name: 'search_web', rawInput: { query: 'release notes' }, acpResult: 'only-in-acp' },
+        { name: 'write_file', rawInput: { Path: 'notes.txt' }, hookResult: 'DENIED_MATCH' },
+      ],
+      text: 'The operation finished.',
+    }],
+  })
+  const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'native-history',
+    tools: ['read', 'write', 'bash', 'edit', 'todo_write'].map(x => schema(x)) }
+  assert.deepEqual(runtime.status().nativeExcludedTools, [])
+  const input = user('u1', 'Inspect the code.')
+  const out = await collect(adapter.stream({ ...base, messages: [input] }))
+  assert.equal(finishOf(out).reason.kind, 'stop')
+  assert.deepEqual(callsOf(out), [])
+  assert.deepEqual(seen.map(t => t.name), ['read_file', 'run_command', 'search_web', 'write_file'])
+  assert.ok(seen.every(t => t.session === base.sessionId))
+  assert.ok(!prompts()[0].tools.includes('bash'))
+  assert.match(prompts()[0].system, /Prefer the enabled Antigravity built-ins/)
+  const assembler = new BlockAssembler()
+  for (const chunk of out) assembler.push(chunk)
+  const message = assembler.message({ provider: base.provider, model: base.model })
+  const history = message.content.filter(b => b.type === 'text').map(b => b.text).join('')
+  for (const text of ['main.ts', 'only-in-post', 'npm test', 'only-in-acp', 'mock-results', 'notes.txt', 'The operation finished.']) {
+    assert.ok(history.includes(text), text)
+  }
+  assert.equal(history.split('mock-results').length, 2)
+  assert.equal(history.split('approval: approved').length, 4)
+  assert.match(history, /approval: denied/)
+  assert.doesNotMatch(history, /DENIED_MATCH|WRONG_SESSION|WRONG_CALL|WRONG_TOOL|NOT_FOR_TRACE/)
+  assert.equal(prompts().length, 1)
 })

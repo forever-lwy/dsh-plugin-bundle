@@ -1,10 +1,10 @@
 # @forever-lwy/dsh-llm-antigravity-acp
 
-把本机已登录的 Google Antigravity CLI（`agy`）作为 DeepSeek Harness 的一级模型 provider 接入。模型出现在输入框右下角的模型选择器里，与 DeepSeek、GLM 等直连 provider 同级使用；默认由 DSH 执行工具、检查权限、管理压缩和子代理。
+把本机已登录的 Google Antigravity CLI（`agy`）作为 DeepSeek Harness 的一级模型 provider 接入。模型出现在输入框右下角的模型选择器里，与 DeepSeek、GLM 等直连 provider 同级使用；默认使用 agy 原生工具，DSH 接管工具审批、会话历史和模型交接。
 
 ## 使用前请先看
 
-本分支基于 [dsh-plugin-bundle 的 Antigravity 子目录](https://github.com/forever-lwy/dsh-plugin-bundle/tree/4498c46fb837957683f6169f6720149402279e96/dsh-llm-antigravity-acp) 单独维护。默认 `native` 保留 Antigravity 的提示词组件、会话与工作目录，使用 DSH 工具、工作区权限和审批。切回 `bridge` 可使用 DSH 系统提示词。
+本分支基于 [dsh-plugin-bundle 的 Antigravity 子目录](https://github.com/forever-lwy/dsh-plugin-bundle/tree/4498c46fb837957683f6169f6720149402279e96/dsh-llm-antigravity-acp) 单独维护。默认 `native` 保留 Antigravity 提示词、工具和会话，使用当前工作目录。DSH 处理审批并接收原生工具的执行记录。切回 `bridge` 可使用 DSH 系统提示词和工具。
 
 使用前请阅读 [Antigravity 附加条款](https://antigravity.google/terms/)。上游曾报告账号受限的情况。两种模式均使用自定义 agent 和 MCP 转接工具，使用风险需自行评估。
 
@@ -15,6 +15,9 @@ flowchart LR
     DSH[DSH agent loop] -->|stream| A[AntigravityAdapter]
     A -->|ACP v1 stdio| F["agy acp --process-per-session"]
     F -->|每个会话独立 worker| W[模型会话]
+    W -->|原生工具申请单次审批| P[DSH 审批与自动审批插件]
+    P -->|允许或拒绝| W
+    W -->|原生操作的过程与结果| DSH
     W -->|HTTP MCP tools/call| B[127.0.0.1 MCP 桥]
     B -->|挂起，交给 DSH 执行| DSH
 ```
@@ -40,11 +43,11 @@ flowchart LR
 | 系统提示 | 保留 Antigravity 默认组件、工作区规则和工具指引，可追加 DSH 系统提示 | 关闭默认组件，采用 DSH 的完整系统提示 |
 | 会话工作目录 | 绑定 DSH 当前目录 | 绑定账号隔离目录 |
 | 提示词混淆 | 始终关闭 | 可配置 |
-| 文件、命令及其他工具 | 默认由 DSH 执行，可逐项保留 agy 原生工具 | DSH 审批和执行 |
+| 文件、命令及其他工具 | 默认由 agy 执行，DSH 审批，可逐项排除原生工具 | DSH 审批和执行 |
 
 ### Native 工具和提示词
 
-在「智能体模式」选择 Native，展开「排除原生工具」。**勾选表示排除**。默认勾选全部，保留原生提示、会话和工作目录。只想优先使用多源搜索时，保持默认即可。
+在「智能体模式」选择 Native，展开「排除原生工具」。**勾选表示排除**。默认不勾选任何一项，主会话优先使用列表中的 13 个原生工具。已保存的排除项继续生效。若要优先使用 DSH 多源搜索，勾选 `search_web`。需要同时用多源搜索插件读取网页时，再勾选 `read_url_content`。
 
 | 设置 | 效果 |
 |---|---|
@@ -58,17 +61,21 @@ flowchart LR
 
 ### 工作区权限和自动审批
 
-插件用[自定义 agent 的工具清单](https://antigravity.google/docs/subagents/)明确指定允许的原生工具。默认 Native 和 Bridge 都写入 `tools: []`。例如模型调用 `mcp_dsh_bash` 时，插件挂起调用并向 DSH 输出带原始参数的 `bash` 工具块。DSH 按会话的工作区权限、工具规则和审批设置决定执行或拒绝，再把结果发回 ACP。
+Native 使用[自定义 agent 工具列表](https://antigravity.google/docs/subagents/)。插件在账号的隔离目录内安装 [PreToolUse 钩子](https://antigravity.google/docs/hooks/#pretooluse)，对每个启用的原生工具返回 `force_ask`，要求 agy 发出单次审批请求。文件、命令和 URL 操作还会配置 [Ask 规则](https://antigravity.google/docs/permissions/)。这些配置不改变用户日常 CLI 的全局规则或项目文件。
 
-**取消勾选的原生工具由 agy 执行。** 插件只在隔离目录中调整 [agy 权限规则](https://antigravity.google/docs/permissions/)，对允许的文件、命令或网页操作要求询问。收到 ACP 审批请求时，插件核对工具名、调用记录和参数，向 DSH 发起单次审批。缺少审批服务、参数冲突或审批未通过时拒绝。原生操作不经过 DSH 工具沙箱，agy 也可能不发起审批，DSH 无法为它生成完整的工具卡片。需要严格工作区权限、逐次审批和跨模型记录时，请保持相应原生工具勾选。
+收到 ACP 请求时，插件核对当前会话、调用 ID、工具名和参数，交给 DSH 的 `approval.request`。只有 DSH 明确批准本次调用才返回 `allow_once`。没有审批服务、身份或参数冲突、会话过期及未获批准时拒绝。设置为「模型审批」即可使用 `@forever-lwy/dsh-auto-review`，自动审批模型也能使用 Antigravity。独立审查会话不向模型开放工具。
 
-启用 `@forever-lwy/dsh-auto-review` 后，继续在 DSH 的权限菜单中选择审批方式。是否逐次审查取决于该插件的“逐次把关”和免审工具设置。需要每次检查命令时，可将“逐次把关”设为“始终”，并选择“模型审批”。审查模型也可以选择 Antigravity。无工具的独立审查请求保留审查提示，不挂载 DSH 工具。主会话启用原生工具时，审查会话使用单独的无工具 agent。
+原生操作由 agy 执行。DSH 的工具沙箱只约束由 DSH 执行的操作。需要 DSH 强制限制文件或命令范围时，请在「排除原生工具」中勾选对应项，或切换到 Bridge。例如排除 `run_command` 后，模型通过 `mcp_dsh_bash` 调用 DSH 的 `bash`，使用 DSH 的工作区策略、提权流程和工具卡片。DSH 工具的逐次审查仍遵循自动审批插件的「逐次把关」和免审工具设置。
+
+建议使用本机核验的 agy 1.5.30 或兼容版本。按本机 `agy changelog`，1.5.27 修复了无静态权限资源的工具忽略 `force_ask` 的问题。普通用户钩子自身执行失败或超时时，agy 可能继续执行。DSH 只能裁决实际收到的请求。有关 ACP 加载规则见 [ACP hooks](https://antigravity.google/docs/ide/extensions/acp/#hooks)。
 
 ### 模型交接
 
-- 由 DSH 执行的操作以工具卡片记录调用、参数、结果和错误状态。可在工具结果写入后，在原会话切换提供商继续。接手模型可见 DSH 保留的历史，仍受上下文压缩、工具输出限制及各提供商的消息处理规则影响。
-- 其他提供商接到这次工具结果时，插件释放正在等待回填的 ACP 会话。切回 Antigravity 后，插件按 DSH 历史重建，包含中途其他模型的回答和工具结果。
-- 第一次从上游版迁移时，旧版原生工具绑定会失效。仅存在于旧 agy 会话中的内部步骤无法补录。切换模式也会重建会话。
+- 对原生操作，插件将 ACP 计划更新、工具名、调用 ID、参数、审批结论、状态、输出、文件差异和错误写入助手正文中的 `[agy]` 记录。它们随 DSH 会话历史传递给其他提供商。已执行的操作不会再作为新工具请求提交给 DSH。
+- 通过 `PostToolUse` 补充 agy 提供的执行结果，只接受当前进程、会话和已获批调用匹配的数据。相同的 ACP 和钩子结果会去重。结果仅在本机回环接口上传输，回传通道没有审批或执行权限。
+- 插件会遮盖常见凭据、跳过二进制内容，对长记录保留首尾并标明截断。单字段最多约 6,000 字符，每轮原生过程记录最多约 48,000 字符。实际可见内容还取决于 agy 上报、DSH 压缩和接手模型的上下文。旧版只保存在 agy 内部的记录无法补录。
+- 原生操作已获批或执行后，遇到上游中断会保留收到的记录并提示中断，避免自动重答重复执行操作。用户主动停止时，能否保留已流出的片段取决于 DSH 的中断处理。接手模型可读取历史，不能直接接管正在运行的 agy 进程。
+- DSH 执行的操作仍显示工具卡片。若其他提供商接到 DSH 工具结果，插件释放等待回填的 ACP 会话。切回 Antigravity 后，按 DSH 历史重建会话。
 
 ## 原生体验对照
 
@@ -147,9 +154,9 @@ flowchart LR
 | `relayAfterMs` | `85000` | 长耗时工具返回“仍在运行”中继提示前的等待时间（毫秒，`5000..165000`），用于在 Gemini 缓存 TTL 过期与 `agy` 180 秒上限前续期保活 |
 | `degradeAction` | `truncation` | Gemini 4 旗舰（Hydrogen / Neon / Carbon / Argon）路由指纹的干预等级：`truncation` 只在 128K 截断时拒收重答，`observe` 只记录不干预，`legacy` 对任何降级判定都拒收（可即时修改） |
 | `fastDecodeWallTps` | `{ hydrogen: 330, neon: 175, carbon: 130, argon: 120 }` | 「解码过快」信号的 wall 速度上限（tok/s），按模型族设置，填 `0` 关闭该族的这一信号（可即时修改） |
-| `engineMode` | `native` | 智能体模式可选 `native` 或 `bridge`，两种模式默认都由 DSH 执行工具。 |
+| `engineMode` | `native` | `native` 优先使用 agy 原生工具，`bridge` 使用 DSH 工具。 |
 | `nativeAppendSystem` | `false` | Native 是否追加 DSH 完整系统提示。 |
-| `nativeExcludedTools` | 全部列出的工具 | 仅 Native 生效。工具名数组，勾选即排除。空数组会允许列表中的所有原生工具。 |
+| `nativeExcludedTools` | `[]` | 仅 Native 生效。工具名数组，勾选即排除。空数组会允许列表中的所有原生工具。 |
 | `promptCloak` | `true` | 提示词混淆：仅在 `engineMode: bridge`（DSH 提示）下生效并默认开启（替换 5 句已知特征英文并在 5 字母以上英文散文词中插入零宽空格），可在设置页关闭；`engineMode: native`（Antigravity 原生提示）下强制关闭且隐藏该设置项（可即时修改） |
 | `quotaSource` | `cli` | 额度查询方式：默认 `cli` 仅调用本机 `agy -p /usage`（不提取 OAuth 凭据）；设为 `cloudcode` 则读取本机 OAuth 凭据直连 Cloud Code 接口获取套餐档位与预拉取模型权限（可即时修改） |
 | `quotaSwitchThreshold` | `5` | 额度切号阈值（`0..50` 整数百分比，默认 `5`）：每周或 5 小时任一活跃窗口剩余不高于该百分比且池内存在更充裕账号时，提前轮询切到其他账号；设为 `0` 时仅在归零或上游报额度耗尽时切号（可在设置页「额度切号」即时修改） |
@@ -178,6 +185,6 @@ npm test
 
 测试使用 `tests/fake-agy.mjs` 模拟 `agy acp` 与 MCP 客户端，覆盖流式思考与正文、精确用量、工具挂起与回填、并行工具、会话复用与重建、子代理并发、长时工具续等、追加输入、取消、长输出续写、辅助会话与图片输入。
 
-`tests/native-engine.test.mjs` 覆盖工作区权限变化、原生工具拒绝、审查模型隔离、切换提供商和旧会话重建。
+`tests/native-engine.test.mjs`、`tests/native-approval.test.mjs` 与 `tests/native-trace.test.mjs` 覆盖默认工具、逐次审批、结果回传、审查模型隔离、历史重放和模型交接。
 
 多账号另有独立覆盖：`tests/accounts.test.mjs` 校验账号沙箱布局、环境隔离、空密码钥匙串创建与调度器（会话粘性、按族冷却、LRU 轮转）；`tests/multi-account.test.mjs` 端到端验证「某账号配额耗尽后同一步换号续跑」「冷却按模型族隔离」「池内全部耗尽时明确报错」「额度药丸读取服务该模型的账号」「Pro 账号对 Argon 显示未开通」；`tests/quota-focus.test.mjs` 逐条覆盖模型族与账号权限窗口的解析（Pro/Ultra、独立 Argon 桶、共享池、缺权限、旧版无权限信息）；`tests/failover-classification.test.mjs` 覆盖瞬时限流短冷却后换号、唯一账号限流时交还原始错误与 retry-after、降级线路失败时账号保持可用、不换号；`tests/pool-exhausted.test.mjs` 覆盖全部不可用时的逐账号原因与 retry-after；`tests/verification.test.mjs` 覆盖 Google `403 VALIDATION_REQUIRED` 验证链接校验、不回退 `agy /usage`、`AUTH` 错误归类、多账号换号与单账号验证后自动恢复；`tests/quota-rotation.test.mjs` 覆盖双窗口（每周 + 5 小时）额度识别、低余量主动切号与全低回退、流式 `Individual quota reached` 零泄漏拦截与重置时间解析、思考流吐出后快速可重试切号及 `quotaForModel` 跟随切号；`tests/degrade-fingerprint.test.mjs` 用真实会话回放校验 2048 分块缓存单独出现时不判降级，并校验 Carbon 与 Argon 走同一指纹；`tests/degrade-policy.test.mjs` 覆盖三档 `degradeAction`、Carbon 拦截与设置页即时切换；`tests/bridge-output-bound.test.mjs` 覆盖 `read` 分页与其他工具头尾截取后结果始终不超过 9,600 字节；`tests/native-engine.test.mjs` 覆盖 `engineMode: 'native'` 的参数切换、工作区 `cwd` 绑定、非重叠 MCP 工具过滤、多轮增量续写、`read-only` / `workspace-write` / `danger-full-access` 权限与软链边界校验、内置工具思考流摘要及 `useAiCredits` 同步；`tests/config-boot.test.mjs` 覆盖启动写回（首次写入、已是最新配置时跳过、写入失败只告警）、账号列表改动即时生效，以及账号列表为空时启动、报 `AUTH` 与重新加入账号后恢复服务。

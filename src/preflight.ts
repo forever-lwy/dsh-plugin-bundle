@@ -3,16 +3,18 @@
  * allowed, apply) the local context-window unlock, and lay out the isolated
  * Antigravity home that ACP sessions use.
  *
- * Each isolated home has a tool-restricted agent. DSH owns all workspace
- * operations, including the decision to run a command outside its sandbox.
+ * Native agents ask DSH before running built-ins. The bridge agent delegates
+ * tool execution to DSH, where the DSH sandbox also applies.
  * @module dsh-llm-antigravity-acp/preflight
  */
 
 import { execFileSync } from 'node:child_process'
 import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, writeFileSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync } from 'node:fs'
 import { homedir } from 'node:os'
+import { fileURLToPath } from 'node:url'
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import type { EngineMode } from './config.ts'
+import { NATIVE_TOOL_NAMES } from './native-tools.ts'
 import { readPluginVersion } from './run-fingerprint.ts'
 
 /** Agent id installed in the isolated home. */
@@ -446,11 +448,11 @@ export function syncOAuthToken(home: string, userHome: string = homedir(), mirro
 }
 
 /**
- * Native defaults to DSH tools, with an optional CLI allowlist. Only bridge replaces
+ * Native uses a per-tool CLI allowlist. Only bridge replaces
  * Antigravity's default prompt components. Keep the inactive agent out of
  * discovery when switching modes in the same account home.
  */
-export function syncBridgeAgent(home: string, engineMode: EngineMode, nativeTools: readonly string[] = []): void {
+export function syncBridgeAgent(home: string, engineMode: EngineMode, nativeTools: readonly string[] = NATIVE_TOOL_NAMES): void {
   const native = engineMode === 'native'
   const name = native ? NATIVE_AGENT : BRIDGE_AGENT
   const inactive = native ? BRIDGE_AGENT : NATIVE_AGENT
@@ -496,6 +498,7 @@ export function syncBridgeAgent(home: string, engineMode: EngineMode, nativeTool
   } else if (native && existsSync(reviewFile)) {
     rmSync(reviewFile)
   }
+  syncNativeHooks(pluginDir, allowed)
   syncAcpPermissions(home, allowed)
 }
 
@@ -507,7 +510,7 @@ export function syncBridgeAgent(home: string, engineMode: EngineMode, nativeTool
  * @param engineMode - active ACP engine mode (`'native'` by default).
  * @returns the empty workspace directory used as every session's cwd.
  */
-export function prepareHome(home: string, userHome: string = homedir(), engineMode: EngineMode = 'native', nativeTools: readonly string[] = []): string {
+export function prepareHome(home: string, userHome: string = homedir(), engineMode: EngineMode = 'native', nativeTools: readonly string[] = NATIVE_TOOL_NAMES): string {
   const appData = join(home, 'agy')
   mkdirSync(join(appData, 'conversations'), { recursive: true })
   mkdirSync(join(home, 'antigravity', 'conversations'), { recursive: true })
@@ -586,6 +589,28 @@ function seedHostAiCreditsConfig(configPath: string, useAiCredits: boolean | und
       },
     }, null, 2)}\n`,
   )
+}
+
+// Keep the pre-hook independent of the network and Node startup. agy runs
+// commands with sh -c (cmd.exe on Windows). No tool input enters the command.
+function syncNativeHooks(pluginDir: string, tools: readonly string[]): void {
+  const file = join(pluginDir, 'hooks.json')
+  if (!tools.length) {
+    if (existsSync(file)) rmSync(file)
+    return
+  }
+  if (tools.some(tool => !NATIVE_TOOL_NAMES.includes(tool))) throw new Error('Invalid Antigravity tool name')
+  const matcher = `^(${tools.join('|')})$`
+  const forceAsk = process.platform === 'win32'
+    ? 'echo {"decision":"force_ask"}'
+    : `printf '%s' '{"decision":"force_ask"}'`
+  const quote = (path: string) => process.platform === 'win32'
+    ? `"${path}"` : "'" + path.replaceAll("'", "'\\''") + "'"
+  const script = fileURLToPath(new URL('./native-result.js', import.meta.url))
+  const post = `${quote(process.execPath)} ${quote(script)}`
+  const handler = (command: string) => [{ matcher, hooks: [{ type: 'command', command, timeout: 5 }] }]
+  const hooks = { 'dsh-native-tools': { PreToolUse: handler(forceAsk), PostToolUse: handler(post) } }
+  writeIfChanged(file, `${JSON.stringify(hooks, null, 2)}\n`)
 }
 
 // Some agy actions can run without an ACP request. Ask for selected operations

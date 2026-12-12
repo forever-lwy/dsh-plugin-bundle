@@ -17,6 +17,7 @@ import type { AcpPromptResult, AcpSessionUpdate } from './acp-process.ts'
 import type { BridgeTool, BridgeToolResult } from './mcp-bridge.ts'
 import { AGENT_TOOL_PREFIX, CALL_TOOL_NAME } from './history.ts'
 import { labeled } from './labels.ts'
+import { NativeTrace, nativeText, type NativeApproval } from './native-trace.ts'
 import type { StepUsageBatch, StepUsageSample } from './usage-db.ts'
 import { AsyncQueue, deferred, type Deferred } from './util.ts'
 
@@ -274,6 +275,7 @@ export const MAX_PERMISSION_CONTINUATIONS = 2
 export type TurnEvent =
   | { kind: 'thought'; text: string }
   | { kind: 'text'; text: string }
+  | { kind: 'native-trace'; text: string }
   | { kind: 'park'; call: ParkedCall }
   | { kind: 'done'; result: AcpPromptResult }
   | { kind: 'error'; error: Error }
@@ -359,15 +361,36 @@ export class AcpTurn {
   }
   /** Usage read from the session DB for the step that is ending, not yet reported. */
   private stagedUsage: StepUsageSample | undefined
-  /** Built-in non-MCP toolCallIds already traced to `reasoning` in `native` mode. */
-  private readonly tracedToolCallIds = new Set<string>()
+  private readonly nativeTrace: NativeTrace | undefined
+  /** Preserve the DSH transcript but discard this incomplete ACP session. */
+  nativeInterrupted = false
+  /** Explicitly superseded or cancelled by the host. */
+  abandoned = false
   private nextCall = 0
 
   /**
    * @param turnTag - unique per-turn hex tag used in synthesized call ids (`agy_<turnTag>_<n>`).
-   * @param nativeMode - whether to emit concise `[agy]` reasoning traces for built-in tool calls.
+   * @param nativeMode - whether to record native actions alongside ordinary assistant text.
    */
-  constructor(private readonly turnTag: string, private readonly nativeMode = false) {}
+  constructor(private readonly turnTag: string, nativeMode = false) {
+    this.nativeTrace = nativeMode ? new NativeTrace() : undefined
+  }
+
+  /** A native action or a DSH decision has already occurred. Do not replay it. */
+  get hasNativeActivity(): boolean {
+    return this.nativeTrace?.hasActivity === true
+  }
+
+  noteNativeApproval(toolCallId: string, name: string, outcome: NativeApproval, details?: string): void {
+    this.trace(this.nativeTrace?.approval(toolCallId, name, outcome, details))
+  }
+
+  private trace(text: string | undefined): void {
+    if (!text || this.finished || this.abandoned) return
+    const held = this.recoverNoticeHold()
+    if (held) this.events.push({ kind: 'text', text: held })
+    this.events.push({ kind: 'native-trace', text })
+  }
 
   /**
    * Record one batch of per-step model usage read from the local session DB.
@@ -489,20 +512,8 @@ export class AcpTurn {
       if (text.length > 0 && !this.relaying) this.events.push({ kind: 'thought', text })
       return
     }
-    if (
-      this.nativeMode
-      && (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')
-      && typeof update.toolCallId === 'string'
-      && update.toolCallId.length > 0
-      && !this.tracedToolCallIds.has(update.toolCallId)
-    ) {
-      const summary = summarizeNativeBuiltinToolUpdate(update)
-      if (summary !== undefined) {
-        this.tracedToolCallIds.add(update.toolCallId)
-        const held = this.recoverNoticeHold()
-        if (held.length > 0 && !this.relaying) this.events.push({ kind: 'text', text: held })
-        if (!this.relaying) this.events.push({ kind: 'thought', text: `\n[agy] ${summary}\n` })
-      }
+    if (update.sessionUpdate === 'plan' || update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+      this.trace(this.nativeTrace?.update(update))
     }
   }
 
@@ -573,39 +584,12 @@ export class AcpTurn {
    * @param reason - message delivered to the agent.
    */
   abandon(reason: string): void {
+    this.abandoned = true
     for (const call of this.calls.values()) {
       call.result.resolve({ content: [{ type: 'text', text: reason }], isError: true })
     }
     this.pendingCalls.clear()
   }
-}
-
-function summarizeNativeBuiltinToolUpdate(update: AcpSessionUpdate): string | undefined {
-  const meta = update._meta
-  const mcpServer = update.mcpServerName ?? meta?.mcpServerName ?? meta?.serverName ?? meta?.server
-  if (typeof mcpServer === 'string' && mcpServer.length > 0) return undefined
-  if (typeof update.mcpToolName === 'string' && update.mcpToolName.length > 0) return undefined
-  if (typeof meta?.mcpToolName === 'string' && meta?.mcpToolName.length > 0) return undefined
-  const rawName = typeof update.name === 'string' && update.name.trim().length > 0
-    ? update.name.trim()
-    : (typeof meta?.name === 'string' && meta.name.trim().length > 0 ? meta.name.trim() : '')
-  const rawTitle = typeof update.title === 'string' ? update.title.replace(/\s+/gu, ' ').trim() : ''
-  if (rawName.startsWith('mcp_') || rawTitle.startsWith('mcp_')) return undefined
-  let detail = ''
-  if (Array.isArray(update.locations) && typeof update.locations[0]?.path === 'string') {
-    detail = update.locations[0].path.trim()
-  } else if (update.rawInput !== null && typeof update.rawInput === 'object' && !Array.isArray(update.rawInput)) {
-    const rec = update.rawInput as Record<string, unknown>
-    const candidate = rec.Path ?? rec.path ?? rec.CommandLine ?? rec.command ?? rec.query
-    if (typeof candidate === 'string') detail = candidate.replace(/\s+/gu, ' ').trim()
-  }
-  if (detail.length > 100) detail = `${detail.slice(0, 99)}…`
-  const head = rawTitle.length > 0
-    ? (rawName.length > 0 && rawTitle !== rawName && !rawTitle.includes(rawName) ? `${rawName}: ${rawTitle}` : rawTitle)
-    : (rawName.length > 0 ? rawName : (typeof update.kind === 'string' && update.kind.length > 0 && update.kind !== 'other' ? update.kind : ''))
-  if (head.length === 0) return undefined
-  const full = detail.length > 0 && !head.includes(detail) ? `${head} (${detail})` : head
-  return full.length > 160 ? `${full.slice(0, 159)}…` : full
 }
 
 /** Effects the pump needs from its owner. */
@@ -714,6 +698,19 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
     yield * append('text', text)
   }
 
+  // An error finish would discard this step's visible history and invite
+  // automatic replay. Stop with an explicit interruption notice instead.
+  const preserveActivity = () => turn.hasNativeActivity && !turn.abandoned && !signal?.aborted
+  const interrupted = function * (reason: string): Generator<StreamChunk> {
+    turn.finished = true
+    turn.nativeInterrupted = true
+    yield * flushHeldText()
+    yield * close()
+    yield * append('text', `\n\n[agy] 本轮处理原生工具时中断，已保留已有记录，未自动重试。\n\n\`\`\`text\n${nativeText(reason, 600)}\n\`\`\`\n`)
+    yield * close()
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+
   for (;;) {
     const ready = await turn.events.wait(signal)
     if (!ready) {
@@ -738,6 +735,14 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
     }
     const event = turn.events.shift() as TurnEvent
     switch (event.kind) {
+      case 'native-trace':
+        // Flush in order without treating a tool notice as the model's answer
+        // or suppressing a zero-output permission continuation.
+        yield * flushHeldText()
+        yield * close()
+        yield * append('text', event.text)
+        yield * close()
+        break
       case 'thought':
         sawStepThought = true
         yield * flushHeldText()
@@ -782,12 +787,16 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
       }
       case 'done': {
         if (turn.agentFailure !== undefined) {
+          if (preserveActivity()) return yield * interrupted(turn.agentFailure.message)
           heldZeroThoughtText = ''
           turn.finished = true
           yield * close()
           throw turn.agentFailure
         }
         const stop = event.result.stopReason
+        if (stop !== 'end_turn' && stop !== 'max_tokens' && stop !== 'cancelled' && preserveActivity()) {
+          return yield * interrupted(`Antigravity stopped: ${stop}`)
+        }
         if (stop === 'max_tokens' && turn.continuations < host.maxContinuations) {
           yield * flushHeldText()
           turn.continuations++
@@ -810,7 +819,7 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
             break
           }
         }
-        if (stop === 'end_turn' && host.verifyEndTurn !== undefined) {
+        if (stop === 'end_turn' && !turn.hasNativeActivity && host.verifyEndTurn !== undefined) {
           const hadZeroThoughtHold = !sawStepThought && heldZeroThoughtText.length > 0 && !emittedVisibleText
           if (await host.verifyEndTurn(hadZeroThoughtHold) === 'degrade') {
             // The degraded answer is discarded: held text never reaches the
@@ -825,7 +834,9 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
         yield * flushHeldText()
         if (stop === 'end_turn' && !turn.produced && turn.lastNativeDenial !== undefined) {
           const d = turn.lastNativeDenial
-          const fallback = `Built-in tool disabled: ${d.tool}. ${d.reason}`
+          const fallback = d.reason === 'Use the available DSH tools for this operation.'
+            ? `Built-in tool disabled: ${d.tool}. ${d.reason}`
+            : `Native tool request refused: ${d.tool}. ${d.reason}`
           turn.produced = true
           emittedVisibleText = true
           yield * append('text', fallback)
@@ -859,14 +870,14 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
           usage = toTokenUsage(event.result.usage, calls)
         }
         if (usage !== undefined) yield { type: 'usage', usage }
-        if (stop === 'end_turn' && !turn.produced && turn.lastMcpDenial !== undefined) {
+        if (stop === 'end_turn' && !turn.produced && !turn.hasNativeActivity && turn.lastMcpDenial !== undefined) {
           const d = turn.lastMcpDenial
           throw LlmError.fromFailure({
             message: labeled('PERMISSION_DENIED', `Antigravity MCP tool call refused (${d.tool}: ${d.reason})`),
             code: 'PERMISSION_DENIED',
           })
         }
-        if (stop === 'end_turn' && !turn.produced) {
+        if (stop === 'end_turn' && !turn.produced && !turn.hasNativeActivity) {
           throw new LlmError(labeled('EMPTY_RESPONSE', 'Antigravity ended the turn without visible output'), 'EMPTY_RESPONSE')
         }
         switch (stop) {
@@ -888,6 +899,9 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
         }
       }
       case 'error':
+        if (preserveActivity() && event.error.name !== 'AbortError' && (event.error as { code?: string }).code !== 'ABORTED') {
+          return yield * interrupted(event.error.message)
+        }
         turn.finished = true
         yield * close()
         throw event.error

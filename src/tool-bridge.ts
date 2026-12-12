@@ -28,6 +28,8 @@ export interface ReportedToolCall {
   finished?: boolean
   /** Unique to one request, preserved across status updates but not turn resets. */
   nativeReview?: symbol
+  nativeApproved?: boolean
+  postReceived?: boolean
   /** Set when later updates contradicted an already established field. */
   conflict?: boolean
 }
@@ -161,6 +163,7 @@ export function answerPermission(
     nativeTools?: readonly string[]
     approveNative?(name: string, details: string): Promise<boolean>
     onNativeBuiltinRejected?(denial: NativePermissionDenial): void
+    onNativeDecision?(id: string, name: string, outcome: 'approved' | 'denied' | 'cancelled', details?: string): void
     onMcpRejected?(denial: McpPermissionDenial): void
   },
 ): AcpPermissionOutcome | Promise<AcpPermissionOutcome> {
@@ -201,6 +204,9 @@ export function answerPermission(
     if (reported?.serverName === undefined && claimed.serverName === undefined) {
       const name = reported?.name
       const deny = (reason: string): AcpPermissionOutcome => {
+        if (name && reported && !reported.finished && port.nativeTools?.includes(name)) {
+          port.onNativeDecision?.(toolCallId, name, 'denied')
+        }
         port.onNativeBuiltinRejected?.({ tool: name ?? claimed.name ?? reported?.kind ?? 'unknown', reason })
         return reject(reason)
       }
@@ -218,8 +224,8 @@ export function answerPermission(
         || (locations?.length && reported.locations && !isDeepStrictEqual(locations, reported.locations))) {
         return deny('native tool arguments changed')
       }
-      const args = isEmptyInput(rawInput) ? reported.rawInput : rawInput
-      if (!args || typeof args !== 'object' || Array.isArray(args) || isEmptyInput(args)) {
+      const args = isEmptyInput(rawInput) ? reported.rawInput ?? rawInput : rawInput
+      if (!args || typeof args !== 'object' || Array.isArray(args) || (isEmptyInput(args) && name !== 'list_resources')) {
         return deny('missing native tool arguments')
       }
       const allow = pick('allow_once')
@@ -236,9 +242,15 @@ export function answerPermission(
         let approved = false
         try { approved = await approve(name, details) } catch { /* unavailable approval fails closed */ }
         const current = state.reportedToolCalls.get(toolCallId)
-        if (current?.nativeReview !== review || current.finished) return { outcome: 'cancelled' } as const
+        if (current?.nativeReview !== review || current.finished) {
+          port.onNativeDecision?.(toolCallId, name, 'cancelled')
+          return { outcome: 'cancelled' } as const
+        }
         if (current.conflict || current.serverName || current.toolName) return deny('native tool identity changed')
-        return approved === true ? allow : deny('DSH did not approve this native tool call')
+        if (approved !== true) return deny('DSH did not approve this native tool call')
+        current.nativeApproved = true
+        port.onNativeDecision?.(toolCallId, name, 'approved', details)
+        return allow
       })()
     }
     if ([reported?.name, claimed.name].some(n => n !== undefined && !n.startsWith(AGENT_TOOL_PREFIX))) {

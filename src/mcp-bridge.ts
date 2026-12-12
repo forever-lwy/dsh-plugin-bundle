@@ -10,6 +10,7 @@
  * @module dsh-llm-antigravity-acp/mcp-bridge
  */
 
+import { randomBytes } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 
@@ -86,6 +87,7 @@ export class McpBridge {
   private closed = false
   private port = 0
   private readonly openResponses = new Set<ServerResponse>()
+  private readonly resultSinks = new Map<string, (event: Record<string, unknown>) => void>()
   /** Tenant keys whose agent completed the MCP `initialize` handshake. */
   private readonly handshakes = new Set<string>()
 
@@ -106,6 +108,16 @@ export class McpBridge {
    */
   get url(): string {
     return `http://127.0.0.1:${this.port}/mcp`
+  }
+
+  /** Separate per-process, write-only channel for optional native results. */
+  nativeResults(sink: (event: Record<string, unknown>) => void) {
+    const token = randomBytes(32).toString('hex')
+    this.resultSinks.set(token, sink)
+    return {
+      env: { DSH_AGY_RESULT_PORT: String(this.port), DSH_AGY_RESULT_TOKEN: token },
+      close: () => this.resultSinks.delete(token),
+    }
   }
 
   /** Bind the loopback listener on an ephemeral port. */
@@ -160,6 +172,7 @@ export class McpBridge {
     for (const res of this.openResponses) res.destroy()
     this.openResponses.clear()
     this.handshakes.clear()
+    this.resultSinks.clear()
     if (server !== undefined) await new Promise<void>(resolve => server.close(() => resolve()))
   }
 
@@ -184,6 +197,17 @@ export class McpBridge {
     } catch {
       res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' })
       res.end('bad request target')
+      return
+    }
+    if (url.pathname === '/native-result') {
+      const auth = req.headers.authorization
+      const token = auth?.startsWith('Bearer ') ? auth.slice(7) : ''
+      const sink = this.resultSinks.get(token)
+      if (!sink || req.method !== 'POST') { res.writeHead(401).end(); return }
+      let raw: unknown
+      try { raw = JSON.parse(await readBody(req, 512 * 1024)) } catch { res.writeHead(400).end(); return }
+      if (isRecord(raw) && this.resultSinks.get(token) === sink) sink(raw)
+      res.writeHead(204).end()
       return
     }
     const segments = url.pathname.split('/').filter(Boolean)
@@ -323,9 +347,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
-async function readBody(req: IncomingMessage): Promise<string> {
+async function readBody(req: IncomingMessage, limit = Infinity): Promise<string> {
   const chunks: Buffer[] = []
-  for await (const chunk of req) chunks.push(chunk as Buffer)
+  let size = 0
+  for await (const chunk of req) {
+    size += chunk.length
+    if (size > limit) throw new Error('Oversized hook payload')
+    chunks.push(chunk as Buffer)
+  }
   return Buffer.concat(chunks).toString('utf8')
 }
 

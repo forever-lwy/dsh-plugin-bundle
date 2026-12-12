@@ -813,7 +813,7 @@ function recordingService(windowValue = 0, decodeValue = 3, degradeValue = 'trun
     { name: 'generate_image', label: '生成图片' },
   ]
   let nativeAppendSystem = false
-  let nativeExcludedTools = nativeToolOptions.map(tool => tool.name)
+  let nativeExcludedTools = []
   const service = {
     status: async () => ({
       state: 'ready',
@@ -908,7 +908,7 @@ test('SettingsCard renders live settings as value rows that apply the chosen opt
   assert.deepEqual(rows.map(textOf), [
     '智能体模式Antigravity (native)',
     '追加 DSH 系统提示词关闭',
-    '排除原生工具4/4',
+    '排除原生工具0/4',
     '上下文窗口自动 (1M)',
     '超长续写3 段',
     '降智处理128K截断重答',
@@ -920,10 +920,11 @@ test('SettingsCard renders live settings as value rows that apply the chosen opt
   assert.equal(rows.every((row) => row.props.disabled === false), true)
   const hint = (row) => findOne(row, (node) => node.props && node.props.className === 'dsh-agy-hint')
   assertEngineModeTooltip(rows[0], [
-    /关闭 agy 内置工具/,
-    /DSH 按工作区权限和审批规则执行文件操作与命令/,
+    /默认使用 agy 原生工具/,
+    /DSH 接管 agy 发起的工具审批请求/,
     /支持自动审批插件/,
-    /工具调用和结果写入会话记录/,
+    /尽量将 agy 上报的工具执行过程和结果写入 DSH 会话，方便其他模型接手/,
+    /所有工具由 DSH 执行/,
     /保留 Antigravity 的身份和默认系统提示词/,
     /使用 DSH 系统提示词/,
     /切换后从下一条消息起生效/,
@@ -956,6 +957,23 @@ test('SettingsCard renders live settings as value rows that apply the chosen opt
   view.unmount()
 })
 
+test('native tools start enabled when exclusions are missing and respect saved exclusions without rewriting them', async () => {
+  for (const saved of [undefined, ['read_file', 'search_web']]) {
+    const { service, patches } = recordingService()
+    const status = await service.status()
+    service.status = async () => ({ ...status, nativeExcludedTools: saved })
+    const { registered, mount } = loadClientPlugin({ remoteService: service })
+    const slot = registered.get('settings.section')
+    const view = mount(slot.Component, slot.meta.inject())
+    await flush()
+    findOne(view.tree, node => node.tag === 'button' && textOf(node).startsWith('排除原生工具')).props.onClick()
+    const checked = findAll(view.tree, node => node.tag === 'input' && node.props.type === 'checkbox' && node.props.checked)
+    assert.deepEqual(checked.map(node => node.props.value).sort(), saved ?? [])
+    assert.equal(patches.length, 0)
+    view.unmount()
+  }
+})
+
 test('native settings persist prompt append and edit individual or filtered exclusions without losing hidden tools', async () => {
   const { service, patches } = recordingService()
   const { registered, mount } = loadClientPlugin({ remoteService: service })
@@ -980,26 +998,29 @@ test('native settings persist prompt append and edit individual or filtered excl
   await click('关闭')
   assert.deepEqual(lastPatch(), { nativeAppendSystem: false })
 
-  await click('排除原生工具4/4')
-  assert.match(textOf(view.tree), /保持勾选 search_web.*DSH 多源搜索插件/)
-  assert.match(textOf(view.tree), /agy 发起的审批会交给 DSH.*可能不触发审批.*不会生成完整的 DSH 工具记录/)
-  assert.match(textOf(view.tree), /read_file.*→ DSH · read/)
-  assert.match(textOf(view.tree), /search_web网页搜索→ DSH · 多源搜索（search）/)
+  await click('排除原生工具0/4')
+  assert.match(textOf(view.tree), /默认使用 agy 原生工具.*勾选 search_web.*DSH 多源搜索插件/)
+  assert.match(textOf(view.tree), /DSH 处理 agy 发起的审批请求.*不一定受 DSH 沙箱约束.*尽量保留执行过程/)
+  assert.match(textOf(view.tree), /read_file.*排除后 → DSH · read/)
+  assert.match(textOf(view.tree), /search_web网页搜索排除后 → DSH · 多源搜索（search）/)
   assert.match(textOf(view.tree), /generate_image生成图片无对应工具/)
   assert.deepEqual(checks().map(node => node.props.value), ['search_web', 'read_file', 'run_command', 'generate_image'])
-  assert.ok(checks().every(node => node.props.checked))
-  assert.equal(button('全部排除').props.disabled, true)
-  checks()[1].props.onChange({ target: { checked: false } })
+  assert.ok(checks().every(node => !node.props.checked))
+  assert.equal(button('取消全部排除').props.disabled, true)
+  checks()[0].props.onChange({ target: { checked: true } })
   assert.ok(checks().every(node => node.props.disabled), 'save must finish before a second toggle')
   await flush()
-  assert.deepEqual(lastPatch(), { nativeExcludedTools: ['run_command', 'search_web', 'generate_image'] })
-  assert.equal(button('排除原生工具3/4').props['aria-expanded'], true)
+  assert.deepEqual(lastPatch(), { nativeExcludedTools: ['search_web'] })
+  assert.equal(button('排除原生工具1/4').props['aria-expanded'], true)
+  assert.match(textOf(view.tree), /search_web网页搜索→ DSH · 多源搜索（search）/)
   assert.equal(checks()[1].props.checked, false)
 
   filter('BASH')
   assert.deepEqual(checks().map(node => node.props.value), ['run_command'])
+  await click('排除匹配项')
+  assert.deepEqual(lastPatch(), { nativeExcludedTools: ['search_web', 'run_command'] })
   await click('取消排除匹配项')
-  assert.deepEqual(lastPatch(), { nativeExcludedTools: ['search_web', 'generate_image'] })
+  assert.deepEqual(lastPatch(), { nativeExcludedTools: ['search_web'] })
   filter('多源搜索')
   assert.deepEqual(checks().map(node => node.props.value), ['search_web'])
   assert.ok(checks()[0].props.checked)
@@ -1012,6 +1033,7 @@ test('native settings persist prompt append and edit individual or filtered excl
   assert.ok(checks().every(node => !node.props.checked))
   await click('全部排除')
   assert.ok(checks().every(node => node.props.checked))
+  assert.equal(button('全部排除').props.disabled, true)
   assert.deepEqual(lastPatch(), { nativeExcludedTools: ['search_web', 'read_file', 'run_command', 'generate_image'] })
   await click('追加 DSH 系统提示词关闭')
   assert.equal(checks().length, 0, 'opening another setting closes the native tool picker')
@@ -1240,16 +1262,17 @@ test('SettingsCard switches the degraded-route level, engine mode, prompt cloaki
   const quotaSwitchRow = () => choiceRows().at(-1)
   assert.equal(choiceRows().length, 8, 'native mode exposes prompt append and tool exclusions')
   assert.equal(textOf(choiceRows()[1]), 'Append DSH system promptOff')
-  assert.equal(textOf(choiceRows()[2]), 'Exclude native tools4/4')
+  assert.equal(textOf(choiceRows()[2]), 'Exclude native tools0/4')
   assert.equal(choiceRows().some((node) => textOf(node).startsWith('Default effort')), false)
   assert.equal(choiceRows().some((node) => textOf(node).startsWith('Prompt cloaking')), false)
   assert.equal(textOf(degradeRow()), 'Degraded routeRe-answer on 128K truncation')
   assert.equal(textOf(engineRow()), 'Agent modeAntigravity (native)')
   assertEngineModeTooltip(engineRow(), [
-    /disable agy’s built-in tools/,
-    /DSH applies workspace permissions and approval rules/,
+    /Uses native agy tools by default/,
+    /DSH handles approval requests from agy/,
     /automatic review/,
-    /DSH records tool calls and results/,
+    /reported tool activity and output.*another model can continue the session/,
+    /DSH runs all tools/,
     /Keeps Antigravity’s identity and default system prompt/,
     /Uses the DSH system prompt/,
     /Takes effect from the next message/,
