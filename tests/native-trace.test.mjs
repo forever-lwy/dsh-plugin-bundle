@@ -1,8 +1,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { BlockAssembler } from '@deepseek-ai/dsh-llm'
+import { BlockAssembler, markAgentLoopRequest } from '@deepseek-ai/dsh-llm'
 import { AcpTurn, pumpStep } from '../lib/conversation.js'
 import { renderTranscript } from '../lib/history.js'
+import { nativeTraceMessage } from '../lib/native-trace.js'
+import { nativeSessionRecorder } from '../lib/index.js'
+import { planPrompt } from '../lib/acp-session.js'
 
 const call = (turn, fields = {}) => turn.onUpdate({
   sessionUpdate: 'tool_call', toolCallId: 'id-one', name: 'run_command', status: 'pending', ...fields,
@@ -13,13 +16,17 @@ const done = (turn, stopReason = 'end_turn') => turn.events.push({ kind: 'done',
 const host = { recordUsage() {}, cancel() {}, parkSettleMs: 0, maxContinuations: 0 }
 async function step(turn, opts = {}) {
   const assembler = new BlockAssembler()
-  for await (const chunk of pumpStep(turn, { ...host, ...opts })) assembler.push(chunk)
+  const notices = []
+  const recordNativeTrace = record => { notices.push(nativeTraceMessage(record)); return true }
+  for await (const chunk of pumpStep(turn, { ...host, recordNativeTrace, ...opts })) assembler.push(chunk)
   const assistant = assembler.message({ provider: 'antigravity', model: 'test' })
   const text = assistant.content.filter(b => b.type === 'text').map(b => b.text).join('')
-  return { assistant, text, finish: assembler.finish.kind }
+  const trace = notices.map(notice => notice.content[0].text).join('\n')
+  assert.doesNotMatch(text, /rawInput:|rawOutput:|approval:|Antigravity tool history/)
+  return { assistant, text, trace, notices, finish: assembler.finish.kind }
 }
 
-test('native action and approval are replayable assistant text in stream order, never executable DSH calls', async () => {
+test('native action and approval share one replayable notice outside the answer and reasoning', async () => {
   const turn = new AcpTurn('tag', true)
   turn.onUpdate({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'ordinary reasoning' } })
   reply(turn, 'First I will check.')
@@ -32,12 +39,17 @@ test('native action and approval are replayable assistant text in stream order, 
   update(turn, result)
   reply(turn, 'Done.')
   done(turn)
-  const { assistant, finish, text } = await step(turn)
+  const { assistant, finish, text, trace, notices } = await step(turn)
   assert.equal(finish, 'stop')
   assert.equal(assistant.content.some(b => b.type === 'tool-call'), false)
   assert.deepEqual(assistant.content.filter(b => b.type === 'reasoning'), [{ type: 'reasoning', text: 'ordinary reasoning' }])
-  assert.match(text, /First I will check\.[\s\S]*run_command \(id-one\)[\s\S]*\/project[\s\S]*approval: approved[\s\S]*in_progress[\s\S]*completed[\s\S]*Done\./)
-  const replay = renderTranscript([JSON.parse(JSON.stringify(assistant))])
+  assert.equal(text, 'First I will check.Done.')
+  assert.equal(notices.length, 1)
+  assert.deepEqual(notices[0].source, { kind: 'agy-native-tool', form: 'notice', summary: 'run_command · completed' })
+  assert.match(trace, /run_command \(id-one\)[\s\S]*\/project[\s\S]*approval: approved[\s\S]*in_progress[\s\S]*completed/)
+  const replay = renderTranscript(JSON.parse(JSON.stringify([...notices, assistant])))
+  assert.match(replay, /<tool_result source="antigravity">/)
+  assert.doesNotMatch(replay, /<user>/)
   assert.equal(replay.match(/npm test/g)?.length, 1)
   assert.equal(replay.match(/Tests passed/g)?.length, 1)
   assert.doesNotMatch(replay, /ordinary reasoning|<tool_call /)
@@ -55,8 +67,9 @@ test('a post-tool update may arrive first and later ACP details enrich the same 
     ],
   })
   done(turn)
-  const { text, finish } = await step(turn, { verifyEndTurn: () => assert.fail('would retry an executed edit') })
+  const { trace: text, finish, notices } = await step(turn, { verifyEndTurn: () => assert.fail('would retry an executed edit') })
   assert.equal(finish, 'stop')
+  assert.equal(notices.length, 1)
   assert.equal(text.match(/status: completed/g)?.length, 1)
   assert.doesNotMatch(text, /pending/)
   assert.match(text, /"changed":"source.ts"/)
@@ -88,7 +101,7 @@ test('a real native command mentioning an MCP identifier in its title still reco
   turn.noteNativeApproval('id-one', 'run_command', 'approved')
   update(turn, { status: 'completed', rawOutput: 'Found two references' })
   done(turn)
-  const { text } = await step(turn)
+  const { trace: text } = await step(turn)
   assert.match(text, /approval: approved[\s\S]*Found two references/)
 })
 
@@ -97,10 +110,11 @@ test('user cancellation keeps the already streamed action in the DSH interrupted
   call(turn, { rawInput: { CommandLine: 'pwd' } })
   update(turn, { status: 'completed', rawOutput: '/work' })
   const controller = new AbortController()
+  reply(turn, 'Started')
   const assembler = new BlockAssembler()
   for await (const chunk of pumpStep(turn, { ...host, holdZeroThoughtText: true }, controller.signal)) {
     assembler.push(chunk)
-    if (chunk.type === 'text-delta' && chunk.text.includes('/work')) controller.abort()
+    if (chunk.type === 'reasoning-delta' && chunk.text.includes('/work')) controller.abort()
   }
   assert.equal(assembler.finish.kind, 'aborted')
   assert.equal(turn.nativeInterrupted, false)
@@ -115,15 +129,15 @@ test('a zero-answer native denial still gets its routing notice and a visible fa
   update(turn, { status: 'failed', error: 'Rejected by reviewer' })
   done(turn)
   let continuations = 0
-  const { text, finish } = await step(turn, {
+  const { text, trace, finish } = await step(turn, {
     continueAfterPermissionDenial: async () => {
       continuations++
       return { stopReason: 'end_turn' }
     },
   })
   assert.equal(continuations, 1)
-  assert.match(text, /approval: denied/)
-  assert.match(text, /Rejected by reviewer/)
+  assert.match(trace, /approval: denied/)
+  assert.match(trace, /Rejected by reviewer/)
   assert.match(text, /Permission denied by DSH/)
   assert.equal(finish, 'stop')
 })
@@ -133,10 +147,11 @@ test('post-action failures stop visibly and preserve history, ordinary failures 
     const turn = new AcpTurn('tag', true)
     turn.noteNativeApproval('id-one', 'write_file', outcome, '{"rawInput":{"Path":"notes.md"}}')
     turn.events.push({ kind: 'error', error: new Error('connection dropped token=hidden') })
-    const { text, finish } = await step(turn)
+    const { text, trace, finish } = await step(turn)
     assert.equal(finish, 'stop')
     assert.equal(turn.nativeInterrupted, true)
-    assert.match(text, /notes\.md[\s\S]*未自动重试[\s\S]*connection dropped/)
+    assert.match(trace, /notes\.md/)
+    assert.match(text, /未自动重试[\s\S]*connection dropped/)
     assert.doesNotMatch(text, /hidden/)
   }
   for (const manual of [true, false]) {
@@ -162,7 +177,7 @@ test('trace redacts credentials and binary attachments, caps oversized fields an
     update(turn, { rawOutput: 'begin-' + i + ' ' + 'long output '.repeat(1000) + ' last line' })
   }
   done(turn)
-  const { text } = await step(turn)
+  const { trace: text } = await step(turn)
   assert.doesNotMatch(text, /hidden-/)
   assert.match(text, /ordinary text/)
   assert.match(text, /\[redacted\]/)
@@ -181,8 +196,81 @@ test('ACP plan changes reach the next provider without repeating identical snaps
   assert.equal(turn.hasNativeActivity, false)
   reply(turn, 'Ready.')
   done(turn)
-  const { assistant } = await step(turn)
-  const transcript = renderTranscript([assistant])
+  const { assistant, notices } = await step(turn)
+  assert.equal(notices.length, 1)
+  const transcript = renderTranscript([...notices, assistant])
   assert.equal(transcript.match(/Inspect examples/g)?.length, 2)
   assert.match(transcript, /in_progress[\s\S]*completed[\s\S]*Ready\./)
+})
+
+test('only the marked agent request can append to its original session, including when cancelled', async () => {
+  const events = []
+  const session = { append: (...args) => events.push(args) }
+  let agent = { session }
+  const recorder = nativeSessionRecorder({ get: key => key === 'agents' ? { get: id => id === 's' ? agent : undefined } : undefined }, 'agy')
+  const controller = new AbortController()
+  const request = { provider: 'agy', sessionId: 's', signal: controller.signal }
+  const record = { id: 'raw', name: 'read_file', status: 'completed', header: 'record\n', text: 'result' }
+  const save = () => recorder.record('s', request.signal, record)
+  recorder.bind(request)
+  assert.equal(save(), false)
+  recorder.bind(markAgentLoopRequest({ ...request, purpose: 'reviewer' }))
+  assert.equal(save(), false)
+  recorder.bind(markAgentLoopRequest({ ...request, provider: 'other' }))
+  assert.equal(save(), false)
+  recorder.bind(markAgentLoopRequest(request))
+  assert.equal(recorder.record('other', request.signal, record), false)
+  assert.equal(recorder.record('s', undefined, record), false)
+  controller.abort()
+  assert.equal(save(), true)
+  agent = { session: { ...session } }
+  assert.equal(save(), false)
+  assert.equal(events.length, 1)
+  const [[type, notice, options]] = events
+  assert.equal(type, 'user/message')
+  assert.deepEqual(options, { surfaceOp: 'append' })
+  assert.equal(notice.content[0].text, 'record\nresult')
+  const followup = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'continue' }] }
+  const plan = planPrompt({}, '', [notice, followup], 'agy')
+  assert.deepEqual(plan.history, [notice], 'an interrupted trace is history even without a following assistant message')
+  assert.deepEqual(plan.input, [followup])
+})
+
+test('interleaved native calls are separate notices before a real DSH call can be dispatched', async () => {
+  const turn = new AcpTurn('tag', true)
+  call(turn, { rawInput: { CommandLine: 'echo one' } })
+  call(turn, { toolCallId: 'two', rawInput: { CommandLine: 'echo two' } })
+  update(turn, { toolCallId: 'two', status: 'completed', rawOutput: 'second result' })
+  update(turn, { status: 'completed', rawOutput: 'first result' })
+  const parked = turn.park('search', { query: 'docs' })
+  const notices = []
+  for await (const chunk of pumpStep(turn, { ...host, recordNativeTrace(record) {
+    notices.push(nativeTraceMessage(record).content[0].text)
+    return true
+  } })) {
+    assert.equal(notices.length, 2)
+    if (chunk.type === 'block-end') assert.equal(chunk.block.id, parked.id)
+  }
+  assert.match(notices[0], /echo one[\s\S]*first result/)
+  assert.doesNotMatch(notices[0], /second result/)
+  assert.match(notices[1], /echo two[\s\S]*second result/)
+  turn.abandon('test complete')
+})
+
+test('aborting before an assistant answer retains the native result in the session', async () => {
+  const turn = new AcpTurn('tag', true)
+  call(turn)
+  update(turn, { status: 'completed', rawOutput: 'saved result' })
+  const controller = new AbortController()
+  const notices = []
+  const chunks = Array.fromAsync(pumpStep(turn, { ...host, recordNativeTrace(record) {
+    notices.push(nativeTraceMessage(record))
+    return true
+  } }, controller.signal))
+  controller.abort()
+  const completed = await chunks
+  assert.equal(completed.at(-1).reason.kind, 'aborted')
+  assert.equal(notices.length, 1)
+  assert.match(notices[0].content[0].text, /saved result/)
+  assert.equal(completed.some(chunk => chunk.type === 'text-delta'), false)
 })

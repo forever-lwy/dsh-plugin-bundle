@@ -17,6 +17,7 @@ import type { AcpConfigOption, AcpPermissionOutcome, AcpPermissionRequest, AcpPr
 import { nearestEffort } from './catalog.ts'
 import { EFFORTS, type Effort, type EngineMode } from './config.ts'
 import type { AcpTurn } from './conversation.ts'
+import { isNativeTrace } from './native-trace.ts'
 import { bridgeSystemPrompt, MCP_SERVER_NAME, nativeBridgeSystemPrompt, type AcpPromptBlock } from './history.ts'
 import { labeled } from './labels.ts'
 import type { BridgeTool } from './mcp-bridge.ts'
@@ -153,7 +154,7 @@ export function isOwnMessage(message: RequestMessage, provider: string, issuedId
       && (message.source.provider === provider || LEGACY_PROVIDER_IDS.has(message.source.provider))
   }
   if (message.role === 'tool') return issuedIds.has(message.toolCallId)
-  return false
+  return isNativeTrace(message)
 }
 
 /**
@@ -213,7 +214,9 @@ export function planPrompt(
   }
   let cut = messages.length
   while (cut > 0) {
-    const role = messages[cut - 1]?.role
+    const last = messages[cut - 1]!
+    if (isNativeTrace(last)) break
+    const role = last.role
     if (role !== 'user' && role !== 'developer' && role !== 'system') break
     cut--
   }

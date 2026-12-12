@@ -15,7 +15,7 @@ flowchart LR
     DSH[DSH agent loop] -->|stream| A[AntigravityAdapter]
     A -->|ACP v1 stdio| F["agy acp --process-per-session"]
     F -->|每个会话独立 worker| W[模型会话]
-    W -->|原生工具申请单次审批| P[DSH 审批与自动审批插件]
+    W -->|原生工具申请单次审批| P[DSH 工作区策略与自动审批插件]
     P -->|允许或拒绝| W
     W -->|原生操作的过程与结果| DSH
     W -->|HTTP MCP tools/call| B[127.0.0.1 MCP 桥]
@@ -65,15 +65,27 @@ flowchart LR
 
 Native 使用[自定义 agent 工具列表](https://antigravity.google/docs/subagents/)。插件在账号的隔离目录内安装 [PreToolUse 钩子](https://antigravity.google/docs/hooks/#pretooluse)，对每个启用的原生工具返回 `force_ask`，要求 agy 发出单次审批请求。文件、命令和 URL 操作还会配置 [Ask 规则](https://antigravity.google/docs/permissions/)。这些配置不改变用户日常 CLI 的全局规则或项目文件。
 
-收到 ACP 请求时，插件核对当前会话、调用 ID、工具名和参数，交给 DSH 的 `approval.request`。只有 DSH 明确批准本次调用才返回 `allow_once`。没有审批服务、身份或参数冲突、会话过期及未获批准时拒绝。设置为「模型审批」即可使用 `@forever-lwy/dsh-auto-review`，自动审批模型也能使用 Antigravity。独立审查会话不向模型开放工具。
+安装 `@forever-lwy/dsh-auto-review` 后，在当前会话选择「工作区内修改」和「模型审批」，或输入 `/access workspace model`。单独更改工作区权限会保留之前的审批方式。用 `/access` 可查看两项设置。要在模型拒绝、出错或超时时转人工，请把自动审批插件对应的处理方式设为「询问用户」。
 
-原生操作由 agy 执行。DSH 的工具沙箱只约束由 DSH 执行的操作。需要 DSH 强制限制文件或命令范围时，请在「排除原生工具」中勾选对应项，或切换到 Bridge。例如排除 `run_command` 后，模型通过 `mcp_dsh_bash` 调用 DSH 的 `bash`，使用 DSH 的工作区策略、提权流程和工具卡片。DSH 工具的逐次审查仍遵循自动审批插件的「逐次把关」和免审工具设置。
+从 0.9.0 起，插件每次按 DSH 当前会话的实际工作区判断路径。相对路径从 agy 会话的工作目录解析。在「工作区内修改」下，规则如下。
+
+| 原生操作 | 处理方式 |
+|---|---|
+| 工作区内目标明确的文件读写、编辑、列目录、按名称或内容查找 | 直接允许本次操作 |
+| 工作区外读取可确认风险较低的普通源码或文档 | 直接允许单文件读取 |
+| 工作区外写入、敏感读取、列目录、批量查找、所有命令和其他工具 | 交给 DSH 审批。选择「模型审批」时由自动审批插件先审查 |
+| 目标不明、链接、特殊文件或不认识的参数 | 交给 DSH 审批 |
+
+区外文件通过路径、文件类型和权限判断，不预读内容。隐藏目录、系统私有路径、凭据和配置等敏感名称不免审。其他工作区模式继续使用 DSH 审批。「从不审批」的拒绝策略仍生效。插件核对会话、调用 ID、工具名和参数，只授权一次。缺少审批服务、身份或参数冲突、会话过期时拒绝操作。独立审批模型可使用 Antigravity，审查时不开放工具。
+
+原生操作由 agy 执行。路径判断只反映审批时的文件状态，无法防止之后的路径替换。DSH 的工具沙箱只约束由 DSH 执行的操作。需要 DSH 强制限制文件或命令范围时，请在「排除原生工具」中勾选对应项，或切换到 Bridge。例如排除 `run_command` 后，模型通过 `mcp_dsh_bash` 调用 DSH 的 `bash`，使用 DSH 的工作区策略、提权流程和工具卡片。DSH 工具的逐次审查仍遵循自动审批插件的「逐次把关」和免审工具设置。
 
 建议使用本机核验的 agy 1.5.30 或兼容版本。按本机 `agy changelog`，1.5.27 修复了无静态权限资源的工具忽略 `force_ask` 的问题。普通用户钩子自身执行失败或超时时，agy 可能继续执行。DSH 只能裁决实际收到的请求。有关 ACP 加载规则见 [ACP hooks](https://antigravity.google/docs/ide/extensions/acp/#hooks)。
 
 ### 模型交接
 
-- 对原生操作，插件将 ACP 计划更新、工具名、调用 ID、参数、审批结论、状态、输出、文件差异和错误写入助手正文中的 `[agy]` 记录。它们随 DSH 会话历史传递给其他提供商。已执行的操作不会再作为新工具请求提交给 DSH。
+- 从 0.9.0 起，在「过程 → 已注入上下文」展开 `agy-native-tool` 可查看原生工具的调用 ID、参数、审批结论、状态、输出、文件差异和错误。同一调用的多条更新会合并。ACP 计划也保存在过程里。旧消息中的 `[agy]` 正文保持原样。
+- 过程记录使用 DSH 的可折叠上下文通知，切换模型后仍随会话历史传递。DSH 按上下文消息统计，避免将已执行的操作再次调度。脱离 DSH 会话直接调用适配器时，记录回退到独立的思考块。
 - 通过 `PostToolUse` 补充 agy 提供的执行结果，只接受当前进程、会话和已获批调用匹配的数据。相同的 ACP 和钩子结果会去重。结果仅在本机回环接口上传输，回传通道没有审批或执行权限。
 - 插件会遮盖常见凭据、跳过二进制内容，对长记录保留首尾并标明截断。单字段最多约 6,000 字符，每轮原生过程记录最多约 48,000 字符。实际可见内容还取决于 agy 上报、DSH 压缩和接手模型的上下文。旧版只保存在 agy 内部的记录无法补录。
 - 原生操作已获批或执行后，遇到上游中断会保留收到的记录并提示中断，避免自动重答重复执行操作。用户主动停止时，能否保留已流出的片段取决于 DSH 的中断处理。接手模型可读取历史，不能直接接管正在运行的 agy 进程。
@@ -200,6 +212,6 @@ npm test
 
 测试使用 `tests/fake-agy.mjs` 模拟 `agy acp` 与 MCP 客户端，覆盖流式思考与正文、精确用量、工具挂起与回填、并行工具、会话复用与重建、子代理并发、长时工具续等、追加输入、取消、长输出续写、辅助会话与图片输入。
 
-`tests/native-engine.test.mjs`、`tests/native-approval.test.mjs` 与 `tests/native-trace.test.mjs` 覆盖默认工具、逐次审批、结果回传、审查模型隔离、历史重放和模型交接。
+`tests/native-engine.test.mjs`、`tests/native-approval.test.mjs`、`tests/native-policy.test.mjs` 与 `tests/native-trace.test.mjs` 覆盖默认工具、工作区路径判断、逐次审批、结果回传、审查模型隔离、历史重放和模型交接。
 
 多账号另有独立覆盖：`tests/accounts.test.mjs` 校验账号沙箱布局、环境隔离、空密码钥匙串创建与调度器（会话粘性、按族冷却、LRU 轮转）；`tests/multi-account.test.mjs` 端到端验证「某账号配额耗尽后同一步换号续跑」「冷却按模型族隔离」「池内全部耗尽时明确报错」「额度药丸读取服务该模型的账号」「Pro 账号对 Argon 显示未开通」；`tests/quota-focus.test.mjs` 逐条覆盖模型族与账号权限窗口的解析（Pro/Ultra、独立 Argon 桶、共享池、缺权限、旧版无权限信息）；`tests/failover-classification.test.mjs` 覆盖瞬时限流短冷却后换号、唯一账号限流时交还原始错误与 retry-after、降级线路失败时账号保持可用、不换号；`tests/pool-exhausted.test.mjs` 覆盖全部不可用时的逐账号原因与 retry-after；`tests/verification.test.mjs` 覆盖 Google `403 VALIDATION_REQUIRED` 验证链接校验、不回退 `agy /usage`、`AUTH` 错误归类、多账号换号与单账号验证后自动恢复；`tests/quota-rotation.test.mjs` 覆盖双窗口（每周 + 5 小时）额度识别、低余量主动切号与全低回退、流式 `Individual quota reached` 零泄漏拦截与重置时间解析、思考流吐出后快速可重试切号及 `quotaForModel` 跟随切号；`tests/degrade-fingerprint.test.mjs` 用真实会话回放校验 2048 分块缓存单独出现时不判降级，并校验 Carbon 与 Argon 走同一指纹；`tests/degrade-policy.test.mjs` 覆盖三档 `degradeAction`、Carbon 拦截与设置页即时切换；`tests/bridge-output-bound.test.mjs` 覆盖 `read` 分页与其他工具头尾截取后结果始终不超过 9,600 字节；`tests/native-engine.test.mjs` 覆盖 `engineMode: 'native'` 的参数切换、工作区 `cwd` 绑定、非重叠 MCP 工具过滤、多轮增量续写、`read-only` / `workspace-write` / `danger-full-access` 权限与软链边界校验、内置工具思考流摘要及 `useAiCredits` 同步；`tests/config-boot.test.mjs` 覆盖启动写回（首次写入、已是最新配置时跳过、写入失败只告警）、账号列表改动即时生效，以及账号列表为空时启动、报 `AUTH` 与重新加入账号后恢复服务。
