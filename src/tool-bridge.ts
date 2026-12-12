@@ -9,54 +9,13 @@
  * @module dsh-llm-antigravity-acp/tool-bridge
  */
 
-import { lstatSync, readlinkSync, realpathSync } from 'node:fs'
-import { basename, dirname, isAbsolute, relative, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import type { RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
-import type { AcpPermissionOutcome, AcpPermissionRequest, AcpSessionUpdate, AcpToolCallMeta, AcpToolLocation } from './acp-process.ts'
+import type { AcpPermissionOutcome, AcpPermissionRequest, AcpSessionUpdate, AcpToolCallMeta } from './acp-process.ts'
 import type { EngineMode } from './config.ts'
 import { AWAIT_TOOL_NAME, CALL_TOOL_NAME, type McpPermissionDenial, type NativePermissionDenial } from './conversation.ts'
-import { AGENT_TOOL_PREFIX, cloakProse, MCP_SERVER_NAME, type NativeSandboxMode } from './history.ts'
+import { AGENT_TOOL_PREFIX, cloakProse, MCP_SERVER_NAME } from './history.ts'
 import type { BridgeContent, BridgeTool } from './mcp-bridge.ts'
 import { digest } from './util.ts'
-
-/**
- * DSH built-in filesystem, shell, job, and MCP-resource tools that duplicate
- * Antigravity's own native workspace tools and are filtered out in `native` mode.
- */
-export const NATIVE_OVERLAPPING_DSH_TOOLS: ReadonlySet<string> = new Set([
-  'read',
-  'write',
-  'edit',
-  'bash',
-  'glob',
-  'grep',
-  'working_directory',
-  'job_list',
-  'job_output',
-  'job_kill',
-  'list_mcp_resources',
-  'list_mcp_resource_templates',
-  'read_mcp_resource',
-])
-
-/**
- * Filter request tools according to the active engine mode. `bridge` mode keeps
- * every declared DSH tool; `native` mode drops only {@link NATIVE_OVERLAPPING_DSH_TOOLS}
- * so subagent, team, workflow, skill, UI, goal, schedule, web, and custom DSH
- * plugin tools remain available over the MCP bridge.
- * @param tools - declared request tools.
- * @param engineMode - active ACP engine mode.
- * @returns tools exposed to the session on the MCP bridge.
- */
-export function filterToolsForEngineMode(
-  tools: readonly ToolSchema[] | undefined,
-  engineMode: EngineMode,
-): ToolSchema[] {
-  if (tools === undefined || tools.length === 0) return []
-  if (engineMode === 'bridge') return [...tools]
-  return tools.filter(tool => !NATIVE_OVERLAPPING_DSH_TOOLS.has(tool.name))
-}
 
 /** Structured MCP and built-in tool metadata the agent reported for one tool call. */
 export interface ReportedToolCall {
@@ -64,9 +23,6 @@ export interface ReportedToolCall {
   serverName?: string
   toolName?: string
   name?: string
-  title?: string
-  locations?: { path?: string }[]
-  rawInput?: unknown
   /** Set when later updates contradicted an already established field. */
   conflict?: boolean
 }
@@ -78,9 +34,6 @@ export interface PermissionGateState {
   tenantKey: string | undefined
   turnLive: boolean
   engineMode?: EngineMode | undefined
-  sandboxMode?: NativeSandboxMode | undefined
-  sessionCwd?: string | undefined
-  writableRoots?: readonly string[] | undefined
   reportedToolCalls: ReadonlyMap<string, ReportedToolCall>
   advertisedToolNames: ReadonlySet<string>
 }
@@ -140,7 +93,6 @@ export function recordReportedToolCall(
   if (update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update') return
   if (typeof update.toolCallId !== 'string' || update.toolCallId.length === 0) return
   const { serverName, toolName, name, conflict: selfConflict } = extractMcpIdentity(update)
-  const title = nonEmpty(update.title)
   const kind = typeof update.kind === 'string' ? update.kind : undefined
   const existing = conv.reportedToolCalls.get(update.toolCallId)
   const merged: ReportedToolCall = existing === undefined ? {} : { ...existing }
@@ -161,209 +113,10 @@ export function recordReportedToolCall(
     if (merged.name !== undefined && merged.name !== name) conflict = true
     else merged.name = name
   }
-  if (title !== undefined && merged.title === undefined) merged.title = title
-  if (Array.isArray(update.locations) && update.locations.length > 0) {
-    const incoming = update.locations
-      .filter((loc): loc is AcpToolLocation => loc !== null && typeof loc === 'object')
-      .map(loc => (typeof loc.path === 'string' ? { path: loc.path } : {}))
-    merged.locations = merged.locations === undefined ? incoming : [...merged.locations, ...incoming]
-  }
-  if (update.rawInput !== undefined && !isEmptyInput(update.rawInput)) {
-    merged.rawInput = update.rawInput
-  }
   if (conflict) merged.conflict = true
   conv.reportedToolCalls.set(update.toolCallId, merged)
   if (conflict) return 'conflict'
   return existing === undefined ? 'created' : 'merged'
-}
-
-const READ_ONLY_BUILTIN_TOOLS = new Set([
-  'read_file',
-  'view_file',
-  'view_file_outline',
-  'view_code_item',
-  'grep_search',
-  'find_by_name',
-  'list_dir',
-  'search_web',
-  'list_resources',
-  'read_resource',
-])
-
-const EDIT_BUILTIN_TOOLS = new Set([
-  'write_file',
-  'edit_file',
-  'write_to_file',
-  'replace_file_content',
-  'multi_replace_file_content',
-])
-
-const EXECUTE_BUILTIN_TOOLS = new Set([
-  'run_command',
-  'manage_task',
-  'send_command_input',
-])
-
-function normalizeFsPath(rawPath: string, baseCwd: string | undefined, hops = 0): string | undefined {
-  if (hops > 16) return undefined
-  const trimmed = rawPath.trim()
-  if (trimmed.length === 0 || trimmed.includes('\0')) return undefined
-  let candidate = trimmed
-  if (candidate.startsWith('file://')) {
-    try {
-      candidate = fileURLToPath(candidate)
-    } catch {
-      return undefined
-    }
-  }
-  let resolved: string
-  if (isAbsolute(candidate)) {
-    resolved = resolve(candidate)
-  } else {
-    if (baseCwd === undefined || baseCwd.trim().length === 0) return undefined
-    resolved = resolve(baseCwd, candidate)
-  }
-  const suffix: string[] = []
-  let cursor = resolved
-  for (;;) {
-    try {
-      const real = realpathSync(cursor)
-      return suffix.length === 0 ? real : resolve(real, ...suffix)
-    } catch {
-      try {
-        if (lstatSync(cursor).isSymbolicLink()) {
-          const linkTarget = readlinkSync(cursor)
-          const resolvedLink = isAbsolute(linkTarget) ? resolve(linkTarget) : resolve(dirname(cursor), linkTarget)
-          const combined = suffix.length === 0 ? resolvedLink : resolve(resolvedLink, ...suffix)
-          return normalizeFsPath(combined, baseCwd, hops + 1)
-        }
-      } catch {
-        // Path entry does not exist; continue walking up to nearest existing ancestor.
-      }
-      const parent = dirname(cursor)
-      if (parent === cursor) {
-        return suffix.length === 0 ? cursor : resolve(cursor, ...suffix)
-      }
-      suffix.unshift(basename(cursor))
-      cursor = parent
-    }
-  }
-}
-
-function isPathWithinRoot(target: string, root: string): boolean {
-  const rel = relative(root, target)
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
-}
-
-function collectBuiltinTargetPaths(
-  reported: ReportedToolCall | undefined,
-  toolCall: AcpPermissionRequest['toolCall'],
-): string[] {
-  const paths: string[] = []
-  const push = (candidate: unknown): void => {
-    if (typeof candidate === 'string' && candidate.trim().length > 0 && !paths.includes(candidate)) {
-      paths.push(candidate)
-    }
-  }
-  for (const list of [reported?.locations, toolCall?.locations]) {
-    if (!Array.isArray(list)) continue
-    for (const loc of list) {
-      if (loc !== null && typeof loc === 'object') push((loc as { path?: unknown }).path)
-    }
-  }
-  for (const raw of [reported?.rawInput, toolCall?.rawInput]) {
-    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) continue
-    const rec = raw as Record<string, unknown>
-    for (const key of ['Path', 'path', 'TargetFile', 'targetFile', 'file_path', 'filePath']) {
-      push(rec[key])
-    }
-  }
-  return paths
-}
-
-function answerNativeBuiltinPermission(
-  state: PermissionGateState,
-  request: AcpPermissionRequest,
-  reported: ReportedToolCall | undefined,
-  pick: (kind: string) => AcpPermissionOutcome | undefined,
-  reject: (reason: string) => AcpPermissionOutcome,
-  onDenied?: (denial: NativePermissionDenial) => void,
-): AcpPermissionOutcome {
-  const toolCallId = request.toolCall?.toolCallId ?? 'unknown'
-  const rawTargets = collectBuiltinTargetPaths(reported, request.toolCall)
-  const sandboxMode: NativeSandboxMode = state.sandboxMode ?? 'workspace-write'
-  const claimedName = nonEmpty(request.toolCall?.name) ?? nonEmpty(request.toolCall?._meta?.name)
-  const claimedKind = nonEmpty(request.toolCall?.kind)
-  const name = claimedName ?? reported?.name ?? reported?.toolName
-  const kind = claimedKind ?? reported?.kind
-  const baseLabel = name ?? nonEmpty(request.toolCall?.title) ?? reported?.title ?? kind ?? 'built-in tool'
-  const toolLabel = rawTargets[0] !== undefined && !baseLabel.includes(rawTargets[0])
-    ? `${baseLabel} (${rawTargets[0]})`
-    : baseLabel
-  const rejectBuiltin = (reason: string): AcpPermissionOutcome => {
-    onDenied?.({ tool: toolLabel, reason, sandboxMode })
-    return reject(reason)
-  }
-
-  if (reported?.conflict === true) {
-    return rejectBuiltin(`reported identity of tool call ${toolCallId} conflicts across agent updates`)
-  }
-  if (claimedName !== undefined && reported?.name !== undefined && claimedName !== reported.name) {
-    return rejectBuiltin('tool name conflict')
-  }
-  if (claimedKind !== undefined && reported?.kind !== undefined && claimedKind !== reported.kind) {
-    return rejectBuiltin('tool kind conflict')
-  }
-
-  if (sandboxMode === 'danger-full-access') {
-    return pick('allow_once') ?? { outcome: 'cancelled' }
-  }
-  if (sandboxMode === 'read-only') {
-    if (
-      EDIT_BUILTIN_TOOLS.has(name ?? '')
-      || EXECUTE_BUILTIN_TOOLS.has(name ?? '')
-      || kind === 'edit'
-      || kind === 'delete'
-      || kind === 'move'
-      || kind === 'execute'
-    ) {
-      return rejectBuiltin('mutating or execution tool denied in read-only mode')
-    }
-    if (kind === 'read' || kind === 'search' || READ_ONLY_BUILTIN_TOOLS.has(name ?? '')) {
-      return pick('allow_once') ?? { outcome: 'cancelled' }
-    }
-    return rejectBuiltin('tool not allowed in read-only mode')
-  }
-
-  // sandboxMode === 'workspace-write'
-  const isEdit = EDIT_BUILTIN_TOOLS.has(name ?? '') || kind === 'edit' || kind === 'delete' || kind === 'move'
-  if (isEdit) {
-    if (rawTargets.length === 0) return rejectBuiltin('target path outside workspace-write roots')
-    const normalizedRoots = (state.writableRoots ?? [])
-      .map(root => normalizeFsPath(root, state.sessionCwd))
-      .filter((root): root is string => root !== undefined)
-    if (normalizedRoots.length === 0) return rejectBuiltin('target path outside workspace-write roots')
-    for (const rawTarget of rawTargets) {
-      const normalizedTarget = normalizeFsPath(rawTarget, state.sessionCwd)
-      if (normalizedTarget === undefined || !normalizedRoots.some(root => isPathWithinRoot(normalizedTarget, root))) {
-        return rejectBuiltin('target path outside workspace-write roots')
-      }
-    }
-    return pick('allow_once') ?? { outcome: 'cancelled' }
-  }
-
-  if (
-    kind === 'read'
-    || kind === 'search'
-    || kind === 'execute'
-    || kind === 'think'
-    || kind === 'fetch'
-    || READ_ONLY_BUILTIN_TOOLS.has(name ?? '')
-    || EXECUTE_BUILTIN_TOOLS.has(name ?? '')
-  ) {
-    return pick('allow_once') ?? { outcome: 'cancelled' }
-  }
-  return rejectBuiltin('unrecognized built-in tool in workspace-write mode')
 }
 
 function isEmptyInput(rawInput: unknown): boolean {
@@ -415,32 +168,33 @@ export function answerPermission(
   if (typeof toolCallId !== 'string' || toolCallId.length === 0) return rejectMcp('missing toolCallId')
   const reported = state.reportedToolCalls.get(toolCallId)
   const claimed = extractMcpIdentity(request.toolCall)
-  const engineMode = state.engineMode ?? 'bridge'
-  if (engineMode === 'native') {
-    const isProbe = reported === undefined
-      && claimed.serverName === undefined
-      && claimed.toolName === undefined
-      && claimed.name === undefined
-      && request.toolCall?.kind === 'other'
-      && isEmptyInput(request.toolCall.rawInput)
-    const isMcp = reported?.serverName !== undefined
-      || claimed.serverName !== undefined
-      || nonEmpty(request.toolCall?.mcpToolName) !== undefined
-      || (request.toolCall?.name ?? reported?.name ?? '').startsWith('mcp_')
-      || (request.toolCall?.title ?? reported?.title ?? '').startsWith('mcp_')
-    if (!isProbe && !isMcp) {
-      return answerNativeBuiltinPermission(state, request, reported, pick, reject, port.onNativeBuiltinRejected)
+  // ACP approval only opens the transport to our MCP server. Never grant
+  // native file/command execution here, even for a full-access DSH session.
+  // The DSH tool loop checks the actual arguments, policy and approvals.
+  // agy may probe the MCP connection before reporting any tool. Only the
+  // empty loading probe is eligible, and only after a tenant handshake.
+  const loadingProbe = reported === undefined && claimed.serverName === undefined
+    && claimed.toolName === undefined && claimed.name === undefined
+    && request.toolCall?.kind === 'other' && !request.toolCall.locations?.length
+    && isEmptyInput(request.toolCall.rawInput)
+  if (loadingProbe) {
+    if (!port.hasHandshake(tenantKey)) return rejectMcp('identity-less probe without a completed MCP handshake')
+    return pick('allow_once') ?? { outcome: 'cancelled' }
+  }
+  if (state.engineMode === 'native') {
+    const name = claimed.name ?? reported?.name
+    if (reported?.serverName === undefined && claimed.serverName === undefined) {
+      const reason = 'Use the available DSH tools for this operation.'
+      port.onNativeBuiltinRejected?.({ tool: name ?? reported?.kind ?? 'unknown', reason })
+      return reject(reason)
+    }
+    if ([reported?.name, claimed.name].some(n => n !== undefined && !n.startsWith(AGENT_TOOL_PREFIX))) {
+      return rejectMcp('unexpected native tool name')
     }
   }
   if (reported === undefined) {
     if (claimed.conflict === true || claimed.serverName !== undefined || claimed.toolName !== undefined) {
       return rejectMcp(`tool call ${toolCallId} was never reported by the agent`)
-    }
-    if (claimed.name === undefined && request.toolCall?.kind === 'other' && isEmptyInput(request.toolCall.rawInput)) {
-      if (!port.hasHandshake(tenantKey)) {
-        return rejectMcp('identity-less probe without a completed MCP handshake')
-      }
-      return pick('allow_once') ?? { outcome: 'cancelled' }
     }
     return rejectMcp('missing structured tool metadata')
   }

@@ -22,6 +22,7 @@ export interface PersistedSessionEntry {
   acpSessionId: string
   accountId: string
   engineMode?: EngineMode
+  nativeAgent?: string
   promptCloak?: boolean
   sessionCwd?: string
   systemHash: string
@@ -90,6 +91,7 @@ export class SessionStore {
           acpSessionId: rec['acpSessionId'],
           accountId: rec['accountId'],
           ...(engineMode !== undefined ? { engineMode } : {}),
+          ...(typeof rec['nativeAgent'] === 'string' ? { nativeAgent: rec['nativeAgent'] } : {}),
           ...(promptCloak !== undefined ? { promptCloak } : {}),
           ...(sessionCwd !== undefined ? { sessionCwd } : {}),
           systemHash: rec['systemHash'],

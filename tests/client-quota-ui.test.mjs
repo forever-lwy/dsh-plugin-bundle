@@ -10,6 +10,7 @@ const here = dirname(fileURLToPath(import.meta.url))
 const root = join(here, '..')
 const srcClientPath = join(root, 'src', 'client.js')
 const libClientPath = join(root, 'lib', 'client.js')
+const packageName = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).name
 
 const FIXED_NOW = Date.parse('2026-11-04T12:00:00.000Z')
 const isoAfterHours = (hours) => new Date(FIXED_NOW + hours * 3_600_000).toISOString()
@@ -234,10 +235,11 @@ function assertEngineModeTooltip(row, patterns) {
   assertRichTooltip(row, {
     maxWidth: 560,
     boxCount: 2,
-    expectedCmds: ['agy acp', 'agy acp --agent dsh-bridge'],
+    expectedCmds: ['agy acp --agent dsh-native', 'agy acp --agent dsh-bridge'],
     requireKv: false,
     patterns,
   })
+  for (const pattern of patterns) assert.match(row.props['aria-description'], pattern)
 }
 
 function assertOptionTooltip(row, patterns) {
@@ -316,7 +318,7 @@ function loadClientPlugin({ language = 'zh-CN', remoteService, sessions, uiWorks
   const code = readFileSync(libClientPath, 'utf8')
   vm.runInNewContext(code, sandbox, { filename: libClientPath })
   assert.ok(loadedSpec, 'window.__ModuleLoader__.load should receive module spec')
-  assert.equal(loadedSpec.id, 'dsh-llm-antigravity-acp')
+  assert.equal(loadedSpec.id, packageName)
 
   const plugin = loadedSpec.factory((pkg) => {
     if (pkg === 'react') return React
@@ -392,8 +394,12 @@ function loadClientPlugin({ language = 'zh-CN', remoteService, sessions, uiWorks
     },
   }
 
+  let remoteInfo
   const ctx = {
-    remote: { $mount: () => () => undefined, session: { selectModel: async () => undefined } },
+    remote: {
+      $mount(info) { remoteInfo = info; return () => undefined },
+      session: { selectModel: async () => undefined },
+    },
     slots,
     modelDirectories: { directoryFor: () => ({ store }) },
     sessions: sessions || {
@@ -417,6 +423,8 @@ function loadClientPlugin({ language = 'zh-CN', remoteService, sessions, uiWorks
   }
 
   plugin.apply(ctx)
+  assert.equal(remoteInfo.package, packageName)
+  assert.ok(remoteInfo.descriptors.every(d => d.id.startsWith(`${packageName}#antigravityAcp/`)))
   return { registered, mount, document, store, intervals }
 }
 
@@ -425,12 +433,12 @@ test('lib/client.js stays in sync with src/client.js and stays isolated in a mul
   const composed = existsSync(modelSelectionPath)
     ? `${readFileSync(modelSelectionPath, 'utf8')}\n${readFileSync(srcClientPath, 'utf8')}`
     : readFileSync(srcClientPath, 'utf8')
-  const expected = `;(() => {\n${composed}\n})();\n`
+  const expected = `;(() => {\n${composed.replace('__DSH_PACKAGE_NAME__', JSON.stringify(packageName))}\n})();\n`
   const bundle = readFileSync(libClientPath, 'utf8')
   assert.equal(bundle, expected)
   const loaded = []
   vm.runInNewContext(`${bundle}\n${bundle}`, { window: { __ModuleLoader__: { load(spec) { loaded.push(spec.id) } } } })
-  assert.deepEqual(loaded, ['dsh-llm-antigravity-acp', 'dsh-llm-antigravity-acp'])
+  assert.deepEqual(loaded, [packageName, packageName])
 })
 
 test('QuotaPill (zh-CN) prioritizes weekly bucket over preceding 5h bucket in collapsed pill and tooltip', async () => {
@@ -885,7 +893,7 @@ test('SettingsCard renders live settings as value rows that apply the chosen opt
 
   const rows = findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)
   assert.deepEqual(rows.map(textOf), [
-    '工具执行方Antigravity',
+    '智能体模式Antigravity (native)',
     '上下文窗口自动 (1M)',
     '超长续写3 段',
     '降智处理128K截断重答',
@@ -897,10 +905,12 @@ test('SettingsCard renders live settings as value rows that apply the chosen opt
   assert.equal(rows.every((row) => row.props.disabled === false), true)
   const hint = (row) => findOne(row, (node) => node.props && node.props.className === 'dsh-agy-hint')
   assertEngineModeTooltip(rows[0], [
-    /Antigravity 执行/,
-    /DSH 执行/,
-    /excludeDefaultComponents: true/,
-    /read_file \/ edit_file \/ write_file \/ run_command/,
+    /关闭 agy 内置工具/,
+    /DSH 按工作区权限和审批规则执行文件操作与命令/,
+    /支持自动审批插件/,
+    /工具调用和结果写入会话记录/,
+    /保留 Antigravity 的身份和默认系统提示词/,
+    /使用 DSH 系统提示词/,
     /切换后从下一条消息起生效/,
   ])
   assert.ok(hint(rows[2]), 'the label carries the hint glyph')
@@ -1085,14 +1095,14 @@ test('SettingsCard keeps its choice rows mutually exclusive', async () => {
   assert.equal(expandedRows().length, 7)
   assertOptionTooltip(expandedRows()[1], [/隐藏提示词里的 DSH 文本特征/, /改写特征句并打散英文长词/, /提示词原样发送，最省 Token/, /切换后从下一条消息起生效/])
 
-  // Open "工具执行方" -> its 2 tool runners are shown with Antigravity first.
+  // Open "智能体模式" with Antigravity first.
   expandedRows()[0].props.onClick()
   await flush()
   assert.equal(choices().length, 2)
   assert.equal(expandedRows()[0].props['aria-expanded'], true)
-  assert.deepEqual(choices().map(textOf), ['Antigravity', 'DSH'])
+  assert.deepEqual(choices().map(textOf), ['Antigravity (native)', 'DSH (bridge)'])
 
-  // Click "提示词混淆" -> the tool runner panel folds away, only the 2 cloak choices show.
+  // Click "提示词混淆" -> the agent mode panel folds away, only the 2 cloak choices show.
   expandedRows()[1].props.onClick()
   await flush()
   assert.equal(expandedRows()[0].props['aria-expanded'], false)
@@ -1155,12 +1165,14 @@ test('SettingsCard switches the degraded-route level, engine mode, prompt cloaki
   assert.equal(choiceRows().some((node) => textOf(node).startsWith('Default effort')), false)
   assert.equal(choiceRows().some((node) => textOf(node).startsWith('Prompt cloaking')), false)
   assert.equal(textOf(degradeRow()), 'Degraded routeRe-answer on 128K truncation')
-  assert.equal(textOf(engineRow()), 'Tools run byAntigravity')
+  assert.equal(textOf(engineRow()), 'Agent modeAntigravity (native)')
   assertEngineModeTooltip(engineRow(), [
-    /Run by Antigravity/,
-    /Run by DSH/,
-    /excludeDefaultComponents: true/,
-    /read_file \/ edit_file \/ write_file \/ run_command/,
+    /disable agy’s built-in tools/,
+    /DSH applies workspace permissions and approval rules/,
+    /automatic review/,
+    /DSH records tool calls and results/,
+    /Keeps Antigravity’s identity and default system prompt/,
+    /Uses the DSH system prompt/,
     /Takes effect from the next message/,
   ])
   assertOptionTooltip(choiceRows()[2], [/auto-continues when cut off/, /Stops immediately at the output limit/, /up to 3 or 8 times/])
@@ -1204,12 +1216,12 @@ test('SettingsCard switches the degraded-route level, engine mode, prompt cloaki
   engineRow().props.onClick()
   await flush()
   const engineChoices = findAll(view.tree, (node) => node.tag === 'button' && node.props['aria-checked'] !== undefined)
-  assert.deepEqual(engineChoices.map(textOf), ['Antigravity', 'DSH'])
+  assert.deepEqual(engineChoices.map(textOf), ['Antigravity (native)', 'DSH (bridge)'])
   assert.equal(engineChoices[0].props['aria-checked'], true)
   engineChoices[1].props.onClick()
   await flush()
   assert.deepEqual(JSON.parse(JSON.stringify(patches)), [{ degradeAction: 'observe' }, { quotaSource: 'cloudcode' }, { quotaSwitchThreshold: 20 }, { engineMode: 'bridge' }])
-  assert.equal(textOf(engineRow()), 'Tools run byDSH')
+  assert.equal(textOf(engineRow()), 'Agent modeDSH (bridge)')
   assert.equal(choiceRows().length, 7)
   assert.equal(textOf(cloakRow()), 'Prompt cloakingOn')
   assertOptionTooltip(cloakRow(), [/Hides DSH wording in prompts/, /splits long English words/, /verbatim with no extra token cost/])
@@ -1272,7 +1284,7 @@ test('SettingsCard paints status with interactive choice rows while quota is sti
   const rows = findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)
   assert.equal(rows.length, 6, 'all six default native choice rows render before quota resolves')
   assert.deepEqual(rows.map(textOf), [
-    '工具执行方Antigravity',
+    '智能体模式Antigravity (native)',
     '上下文窗口自动 (1M)',
     '超长续写3 段',
     '降智处理128K截断重答',

@@ -65,9 +65,8 @@ export type DegradeAction = typeof DEGRADE_ACTIONS[number]
  * How the plugin runs the Antigravity ACP agent:
  * - `bridge`: launch `agy acp --agent dsh-bridge`, disabling built-in tools and
  *   identity so DSH owns the system prompt and every tool call.
- * - `native`: launch `agy acp` with its native identity and built-in workspace
- *   tools (`read_file`, `edit_file`, `write_file`, `run_command`, etc.) in the
- *   session working directory, exposing non-overlapping DSH tools on MCP.
+ * - `native`: launch `agy acp --agent dsh-native` with Antigravity's default
+ *   prompt components and session working directory. DSH still owns every tool.
  */
 export const ENGINE_MODES = ['bridge', 'native'] as const
 /** One Antigravity ACP agent engine mode. */

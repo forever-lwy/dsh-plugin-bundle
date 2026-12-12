@@ -9,7 +9,7 @@
 
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync, realpathSync, statSync } from 'node:fs'
-import { freemem, homedir, tmpdir } from 'node:os'
+import { freemem } from 'node:os'
 import { basename, join } from 'node:path'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, GenerateOptions, RequestMessage, StreamChunk, ToolSchema } from '@deepseek-ai/dsh-llm'
@@ -32,13 +32,13 @@ import { forgetCachedPlan, readCachedPlan, writeCachedPlan } from './plan-cache.
 import {
   AGENT_TOOL_PREFIX, inputPrompt, LOCKED_REPLAY_BUDGET_BYTES, prepareNativeRequest,
   renderFullToolContracts, renderTranscript, replayPrompt, splitSystem, UNLOCKED_REPLAY_BUDGET_BYTES,
-  type AcpPromptBlock, type ImageResolver, type NativeSandboxMode, type NativeSessionContext,
+  type AcpPromptBlock, type ImageResolver,
 } from './history.ts'
 import { labeled } from './labels.ts'
 import { JsonRpcClosedError, JsonRpcRemoteError } from './jsonrpc.ts'
 import { McpBridge, type BridgeCallRequest, type BridgeContent, type BridgeTool, type BridgeToolResult } from './mcp-bridge.ts'
 import {
-  assertSupportedAgyVersion, BRIDGE_AGENT, checkUnlock, defaultPatchScript, GPT_OSS_CONTEXT_WINDOW, LOCKED_CONTEXT_WINDOW,
+  assertSupportedAgyVersion, BRIDGE_AGENT, NATIVE_AGENT, checkUnlock, defaultPatchScript, GPT_OSS_CONTEXT_WINDOW, LOCKED_CONTEXT_WINDOW,
   readVersion, resolveAgyBinary, syncBridgeAgent, syncOAuthToken, UNLOCKED_CONTEXT_WINDOW, type CommandRunner, type PreflightResult, type UnlockState,
 } from './preflight.ts'
 import { blockingExhaustedBucket, effectiveRemainingFraction, groupKindOf, QUOTA_EXHAUSTED_FRACTION, QuotaReader, resolveModelQuota, type QuotaSnapshot } from './quota.ts'
@@ -47,7 +47,7 @@ import { RunFingerprintCache } from './run-fingerprint.ts'
 import { SessionStore } from './session-store.ts'
 import { newSlot, rebaseSlot, slotDeniesModel, slotDisablesModel, type AccountSlot } from './slots.ts'
 import {
-  answerPermission as decidePermission, boundBridgeContent, consumeToolDelta, filterToolsForEngineMode,
+  answerPermission as decidePermission, boundBridgeContent, consumeToolDelta,
   MAX_EAGER_BRIDGE_TOOL_BYTES, resolveActiveToolSchemas, toBridgeTools,
 } from './tool-bridge.ts'
 import {
@@ -59,8 +59,8 @@ import { delay, digest, KeyedMutex } from './util.ts'
 
 // The tool-bridge helpers stay importable from this module for existing consumers.
 export {
-  boundBridgeContent, boundBridgeToolText, compactBridgeTool, consumeToolDelta, filterToolsForEngineMode,
-  MAX_BRIDGE_RESULT_BYTES, MAX_EAGER_BRIDGE_TOOL_BYTES, NATIVE_OVERLAPPING_DSH_TOOLS, resolveActiveToolSchemas,
+  boundBridgeContent, boundBridgeToolText, compactBridgeTool, consumeToolDelta,
+  MAX_BRIDGE_RESULT_BYTES, MAX_EAGER_BRIDGE_TOOL_BYTES, resolveActiveToolSchemas,
 } from './tool-bridge.ts'
 
 /** Parked calls answer with a still-running notice before Gemini cache TTL expiry and agy's 180-second MCP deadline. */
@@ -319,6 +319,7 @@ export class AntigravityRuntime implements AccountAdmin {
       acpSessionId: conv.sessionId,
       accountId: conv.accountId,
       engineMode: conv.engineMode ?? this.engineMode(),
+      ...(conv.engineMode === 'native' ? { nativeAgent: NATIVE_AGENT } : {}),
       promptCloak: conv.promptCloak ?? (conv.engineMode === 'native' ? false : true),
       ...(conv.sessionCwd !== undefined ? { sessionCwd: conv.sessionCwd } : {}),
       systemHash: conv.systemHash,
@@ -1661,6 +1662,20 @@ export class AntigravityRuntime implements AccountAdmin {
     )
   }
 
+  /** Stop a parked native prompt when another provider receives its results. */
+  releaseOnHandoff(options: GenerateOptions): void {
+    if (options.provider === this.host.config.provider || !options.sessionId || options.purpose) return
+    const conv = this.conversations.get(`${options.sessionId}|${MAIN_PURPOSE}`)
+    if (conv?.engineMode !== 'native' || conv.opening) return
+    const pending = conv.turn?.pendingCalls
+    if (!pending?.size || !options.messages.some(m => m.role === 'tool' && pending.has(m.toolCallId))) return
+    // The DSH log is already authoritative. Replaying it on return also
+    // includes everything the other provider does in the meantime.
+    this.dropTurn(conv, 'Another provider took over this session.')
+    this.conversations.delete(conv.key)
+    void this.resetSession(conv)
+  }
+
   /**
    * Stream one model step, failing over to another enabled account when the
    * chosen account hits a quota window or lacks model entitlement before any output is emitted.
@@ -1942,10 +1957,9 @@ export class AntigravityRuntime implements AccountAdmin {
     let promptCloak = this.effectivePromptCloak(desiredMode)
     let systemText: string
     let preparedMessages: readonly RequestMessage[]
-    let nativeReq: ReturnType<typeof prepareNativeRequest> | undefined
     let preferredNativeCwd: string | undefined
     if (desiredMode === 'native') {
-      nativeReq = prepareNativeRequest(options)
+      const nativeReq = prepareNativeRequest(options)
       systemText = nativeReq.rulesText
       preparedMessages = nativeReq.messages
       preferredNativeCwd = canonicalizeExistingDir(nativeReq.sessionContext.cwd)
@@ -1973,12 +1987,11 @@ export class AntigravityRuntime implements AccountAdmin {
       promptCloak = activeCloak
       // Mode or cloaking flipped while ensureSlotReady awaited; align prepared request to the running state.
       if (engineMode === 'native') {
-        nativeReq = prepareNativeRequest(options)
+        const nativeReq = prepareNativeRequest(options)
         systemText = nativeReq.rulesText
         preparedMessages = nativeReq.messages
         preferredNativeCwd = canonicalizeExistingDir(nativeReq.sessionContext.cwd)
       } else {
-        nativeReq = undefined
         const split = splitSystem(options, promptCloak)
         systemText = split.system
         preparedMessages = split.messages
@@ -1987,12 +2000,6 @@ export class AntigravityRuntime implements AccountAdmin {
     const effectiveCwd = engineMode === 'native'
       ? (preferredNativeCwd ?? canonicalizeExistingDir(slot.layout.workspace) ?? slot.layout.workspace)
       : slot.layout.workspace
-    const sandboxMode: NativeSandboxMode | undefined = engineMode === 'native'
-      ? (nativeReq?.sessionContext.sandboxMode ?? 'workspace-write')
-      : undefined
-    const writableRoots: readonly string[] = engineMode === 'native'
-      ? buildWritableRoots(effectiveCwd, nativeReq?.sessionContext ?? {})
-      : []
     if (
       conv.sessionId !== undefined
       && ((conv.engineMode !== undefined && conv.engineMode !== engineMode)
@@ -2002,12 +2009,9 @@ export class AntigravityRuntime implements AccountAdmin {
       this.dropTurn(conv, 'Session engine mode, prompt cloaking, or working directory changed; rebuilding ACP session.')
       await this.resetSession(conv)
     }
-    const filteredTools = filterToolsForEngineMode(options.tools, engineMode)
-    const activeSchemas = resolveActiveToolSchemas(filteredTools, preparedMessages)
+    const activeSchemas = resolveActiveToolSchemas(options.tools, preparedMessages)
     const tools = toBridgeTools(activeSchemas, promptCloak)
     conv.toolNames = new Set(tools.map(t => t.name))
-    conv.sandboxMode = sandboxMode
-    conv.writableRoots = writableRoots
     const effort = this.effectiveEffort(options.model, asEffort(options.reasoningEffort) ?? this.defaultEffort())
     const key = reanswerKey(options, `${String(promptCloak)}|${systemText}`)
     const turnKey = userTurnKey(options, preparedMessages)
@@ -2022,7 +2026,7 @@ export class AntigravityRuntime implements AccountAdmin {
       conv.reanswer.freshSession = false
     }
     if (conv.reanswer.awaiting) {
-      yield * this.reanswer(conv, slot, proc, options, effort, systemText, preparedMessages, activeSchemas, tools, engineMode, promptCloak, effectiveCwd, sandboxMode, writableRoots)
+      yield * this.reanswer(conv, slot, proc, options, effort, systemText, preparedMessages, activeSchemas, tools, engineMode, promptCloak, effectiveCwd)
       return
     }
 
@@ -2048,8 +2052,6 @@ export class AntigravityRuntime implements AccountAdmin {
 
     const plan = planPrompt(conv, systemText, preparedMessages, this.host.config.provider)
     if (plan.rebuild) await this.resetSession(conv)
-    conv.sandboxMode = sandboxMode
-    conv.writableRoots = writableRoots
     const freshSession = conv.sessionId === undefined
     if (freshSession) {
       conv.systemHash = digest(systemText)
@@ -2108,8 +2110,6 @@ export class AntigravityRuntime implements AccountAdmin {
    * @param engineMode - active engine mode.
    * @param promptCloak - whether outgoing prompts and tool descriptions are cloaked.
    * @param effectiveCwd - working directory for the ACP session.
-   * @param sandboxMode - extracted file sandbox mode in `native` mode.
-   * @param writableRoots - writable roots under `workspace-write` in `native` mode.
    * @yields stream chunks of the re-answer.
    */
   private async * reanswer(
@@ -2125,8 +2125,6 @@ export class AntigravityRuntime implements AccountAdmin {
     engineMode: EngineMode,
     promptCloak: boolean,
     effectiveCwd: string,
-    sandboxMode: NativeSandboxMode | undefined,
-    writableRoots: readonly string[],
   ): AsyncGenerator<StreamChunk> {
     const state = conv.reanswer
     const reanswerMessages = engineMode === 'native' ? messages : options.messages
@@ -2175,8 +2173,6 @@ export class AntigravityRuntime implements AccountAdmin {
       await Promise.race([conv.promptSettled, delay(3_000)])
       blocks = [{ type: 'text', text: REROLL_CONTINUATION_PROMPT }]
     }
-    conv.sandboxMode = sandboxMode
-    conv.writableRoots = writableRoots
     conv.turn = new AcpTurn(this.nextTurnTag(reanswerMessages), engineMode === 'native')
     this.lastAccount = slot.layout.id
     this.pool.touch(slot.layout.id)
@@ -2199,7 +2195,9 @@ export class AntigravityRuntime implements AccountAdmin {
     if (dshId === undefined) return false
     const persisted = this.sessions.get(dshId)
     if (persisted === undefined || persisted.accountId !== slot.layout.id) return false
-    if ((persisted.engineMode ?? 'bridge') !== engineMode) {
+    // Pre-fork native sessions can retain built-ins and omit DSH workspace tools.
+    if ((persisted.engineMode ?? 'bridge') !== engineMode
+      || (engineMode === 'native' && persisted.nativeAgent !== NATIVE_AGENT)) {
       this.sessions.forget(dshId)
       return false
     }
@@ -2387,8 +2385,6 @@ export class AntigravityRuntime implements AccountAdmin {
       engineMode: undefined,
       promptCloak: undefined,
       sessionCwd: undefined,
-      sandboxMode: undefined,
-      writableRoots: [],
       configOptions: [],
       systemHash: undefined,
       advertisedTools: [],
@@ -2441,7 +2437,7 @@ export class AntigravityRuntime implements AccountAdmin {
         preflight.binary, 'acp',
         '--gemini-dir', preflight.home,
         '--app-data-dir', 'agy',
-        ...(engineMode === 'bridge' ? ['--agent', BRIDGE_AGENT] : []),
+        '--agent', engineMode === 'native' ? NATIVE_AGENT : BRIDGE_AGENT,
         '--process-per-session',
         '--disable-telemetry',
         ...(engineMode === 'bridge' ? ['--override_user_agent_name', 'antigravity'] : []),
@@ -2569,8 +2565,6 @@ export class AntigravityRuntime implements AccountAdmin {
       conv.engineMode = undefined
       conv.promptCloak = undefined
       conv.sessionCwd = undefined
-      conv.sandboxMode = undefined
-      conv.writableRoots = []
       conv.tenantKey = undefined
       conv.tenantSecret = undefined
       conv.advertisedTools = []
@@ -2594,14 +2588,12 @@ export class AntigravityRuntime implements AccountAdmin {
     system: string,
     activeSchemas: readonly ToolSchema[],
   ) {
-    const realHome = homedir()
     return mountBridge(conv, {
       bridgeUrl: this.bridge.url,
       engineMode,
       promptCloak,
       system,
       toolContracts: renderFullToolContracts(activeSchemas, MAX_EAGER_BRIDGE_TOOL_BYTES),
-      ...(slot.layout.system === true || slot.layout.homeDir === realHome ? {} : { userHome: realHome }),
       registerTenant: (tenantKey, tenant) => this.tenants.set(tenantKey, tenant),
       observeConfigOptions: options => this.observeSlotCatalog(slot, options, undefined),
       permission: request => this.answerPermission(conv, request),
@@ -2709,8 +2701,6 @@ export class AntigravityRuntime implements AccountAdmin {
     conv.engineMode = undefined
     conv.promptCloak = undefined
     conv.sessionCwd = undefined
-    conv.sandboxMode = undefined
-    conv.writableRoots = []
     conv.advertisedTools = []
     conv.advertisedToolNames.clear()
     conv.knownTools.clear()
@@ -2857,7 +2847,7 @@ export class AntigravityRuntime implements AccountAdmin {
         continuePrompt: () => proc.prompt(conv.sessionId as string, [{ type: 'text', text: CONTINUE_PROMPT }]),
         continueAfterPermissionDenial: denials => proc.prompt(
           conv.sessionId as string,
-          [{ type: 'text', text: formatPermissionDenialContinuation(denials, conv.sessionCwd) }],
+          [{ type: 'text', text: formatPermissionDenialContinuation(denials) }],
         ),
         cancel: () => {
           if (conv.sessionId !== undefined) proc.cancel(conv.sessionId)
@@ -3695,35 +3685,9 @@ function canonicalizeExistingDir(dir: string | undefined): string | undefined {
   }
 }
 
-function formatPermissionDenialContinuation(
-  denials: readonly NativePermissionDenial[],
-  sessionCwd: string | undefined,
-): string {
-  const mode = denials[0]?.sandboxMode ?? 'workspace-write'
-  const summary = denials.map(d => `${d.tool} (${d.reason})`).join('; ')
-  const guidance = mode === 'read-only'
-    ? 'This session is in read-only mode: file modifications and shell commands are disabled. Use only read/search tools (or allowed `mcp_dsh_*` tools) and answer the user directly.'
-    : `This session is in workspace-write mode: file modifications are restricted to the session workspace${sessionCwd !== undefined ? ` (\`${sessionCwd}\`)` : ''} and configured writable roots. Do not write outside those directories; stay within the workspace or explain the restriction to the user.`
-  return `[HARNESS_SANDBOX_NOTICE] Native tool call refused by DSH sandbox policy: ${summary}. ${guidance}`
-}
-
-function buildWritableRoots(effectiveCwd: string, sessionContext: NativeSessionContext): string[] {
-  const candidates: (string | undefined)[] = [
-    effectiveCwd,
-    sessionContext.workspaceRoot,
-    ...(sessionContext.additionalWritableRoots ?? []),
-    tmpdir(),
-    ...(process.platform === 'win32' ? [] : ['/tmp', '/private/tmp']),
-  ]
-  const roots: string[] = []
-  for (const candidate of candidates) {
-    if (typeof candidate !== 'string' || candidate.trim().length === 0) continue
-    const trimmed = candidate.trim()
-    if (!roots.includes(trimmed)) roots.push(trimmed)
-    const canonical = canonicalizeExistingDir(trimmed)
-    if (canonical !== undefined && !roots.includes(canonical)) roots.push(canonical)
-  }
-  return roots
+function formatPermissionDenialContinuation(denials: readonly NativePermissionDenial[]): string {
+  const tools = denials.map(d => d.tool).join(', ')
+  return `[HARNESS_TOOL_NOTICE] Built-in tool disabled: ${tools}. Use only the offered mcp_dsh_* tools. If no suitable DSH tool is available, explain the limitation. Respect any DSH approval denial.`
 }
 
 function messageIds(messages: readonly RequestMessage[]): string[] {

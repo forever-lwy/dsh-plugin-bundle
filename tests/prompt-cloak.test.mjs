@@ -74,14 +74,14 @@ test('the bridge prompt drops the harness name and cloaks the rewritten system t
   assert.equal(prompt.replaceAll('\u200b', '').split('以 @').length - 1, 1)
 })
 
-test('native prompts cloak rules without renaming built-in tools when enabled', () => {
-  const prompt = nativeBridgeSystemPrompt(`${FILE_REFERENCE}\nRULE_ONE`, undefined, '/tmp/workspace', true, '/Users/tester')
-  assert.doesNotMatch(prompt, /Tokens prefixed with @/)
-  assert.match(prompt, /read_file/)
-  assert.match(prompt, /`\/tmp\/workspace`/)
-  assert.match(prompt, /`\/Users\/tester`/)
-  assert.match(prompt, /`HOME=\/Users\/tester`/)
-  assert.match(prompt, /`mcp_dsh_wait_agent`/)
+test('native prompts preserve literal workspace rules, cwd and DSH tool names', () => {
+  const prompt = nativeBridgeSystemPrompt(`${FILE_REFERENCE}\nRULE_ONE`, undefined, '/tmp/workspace')
+  assert.ok(prompt.includes(FILE_REFERENCE))
+  assert.doesNotMatch(prompt, /\u200b|HOME=/)
+  assert.match(prompt, /mcp_dsh_read/)
+  assert.match(prompt, /mcp_dsh_bash/)
+  assert.match(prompt, /"\/tmp\/workspace"/)
+  assert.match(prompt, /mcp_dsh_wait_agent/)
   assert.match(prompt, /RULE_ONE/)
 })
 

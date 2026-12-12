@@ -4,13 +4,13 @@
  *    an Antigravity model is active; context occupancy uses DSH's native ContextMeter).
  * 2. Concise Settings section for tier and connection controls.
  */
+const PACKAGE = __DSH_PACKAGE_NAME__
 window.__ModuleLoader__.load({
-  id: 'dsh-llm-antigravity-acp',
+  id: PACKAGE,
   factory: (require) => {
     const React = require('react')
     const h = React.createElement
     const PROVIDER = 'antigravity'
-    const PACKAGE = 'dsh-llm-antigravity-acp'
     const SERVICE = 'antigravityAcp'
 
     const isZh = () => typeof navigator !== 'undefined' && /^zh/i.test(navigator.language || '')
@@ -368,13 +368,9 @@ window.__ModuleLoader__.load({
       '.dsh-agy-tip-sec{display:flex;flex-direction:column;gap:4px}',
       '.dsh-agy-tip-head{display:flex;align-items:center;flex-wrap:wrap;gap:5px;font-size:12.5px;line-height:18px;font-weight:500}',
       '.dsh-agy-tip-sub{font-size:11.5px;line-height:16px;opacity:0.84}',
-      '.dsh-agy-tip-inline-code{font-family:var(--dsw-font-family-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:11px;line-height:15px;padding:1px 5px;border-radius:var(--dsw-radius-xs);background:color-mix(in srgb, currentColor 14%, transparent)}',
       '.dsh-agy-tip-box{display:flex;flex-direction:column;gap:3px;padding:6px 9px;border-radius:var(--dsw-radius-xs);background:color-mix(in srgb, currentColor 8%, transparent);border:0.5px solid color-mix(in srgb, currentColor 14%, transparent);font-family:var(--dsw-font-family-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:11px;line-height:16px}',
       '.dsh-agy-tip-cmd{font-weight:500;opacity:0.96}',
-      '.dsh-agy-tip-grid{display:grid;grid-template-columns:max-content max-content minmax(0,1fr);column-gap:12px;row-gap:2px;padding-left:10px;align-items:baseline}',
-      '.dsh-agy-tip-k{opacity:0.86}',
       '.dsh-agy-tip-v{font-weight:500}',
-      '.dsh-agy-tip-note{opacity:0.68;overflow-wrap:anywhere}',
       '.dsh-agy-tip-foot{font-size:11.5px;line-height:16px;opacity:0.74}',
       '.dsh-agy-tip-lead{font-size:12px;line-height:18px;font-weight:500}',
       '.dsh-agy-tip-box-prose{font-family:inherit;font-size:11.5px;line-height:17px}',
@@ -2153,21 +2149,11 @@ window.__ModuleLoader__.load({
       { value: 'observe', label: t('Observe only', '仅监测提示') },
     ]
 
-    /** Engine mode choices, labeled by who runs file and command tools: Antigravity (`native`, default) or DSH (`bridge`). */
+    /** Both modes delegate tool execution and approvals to DSH. */
     const engineOptions = () => [
-      { value: 'native', label: 'Antigravity' },
-      { value: 'bridge', label: 'DSH' },
+      { value: 'native', label: 'Antigravity (native)' },
+      { value: 'bridge', label: 'DSH (bridge)' },
     ]
-
-    /** Compact monospace spec block used inside rich `Tools run by` tooltip explanations. */
-    const tipSpecBlock = (cmd, rows) => h('span', { className: 'dsh-agy-tip-box' },
-      h('span', { className: 'dsh-agy-tip-cmd' }, cmd),
-      h('span', { className: 'dsh-agy-tip-grid' },
-        ...rows.flatMap(([k, v, note], idx) => [
-          h('span', { key: `k-${idx}`, className: 'dsh-agy-tip-k' }, k),
-          h('span', { key: `v-${idx}`, className: 'dsh-agy-tip-v' }, v),
-          h('span', { key: `n-${idx}`, className: 'dsh-agy-tip-note' }, `← ${note}`),
-        ])))
 
     /** Compact plain-language key-value tooltip shared by option rows. */
     const optionHintContent = (lead, rows, foot) => h('span', { className: 'dsh-agy-tip' },
@@ -2281,74 +2267,37 @@ window.__ModuleLoader__.load({
       },
     })
 
-    /** Rich structured explanation for the `Tools run by` (`工具执行方`) tooltip bubble. */
-    const engineModeHintContent = () => {
-      const zh = isZh()
-      const bridgeHead = zh
-        ? h('span', { className: 'dsh-agy-tip-head' },
-          'DSH 执行（',
-          h('code', { className: 'dsh-agy-tip-inline-code' }, 'engineMode: bridge'),
-          '）')
-        : h('span', { className: 'dsh-agy-tip-head' },
-          'Run by DSH (',
-          h('code', { className: 'dsh-agy-tip-inline-code' }, 'engineMode: bridge'),
-          ')')
-      const bridgeSub = zh
-        ? h('span', { className: 'dsh-agy-tip-sub' },
-          '插件启动时生成一个自定义 agent ',
-          h('code', { className: 'dsh-agy-tip-inline-code' }, 'dsh-bridge'),
-          '，并让 agy 加载它：')
-        : h('span', { className: 'dsh-agy-tip-sub' },
-          'Generates a custom ',
-          h('code', { className: 'dsh-agy-tip-inline-code' }, 'dsh-bridge'),
-          ' agent at startup for agy to load:')
-      const bridgeBox = tipSpecBlock('agy acp --agent dsh-bridge', zh
-        ? [
-          ['内置工具', '关闭', 'tools: []'],
-          ['官方系统提示词', '去掉', 'excludeDefaultComponents: true'],
-          ['读写文件、命令', '交回 DSH 执行', '经本地 MCP 端点转给 DSH'],
-          ['审批与沙箱', 'DSH 负责', '与 DeepSeek 等模型完全一致'],
-        ]
-        : [
-          ['Built-in tools', 'Off', 'tools: []'],
-          ['Default prompt', 'Removed', 'excludeDefaultComponents: true'],
-          ['Files & shell', 'Handed to DSH', 'routed over local MCP endpoint'],
-          ['Approvals & sandbox', 'Owned by DSH', 'identical to DeepSeek & other models'],
-        ])
-      const nativeHead = zh
-        ? h('span', { className: 'dsh-agy-tip-head' },
-          'Antigravity 执行（',
-          h('code', { className: 'dsh-agy-tip-inline-code' }, 'engineMode: native'),
-          '）')
-        : h('span', { className: 'dsh-agy-tip-head' },
-          'Run by Antigravity (',
-          h('code', { className: 'dsh-agy-tip-inline-code' }, 'engineMode: native'),
-          ')')
-      const nativeSub = h('span', { className: 'dsh-agy-tip-sub' }, zh
-        ? 'agy 按官方原样启动，不加载自定义 agent：'
-        : 'Starts agy unmodified without a custom agent:')
-      const nativeBox = tipSpecBlock('agy acp', zh
-        ? [
-          ['内置工具', '保留', 'read_file / edit_file / write_file / run_command'],
-          ['官方系统提示词', '保留', 'DSH 只追加少量说明'],
-          ['读写文件、命令', 'agy 自己执行', '工作目录绑定当前工作区'],
-          ['权限', '跟随 DSH 沙箱', 'read-only / workspace-write / danger-full-access'],
-          ['DSH 补充工具', '经 MCP 挂载', '子代理、技能、待办、Workflow 等不重叠的工具'],
-        ]
-        : [
-          ['Built-in tools', 'Kept', 'read_file / edit_file / write_file / run_command'],
-          ['Default prompt', 'Kept', 'DSH appends only minimal instructions'],
-          ['Files & shell', 'Run by agy', 'cwd bound to current workspace'],
-          ['Permissions', 'Follows DSH sandbox', 'read-only / workspace-write / danger-full-access'],
-          ['Extra DSH tools', 'Mounted via MCP', 'subagents, skills, todos, workflows'],
-        ])
-      const foot = h('span', { className: 'dsh-agy-tip-foot' }, zh
-        ? '切换后从下一条消息起生效'
-        : 'Takes effect from the next message.')
-      return h('span', { className: 'dsh-agy-tip' },
-        h('span', { className: 'dsh-agy-tip-sec' }, nativeHead, nativeSub, nativeBox),
-        h('span', { className: 'dsh-agy-tip-sec' }, bridgeHead, bridgeSub, bridgeBox),
-        foot)
+    const engineModeHintProps = () => {
+      const shared = t(
+        'Both modes disable agy’s built-in tools. DSH applies workspace permissions and approval rules, including automatic review, and runs file and shell tools.',
+        '两种模式都关闭 agy 内置工具。DSH 按工作区权限和审批规则执行文件操作与命令，支持自动审批插件。',
+      )
+      const history = t(
+        'DSH records tool calls and results so another model can continue the session.',
+        'DSH 将工具调用和结果写入会话记录，方便切换模型后继续工作。',
+      )
+      const foot = t('Takes effect from the next message.', '切换后从下一条消息起生效。')
+      const modes = engineOptions().map(({ value, label }) => ({
+        label,
+        command: `agy acp --agent dsh-${value}`,
+        description: value === 'native'
+          ? t('Keeps Antigravity’s identity and default system prompt. Uses the session working directory.',
+            '保留 Antigravity 的身份和默认系统提示词，使用当前会话的工作目录。')
+          : t('Uses the DSH system prompt. Prompt cloaking is available in this mode.',
+            '使用 DSH 系统提示词，可在此模式下设置提示词混淆。'),
+      }))
+      return {
+        hint: [shared, history, ...modes.map(mode => `${mode.label} — ${mode.description}`), foot].join('\n'),
+        hintContent: h('span', { className: 'dsh-agy-tip' },
+          h('span', { className: 'dsh-agy-tip-lead' }, shared, ' ', history),
+          ...modes.map(mode => h('span', { key: mode.label, className: 'dsh-agy-tip-sec' },
+            h('span', { className: 'dsh-agy-tip-head' }, mode.label),
+            h('span', { className: 'dsh-agy-tip-sub' }, mode.description),
+            h('span', { className: 'dsh-agy-tip-box' },
+              h('code', { className: 'dsh-agy-tip-cmd' }, mode.command)))),
+          h('span', { className: 'dsh-agy-tip-foot' }, foot)),
+        hintMaxWidth: 560,
+      }
     }
 
     /** Prompt-cloaking choices in `bridge` mode (hidden in `native` mode). */
@@ -2534,13 +2483,8 @@ window.__ModuleLoader__.load({
           status ? h('div', { className: 'dsh-agy-card' },
             h(InfoRow, { label: t('Status', '状态') }, statusBadges),
             h(ChoiceRow, {
-              label: t('Tools run by', '工具执行方'),
-              hint: t(
-                'Antigravity (engineMode: native): agy acp unmodified, built-in tools run under DSH sandbox; extra DSH tools mounted via MCP.\nDSH (engineMode: bridge): agy acp --agent dsh-bridge, files and shell run by DSH.\nTakes effect from the next message.',
-                'Antigravity 执行（engineMode: native）：agy 原样启动并用内置工具执行，权限跟随 DSH 沙箱，DSH 补充工具经 MCP 挂载。\nDSH 执行（engineMode: bridge）：加载 dsh-bridge，读写文件与命令交回 DSH 执行。\n切换后从下一条消息起生效。',
-              ),
-              hintContent: engineModeHintContent(),
-              hintMaxWidth: 560,
+              label: t('Agent mode', '智能体模式'),
+              ...engineModeHintProps(),
               options: engineOptions(),
               value: status.engineMode || 'native',
               disabled: busy,
@@ -2697,7 +2641,7 @@ window.__ModuleLoader__.load({
           const mounted = ctx.remote.$mount({ package: PACKAGE, descriptors: DESCRIPTORS })
           if (typeof mounted === 'function') ctx.effect(() => mounted, 'antigravity-acp: mount remote')
         } catch (error) {
-          console.error('[dsh-llm-antigravity-acp] remote mount failed:', error)
+          console.error(`[${PACKAGE}] remote mount failed:`, error)
         }
         const client = makeClient(ctx, () => stopped)
         const settingsStore = createSettingsStore()

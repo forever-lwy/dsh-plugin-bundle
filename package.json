@@ -1,6 +1,6 @@
 {
-  "name": "dsh-llm-antigravity-acp",
-  "version": "0.4.0",
+  "name": "@forever-lwy/dsh-llm-antigravity-acp",
+  "version": "0.5.0",
   "description": "DeepSeek Harness primary model provider driving the local official Antigravity CLI (`agy acp`) over ACP v1 with DSH-owned tools; exposes Gemini and Claude models with per-model context, reasoning efforts, and lock-free subagent concurrency.",
   "keywords": [
     "dsh",
@@ -14,10 +14,9 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/lili-luo/dsh-plugin-bundle.git",
-    "directory": "dsh-llm-antigravity-acp"
+    "url": "git+https://github.com/forever-lwy/dsh-plugin-bundle.git"
   },
-  "homepage": "https://github.com/lili-luo/dsh-plugin-bundle/tree/main/dsh-llm-antigravity-acp#readme",
+  "homepage": "https://github.com/forever-lwy/dsh-plugin-bundle/tree/master#readme",
   "license": "MIT",
   "type": "module",
   "main": "lib/index.js",
@@ -29,7 +28,7 @@
   },
   "engines": {
     "node": ">=22.19",
-    "dsh": ">=0.2.0-rc.1 <0.3.0-0"
+    "dsh": "*"
   },
   "dsh": {
     "bundle": {
@@ -59,14 +58,17 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "node scripts/build.mjs --check",
-    "test": "node --test --test-concurrency=1 tests/*.test.mjs"
+    "test": "node --test --test-concurrency=1 tests/*.test.mjs",
+    "check": "npm run typecheck",
+    "prepare": "npm run build",
+    "release": "node scripts/release.mjs"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "*",
-    "@deepseek-ai/dsh-llm": "*",
-    "@deepseek-ai/dsh-subprocess": "*",
-    "@deepseek-ai/dsh-typert-protocol": "*",
-    "@deepseek-ai/schemastery": "*"
+    "@deepseek-ai/cordis": ">=4.1.0",
+    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.5",
+    "@deepseek-ai/dsh-subprocess": ">=0.2.2-rc.5",
+    "@deepseek-ai/dsh-typert-protocol": ">=0.2.2-rc.5",
+    "@deepseek-ai/schemastery": ">=3.19.0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-subprocess": {
@@ -76,5 +78,14 @@
       "optional": true
     }
   },
-  "icon": "./icon.svg"
+  "icon": "./icon.svg",
+  "devDependencies": {
+    "@deepseek-ai/cordis": "4.1.0",
+    "@deepseek-ai/dsh-llm": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-subprocess": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-typert-protocol": "0.2.2-rc.5",
+    "@deepseek-ai/schemastery": "3.19.0",
+    "@types/node": "^24.0.0",
+    "typescript": "~5.9.3"
+  }
 }

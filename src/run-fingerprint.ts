@@ -1,7 +1,7 @@
 /**
  * Identity of the code that is actually running: a digest of the compiled
  * plugin modules and of the `agy` binary. A version string alone cannot tell
- * two builds of `0.4.0` apart, so diagnostics record these digests instead.
+ * two builds of one release apart, so diagnostics record these digests instead.
  * @module dsh-llm-antigravity-acp/run-fingerprint
  */
 
@@ -12,7 +12,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 /** Fallback plugin version when `package.json` cannot be read. */
-export const FALLBACK_PLUGIN_VERSION = '0.4.0'
+export const FALLBACK_PLUGIN_VERSION = '0.5.0'
 
 /**
  * Read the declared semver string from `<pluginRoot>/package.json`.

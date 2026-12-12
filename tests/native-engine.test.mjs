@@ -3,21 +3,19 @@ import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync,
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { BlockAssembler, createAssistantMessage, createToolResultMessage } from '@deepseek-ai/dsh-llm'
 import { AntigravityAdapter } from '../lib/adapter.js'
 import { asEngineMode, Config, current, ENGINE_MODES } from '../lib/config.js'
 import {
   extractNativeSessionContext, nativeBridgeSystemPrompt, prepareNativeRequest,
 } from '../lib/history.js'
 import { prepareHome } from '../lib/preflight.js'
-import {
-  AntigravityRuntime, filterToolsForEngineMode, NATIVE_OVERLAPPING_DSH_TOOLS,
-} from '../lib/runtime.js'
-import { answerPermission, recordReportedToolCall } from '../lib/tool-bridge.js'
+import { AntigravityRuntime } from '../lib/runtime.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const fake = join(here, 'fake-agy.mjs')
@@ -254,52 +252,36 @@ test('prepareHome syncs userSettings.useAiCredits into isolated config.json and 
   assert.equal(JSON.parse(readFileSync(join(isolatedHome2, 'config', 'config.json'), 'utf8')).userSettings.useAiCredits, true)
 })
 
-test('prepareHome writes dsh-bridge only in bridge mode and cleans existing dsh-bridge state in native mode', () => {
+test('prepareHome disables built-ins while retaining the native default components', () => {
   const home = makeTempDir('agy-bridge-clean-')
-  // 1. Default (`native`) mode creates no `dsh-bridge` directory.
+  const nativeFile = join(home, 'config', 'plugins', 'dsh-native', 'agents', 'dsh-native.md')
   prepareHome(home, home)
+  const native = readFileSync(nativeFile, 'utf8')
+  assert.match(native, /^name: dsh-native$/m)
+  assert.match(native, /^tools: \[\]$/m)
+  assert.match(native, /^excludeDefaultComponents: false$/m)
+  assert.match(native, /^commandExecutionPolicy: "off"$/m)
+  assert.match(native, /^subagent: false$/m)
   assert.equal(existsSync(join(home, 'config', 'plugins', 'dsh-bridge')), false)
   assert.equal(existsSync(join(home, 'agy', 'settings.json')), true)
   assert.equal(existsSync(join(home, 'agy', 'conversations')), true)
 
-  // 2. Explicit `bridge` mode installs `plugin.json` and `agents/dsh-bridge.md`.
+  // Switching to bridge mode installs the dedicated bridge agent.
   prepareHome(home, home, 'bridge')
+  assert.equal(existsSync(nativeFile), false)
   assert.equal(existsSync(join(home, 'config', 'plugins', 'dsh-bridge', 'plugin.json')), true)
   assert.equal(existsSync(join(home, 'config', 'plugins', 'dsh-bridge', 'agents', 'dsh-bridge.md')), true)
 
-  // 3. Explicit `native` mode removes both `config/plugins/dsh-bridge` and `agy/plugin_data/dsh-bridge`,
+  // Switching back removes both `config/plugins/dsh-bridge` and `agy/plugin_data/dsh-bridge`,
   //    leaving `agy/settings.json` and `agy/conversations` intact.
   mkdirSync(join(home, 'agy', 'plugin_data', 'dsh-bridge'), { recursive: true })
   writeFileSync(join(home, 'agy', 'plugin_data', 'dsh-bridge', 'state.json'), '{"legacy":true}')
   prepareHome(home, home, 'native')
+  assert.equal(readFileSync(nativeFile, 'utf8'), native)
   assert.equal(existsSync(join(home, 'config', 'plugins', 'dsh-bridge')), false)
   assert.equal(existsSync(join(home, 'agy', 'plugin_data', 'dsh-bridge')), false)
   assert.equal(existsSync(join(home, 'agy', 'settings.json')), true)
   assert.equal(existsSync(join(home, 'agy', 'conversations')), true)
-})
-
-test('filterToolsForEngineMode strips only overlapping FS/shell/job/MCP-resource tools in native mode', () => {
-  const overlapping = [
-    'read', 'write', 'edit', 'bash', 'glob', 'grep', 'working_directory',
-    'job_list', 'job_output', 'job_kill',
-    'list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource',
-  ]
-  assert.deepEqual([...NATIVE_OVERLAPPING_DSH_TOOLS].sort(), [...overlapping].sort())
-
-  const preserved = [
-    'subagent', 'subagent_fork', 'subagent_freebuff', 'list_subagent_models',
-    'list_agents', 'interrupt_agent', 'wait_agent', 'send_message',
-    'spawn_teammate', 'team_task_create', 'team_task_update', 'workflow',
-    'skill', 'todo_write', 'present', 'ask_user_question',
-    'create_goal', 'get_goal', 'update_goal', 'schedule_create',
-    'web_search', 'web_fetch', 'read_image', 'load_workspace_dependencies', 'plugin_manager',
-    'notebooklm_ask', 'feishu_doc_read', 'google_drive_search', 'md_convert', 'mcp__github__get_issue',
-  ]
-  const allSchemas = [...overlapping, ...preserved].map(name => schema(name))
-
-  assert.deepEqual(filterToolsForEngineMode(allSchemas, 'bridge').map(t => t.name), allSchemas.map(t => t.name))
-  assert.deepEqual(filterToolsForEngineMode(allSchemas, 'native').map(t => t.name), preserved)
-  assert.deepEqual(filterToolsForEngineMode(undefined, 'native'), [])
 })
 
 test('extractNativeSessionContext, prepareNativeRequest, and nativeBridgeSystemPrompt handle sections, plain text, and teamIdentity', () => {
@@ -321,22 +303,22 @@ test('extractNativeSessionContext, prepareNativeRequest, and nativeBridgeSystemP
   ]
 
   const ctx = extractNativeSessionContext(msgs)
-  assert.equal(ctx.cwd, '/proj/with "quotes" & spaces')
-  assert.equal(ctx.sandboxMode, 'workspace-write')
-  assert.equal(ctx.workspaceRoot, '/proj/with "quotes" & spaces')
-  assert.deepEqual(ctx.additionalWritableRoots, ['/shared/dir[1]', '/shared/worktrees'])
-  assert.equal(ctx.teamIdentity, undefined)
+  assert.deepEqual(ctx, { cwd: '/proj/with "quotes" & spaces' })
 
   const prepared = prepareNativeRequest({
     provider: 'antigravity',
     model: 'gemini-4-carbon',
+    sessionId: 'S-native-context',
     system: 'You are an AI agent powered by DeepSeek Harness.',
     messages: msgs,
   })
   assert.equal(prepared.rulesText, 'RULE_ONE: keep exports documented.')
-  assert.deepEqual(prepared.messages.map(m => m.id), ['u-1'])
+  assert.deepEqual(prepared.messages.map(m => m.id), ['rc-1', 'rc-2', 'u-1'])
+  assert.match(prepared.messages[0].content[0].text, /read-only/)
+  assert.match(prepared.messages[1].content[0].text, /workspace-write.*Additional writable directories/)
+  assert.doesNotMatch(prepared.messages[1].content[0].text, /You are the root agent/)
 
-  // When team:identity is present, runtime-context is retained with ONLY teamIdentity and the same message id.
+  // Retain the policy and team identity together, without the loop identity.
   const withTeam = prepareNativeRequest({
     provider: 'antigravity',
     model: 'gemini-4-carbon',
@@ -350,31 +332,26 @@ test('extractNativeSessionContext, prepareNativeRequest, and nativeBridgeSystemP
       user('u-team', 'Claim task 1'),
     ],
   })
+  assert.deepEqual(withTeam.sessionContext, {
+    cwd: '/proj/team',
+    teamIdentity: 'You are teammate "worker-1" on the shared task board.',
+  })
   assert.deepEqual(withTeam.messages.map(m => m.id), ['rc-team', 'u-team'])
-  assert.equal(withTeam.messages[0].content[0].text, 'You are teammate "worker-1" on the shared task board.')
+  assert.match(withTeam.messages[0].content[0].text, /workspace-write[\s\S]*You are teammate "worker-1"/)
 
   const prompt = nativeBridgeSystemPrompt('RULE_ONE', '### mcp_dsh_subagent\nDelegate work.')
   assert.doesNotMatch(prompt, /primary model of a DeepSeek Harness/)
-  assert.match(prompt, /read_file.*edit_file.*write_file.*run_command/)
-  assert.match(prompt, /read files with `read_file` \(`StartLine`\/`EndLine`/)
-  assert.match(prompt, /instead of chaining `;`, `&&`, `\|\|`/)
-  assert.match(prompt, /`WaitMsBeforeAsync: 10000`[\s\S]*`manage_task`/)
-  assert.match(prompt, /network or remote-mounted paths/)
-  assert.match(prompt, /`mcp_dsh_wait_agent`[\s\S]*`mcp_dsh_subagent`[\s\S]*`run_command`/)
-  assert.doesNotMatch(prompt, /isolated account cache directory/)
+  for (const name of ['read', 'edit', 'write', 'bash', 'wait_agent', 'subagent']) {
+    assert.ok(prompt.includes(`mcp_dsh_${name}`), `missing MCP tool guidance for ${name}`)
+  }
+  assert.doesNotMatch(prompt, /HOME=|isolated account cache directory/)
   assert.match(prompt, /<user_rules>\nRULE_ONE\n<\/user_rules>/)
   assert.match(prompt, /<mcp_tool_contracts>[\s\S]*mcp_dsh_subagent[\s\S]*<\/mcp_tool_contracts>/)
-
-  const isolatedPrompt = nativeBridgeSystemPrompt('RULE_ONE', undefined, '/tmp/ws', false, '/Users/tester')
-  assert.match(isolatedPrompt, /`\/Users\/tester`/)
-  assert.match(isolatedPrompt, /`HOME=\/Users\/tester`/)
-  assert.match(isolatedPrompt, /isolated account cache directory/)
 })
 
-test('native mode omits --agent, binds canonical session/front cwd, strips DSH system/runtime-context, filters tools, traces built-in calls, and continues multi-turn with rebuild: false', async () => {
+test('native retains its client identity and cwd, exposes all DSH tools and resumes the same ACP session', async () => {
   const projectDir = makeTempDir('agy-native-proj-')
   const canonicalProjectDir = realpathSync(projectDir)
-  writeFileSync(join(projectDir, 'sample.txt'), 'hello native workspace\n')
 
   const oversizedSubagent = {
     name: 'subagent',
@@ -390,22 +367,11 @@ test('native mode omits --agent, binds canonical session/front cwd, strips DSH s
 
   const plan = [
     {
-      thought: 'Inspecting sample.txt first.',
-      builtins: [
-        {
-          toolCallId: 'b_read_1',
-          name: 'read_file',
-          title: 'Read sample.txt',
-          kind: 'read',
-          locations: [{ path: join(projectDir, 'sample.txt') }],
-          rawInput: { Path: 'sample.txt' },
-          updates: [{ status: 'in_progress', title: 'Read sample.txt' }],
-        },
-      ],
-      tool: { name: 'todo_write', args: { todos: [{ content: 'Read sample.txt', status: 'completed' }] } },
+      thought: 'Recording the task.',
+      tool: { name: 'todo_write', args: { todos: [{ content: 'Read sample.txt', status: 'pending' }] } },
       afterTool: {
-        thought: 'Summarizing now.',
-        text: 'Summary: sample.txt greets the native workspace.',
+        thought: 'Checking the update.',
+        text: 'The task is on the list.',
       },
     },
     {
@@ -420,7 +386,11 @@ test('native mode omits --agent, binds canonical session/front cwd, strips DSH s
   })
   assert.equal(runtime.status().engineMode, 'native')
 
-  const tools = [schema('read'), schema('write'), schema('edit'), schema('bash'), schema('grep'), oversizedSubagent, todoWrite, customPlugin]
+  const workspaceTools = [
+    'read', 'write', 'edit', 'bash', 'glob', 'grep', 'working_directory',
+    'job_list', 'job_output', 'job_kill', 'list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource',
+  ]
+  const tools = [...workspaceTools.map(name => schema(name)), oversizedSubagent, todoWrite, customPlugin]
   const baseReq = {
     provider: 'antigravity',
     model: 'gemini-4-argon',
@@ -433,41 +403,36 @@ test('native mode omits --agent, binds canonical session/front cwd, strips DSH s
     dshSysMsg('sys-0'),
     runtimeCtxMsg('rc-1', { cwd: projectDir, policy: 'workspace-write', workspaceRoot: projectDir }),
     agentsMdMsg('inst-1', 'WORKSPACE_RULE: keep responses concise.'),
-    user('u-1', 'Read sample.txt, update todo_write, and summarize.'),
+    user('u-1', 'Add reading sample.txt to my to-do list.'),
   ]
 
-  // Turn 1, Step 1: native read_file runs internally (traced in reasoning) -> MCP todo_write parks.
+  // DSH receives a normal tool call and the MCP request waits for its result.
   const step1 = await collect(adapter.stream({ ...baseReq, messages: turn1Msgs }))
   assert.equal(finishOf(step1).reason.kind, 'tool-calls')
   const [todoCall] = callsOf(step1)
   assert.equal(todoCall.name, 'todo_write')
 
-  // Verify argv omitted `--agent` and `--override_user_agent_name`, identified as deepseek-harness, and logged engineMode=native.
   const spawnedArgv = argvs()[0]
-  assert.equal(spawnedArgv.includes('--agent'), false, `native argv must omit --agent: ${JSON.stringify(spawnedArgv)}`)
+  assert.equal(spawnedArgv[spawnedArgv.indexOf('--agent') + 1], 'dsh-native')
   assert.equal(spawnedArgv.includes('--override_user_agent_name'), false, `native argv must omit --override_user_agent_name: ${JSON.stringify(spawnedArgv)}`)
   assert.deepEqual(inits()[0].clientInfo, { name: 'deepseek-harness', version: expectedPluginVersion })
   await new Promise(r => setTimeout(r, 30))
   assert.ok(infoLogs.some(line => line.includes('engineMode=native')))
 
-  // Verify built-in tool trace landed once in reasoning (deduplicated across tool_call + tool_call_update) and NOT in text, and MCP tool did NOT emit [agy].
-  const step1Reasoning = reasoningOf(step1)
-  assert.equal((step1Reasoning.match(/\[agy\]/g) ?? []).length, 1, `expected single deduplicated [agy] trace in reasoning: ${step1Reasoning}`)
-  assert.match(step1Reasoning, /\[agy\] read_file: Read sample\.txt/)
-  assert.doesNotMatch(step1Reasoning, /todo_write/)
+  assert.equal(reasoningOf(step1), 'Recording the task.')
   assert.equal(textOf(step1), '')
 
-  // Verify session/new AND spawned agy front process used canonical realpath(projectDir), filtered overlapping tools, and omitted DSH system/runtime-context.
   const p1 = prompts()[0]
   assert.equal(procCwds()[0], canonicalProjectDir)
   assert.equal(p1.cwd, canonicalProjectDir)
-  assert.deepEqual(p1.tools, ['subagent', 'todo_write', 'feishu_doc_read', 'dsh_await_result', 'dsh_call_tool'])
+  assert.deepEqual(p1.tools, [...workspaceTools, 'subagent', 'todo_write', 'feishu_doc_read', 'dsh_await_result', 'dsh_call_tool'])
   assert.doesNotMatch(p1.system, /powered by DeepSeek Harness/)
   assert.doesNotMatch(p1.system, /primary model of a DeepSeek Harness/)
   assert.ok(p1.system.includes(canonicalProjectDir), 'nativeBridgeSystemPrompt names canonical effectiveCwd')
   assert.match(p1.system.replaceAll('\u200b', ''), /<user_rules>\nWORKSPACE_RULE: keep responses concise\.\n<\/user_rules>/)
   assert.match(p1.system, /<mcp_tool_contracts>[\s\S]*NEVER_POLL_SUBAGENT[\s\S]*<\/mcp_tool_contracts>/)
-  assert.equal(p1.text, 'Read sample.txt, update todo_write, and summarize.')
+  assert.match(p1.text, /Current DSH file policy: workspace-write/)
+  assert.ok(p1.text.endsWith('Add reading sample.txt to my to-do list.'))
 
   // Turn 1, Step 2: deliver todo_write result -> completes Turn 1 in the same prompt.
   const afterToolMsgs = [
@@ -479,7 +444,7 @@ test('native mode omits --agent, binds canonical session/front cwd, strips DSH s
   assert.equal(finishOf(step2).reason.kind, 'stop')
   assert.equal(
     textOf(step2),
-    'BUILTIN(read_file)=ALLOWED:allow-once RESULT(todo_write)=todo recordedSummary: sample.txt greets the native workspace.',
+    'RESULT(todo_write)=todo recordedThe task is on the list.',
   )
   assert.equal(prompts().length, 1, 'tool result resumed the live ACP prompt')
 
@@ -488,8 +453,8 @@ test('native mode omits --agent, binds canonical session/front cwd, strips DSH s
     ...afterToolMsgs,
     assistantFrom('a-2', step2),
     dshSysMsg('sys-in-history-2'),
-    runtimeCtxMsg('rc-2', { cwd: projectDir, policy: 'workspace-write', workspaceRoot: projectDir }),
-    user('u-2', 'What file did you just summarize?'),
+    runtimeCtxMsg('rc-2', { cwd: projectDir, policy: 'read-only' }),
+    user('u-2', 'Which file is on the list?'),
   ]
   const turn2 = await collect(adapter.stream({ ...baseReq, messages: turn2Msgs }))
   assert.equal(finishOf(turn2).reason.kind, 'stop')
@@ -497,125 +462,140 @@ test('native mode omits --agent, binds canonical session/front cwd, strips DSH s
   assert.equal(prompts().length, 2)
   assert.equal(prompts()[1].session, p1.session, 'Turn 2 reused the exact same ACP sessionId')
   assert.doesNotMatch(prompts()[1].text, /<dsh_history>/, 'Turn 2 sent incremental input with rebuild: false')
-  assert.equal(prompts()[1].text, 'What file did you just summarize?')
+  assert.match(prompts()[1].text, /Current DSH file policy: read-only/)
+  assert.doesNotMatch(prompts()[1].text, /workspace-write/)
+  assert.ok(prompts()[1].text.endsWith('Which file is on the list?'))
   assert.equal(lifecycle().filter(e => e.op === 'new').length, 1)
 })
 
-test('native mode enforces read-only, workspace-write (paths, relative traversal, /var <-> /private/var symlinks, escaping symlinks), and danger-full-access permissions', async () => {
-  const projectDir = makeTempDir('agy-perm-proj-')
-  const extraDir = makeTempDir('agy-perm-extra-')
-  const outsideHomeFile = join(homedir(), '.dsh-nonexistent-outside-test-target.txt')
-  const escapeLink = join(projectDir, 'escape-etc')
-  const danglingLink = join(projectDir, 'dangling-outside')
-  symlinkSync('/etc', escapeLink)
-  symlinkSync('/etc/nonexistent-dsh-escape-target', danglingLink)
+test('native routes read and bash to DSH and preserves both tool results across a mid-turn provider switch', async () => {
+  const projectDir = makeTempDir('agy-handoff-')
+  const readArgs = { file_path: 'sample.txt' }
+  const bashArgs = { command: 'npm test', description: 'Run project tests' }
+  const { adapter, prompts } = makeRuntime({
+    config: { engineMode: 'native' },
+    plan: [
+      {
+        tool: { name: 'read', args: readArgs },
+        afterTool: { tool: { name: 'bash', args: bashArgs } },
+      },
+      { text: 'Resumed with the test refusal in context.' },
+    ],
+  })
+  const base = {
+    provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'S-handoff',
+    tools: [
+      { name: 'read', description: 'Read a file', parameters: { type: 'object', properties: { file_path: { type: 'string' } } } },
+      {
+        name: 'bash', description: 'Run a command',
+        parameters: { type: 'object', properties: { command: { type: 'string' }, description: { type: 'string' } } },
+      },
+    ],
+  }
+  const messages = [dshSysMsg(), runtimeCtxMsg('rc', { cwd: projectDir }), user('u1', 'Inspect sample.txt and test the project.')]
+  // Use DSH's own stream assembler and result constructors, as the agent loop does.
+  const step = async (name, args, output, isError) => {
+    const assembler = new BlockAssembler()
+    const chunks = await collect(adapter.stream({ ...base, messages: [...messages] }))
+    for (const chunk of chunks) assembler.push(chunk)
+    assert.equal(assembler.finish.kind, 'tool-calls')
+    const message = assembler.message({ provider: base.provider, model: base.model })
+    const calls = message.content.filter(b => b.type === 'tool-call')
+    assert.equal(calls.length, 1)
+    const [call] = calls
+    assert.equal(call.name, name)
+    assert.deepEqual(JSON.parse(call.arguments), args)
+    assert.ok(chunks.some(c => c.type === 'tool-call-delta' && c.id === call.id && c.name === name))
+    messages.push(message, createToolResultMessage({ callId: call.id, content: [{ type: 'text', text: output }], isError }))
+    return call.id
+  }
+  const readId = await step('read', readArgs, 'sample contents', false)
+  const bashId = await step('bash', bashArgs, 'User denied command execution', true)
+  assert.notEqual(readId, bashId)
+  assert.equal(prompts().length, 1)
 
+  // The next provider takes over immediately after DSH's denial, while the original MCP call is still parked.
+  const saved = JSON.parse(JSON.stringify(messages))
+  assert.deepEqual(saved.filter(m => m.role === 'tool').map(m => [m.toolCallId, m.isError]), [[readId, false], [bashId, true]])
+  saved.push(createAssistantMessage({
+    source: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+    content: [{ type: 'text', text: 'Reviewed the file. The test command was denied.' }],
+  }))
+  saved.push(user('u2', 'Continue from that review.'))
+  const resumed = await collect(adapter.stream({ ...base, messages: saved }))
+  assert.equal(finishOf(resumed).reason.kind, 'stop')
+  assert.deepEqual(callsOf(resumed), [], 'returning to native must not dispatch historical tools again')
+  const [first, next] = prompts()
+  assert.equal(prompts().length, 2)
+  assert.notEqual(next.session, first.session)
+  assert.match(next.text, /<dsh_history>/)
+  assert.ok(next.text.includes(`<tool_call id="${readId}" name="mcp_dsh_read">\n${JSON.stringify(readArgs)}`))
+  assert.ok(next.text.includes(`<tool_result id="${readId}">\nsample contents`))
+  assert.ok(next.text.includes(`<tool_call id="${bashId}" name="mcp_dsh_bash">\n${JSON.stringify(bashArgs)}`))
+  assert.ok(next.text.includes(`<tool_result id="${bashId}" error="true">\nUser denied command execution`))
+  assert.equal(next.text.match(/<tool_call /g)?.length, 2)
+  assert.match(next.text, /Reviewed the file\. The test command was denied\.[\s\S]*<\/dsh_history>[\s\S]*Continue from that review\./)
+})
+
+test('a denied DSH bash result resumes the parked native request once, without a second tool dispatch', async () => {
+  const { adapter, prompts } = makeRuntime({ config: { engineMode: 'native' } })
+  const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'S-deny-bash', tools: [schema('bash')] }
+  const messages = [user('u1', 'NAMEONLYCALL bash {"command":"pwd","description":"Show current directory"}')]
+  const first = await collect(adapter.stream({ ...base, messages }))
+  assert.equal(finishOf(first).reason.kind, 'tool-calls')
+  assert.deepEqual(callsOf(first).map(c => c.name), ['bash'])
+  messages.push(assistantFrom('a1', first), { ...toolMsg('t1', callsOf(first)[0].id, 'Approval denied'), isError: true })
+  const result = await collect(adapter.stream({ ...base, messages }))
+  assert.equal(finishOf(result).reason.kind, 'stop')
+  assert.equal(textOf(result), 'RESULT(bash)=Approval denied')
+  assert.deepEqual(callsOf(result), [])
+  assert.equal(prompts().length, 1)
+})
+
+test('native refuses every built-in and spoofed MCP request under all DSH workspace policies', async () => {
+  const projectDir = makeTempDir('agy-perm-proj-')
   const { adapter } = makeRuntime({ config: { engineMode: 'native' } })
-  const runDirective = async (sessionId, policy, directiveLines, opts = {}) => {
+  const builtins = [
+    { name: 'read_file', kind: 'read', rawInput: { Path: 'a.txt' } },
+    { name: 'search_web', kind: 'search', rawInput: { query: 'acp' } },
+    { name: 'list_resources', kind: 'read', rawInput: {} },
+    { name: 'write_file', kind: 'edit', rawInput: { Path: join(projectDir, 'a.txt') } },
+    { name: 'edit_file', kind: 'edit', rawInput: { Path: '../outside.txt' } },
+    { name: 'run_command', kind: 'execute', rawInput: { CommandLine: 'ls' } },
+    { name: 'run_command', kind: 'other', noReport: true, rawInput: {} },
+  ]
+  const directives = [...builtins.map(spec => `BUILTIN ${JSON.stringify(spec)}`), 'SPOOFCALL bash {"command":"ls"}']
+  for (const policy of ['read-only', 'workspace-write', 'danger-full-access']) {
     const chunks = await collect(adapter.stream({
       provider: 'antigravity',
       model: 'gemini-4-argon',
-      sessionId,
-      tools: [schema('todo_write')],
+      sessionId: `S-perm-${policy}`,
+      tools: ['read', 'write', 'edit', 'bash'].map(name => schema(name)),
       messages: [
         dshSysMsg(),
-        runtimeCtxMsg('rc', {
-          cwd: projectDir,
-          policy,
-          workspaceRoot: projectDir,
-          additionalWritableRoots: opts.additionalWritableRoots,
-        }),
-        user('u1', directiveLines.join('\n')),
+        runtimeCtxMsg('rc', { cwd: projectDir, policy }),
+        user('u1', directives.join('\n')),
       ],
     }))
-    return textOf(chunks)
+    assert.equal(finishOf(chunks).reason.kind, 'stop')
+    assert.deepEqual(callsOf(chunks), [])
+    assert.deepEqual(textOf(chunks).split(' | '), [
+      ...builtins.map(({ name }) => `BUILTIN(${name})=PERMISSION_REJECTED`),
+      'RESULT(bash)=PERMISSION_REJECTED',
+    ], policy)
   }
+})
 
-  // 1. read-only mode: allows read/search built-ins; rejects write_file, edit_file, run_command.
-  const roText = await runDirective('S-perm-ro', 'read-only', [
-    `BUILTIN ${JSON.stringify({ name: 'read_file', kind: 'read', rawInput: { Path: 'a.txt' } })}`,
-    `BUILTIN ${JSON.stringify({ name: 'search_web', kind: 'search', rawInput: { query: 'acp' } })}`,
-    `BUILTIN ${JSON.stringify({ name: 'list_resources', kind: 'read', rawInput: {} })}`,
-    `BUILTIN ${JSON.stringify({ name: 'write_file', kind: 'edit', rawInput: { Path: join(projectDir, 'a.txt') } })}`,
-    `BUILTIN ${JSON.stringify({ name: 'edit_file', kind: 'edit', rawInput: { Path: 'a.txt' } })}`,
-    `BUILTIN ${JSON.stringify({ name: 'run_command', kind: 'execute', rawInput: { CommandLine: 'ls' } })}`,
-  ])
-  assert.match(roText, /BUILTIN\(read_file\)=ALLOWED:allow-once/)
-  assert.match(roText, /BUILTIN\(search_web\)=ALLOWED:allow-once/)
-  assert.match(roText, /BUILTIN\(list_resources\)=ALLOWED:allow-once/)
-  assert.match(roText, /BUILTIN\(write_file\)=PERMISSION_REJECTED/)
-  assert.match(roText, /BUILTIN\(edit_file\)=PERMISSION_REJECTED/)
-  assert.match(roText, /BUILTIN\(run_command\)=PERMISSION_REJECTED/)
-
-  // 2. workspace-write mode: allows inside projectDir (relative + nested uncreated dirs + /var symlink), additionalWritableRoots, and run_command;
-  //    rejects /etc/hosts, outsideHomeFile, relative ../ traversal, symlink escape, dangling symlink escape, empty path, and mixed locations + outside Path.
-  const wwText = await runDirective('S-perm-ww', 'workspace-write', [
-    `BUILTIN ${JSON.stringify({ name: 'write_file', kind: 'edit', rawInput: { Path: 'src/nested/new-file.ts' } })}`,
-    `BUILTIN ${JSON.stringify({ name: 'edit_file', kind: 'edit', locations: [{ path: join(extraDir, 'ok.ts') }], rawInput: { Path: join(extraDir, 'ok.ts') } })}`,
-    `BUILTIN ${JSON.stringify({ name: 'run_command', kind: 'execute', rawInput: { CommandLine: 'npm test' } })}`,
-    `BUILTIN ${JSON.stringify({ name: 'write_file', kind: 'edit', rawInput: { Path: '/etc/hosts' } })}`,
-    `BUILTIN ${JSON.stringify({ name: 'edit_file', kind: 'edit', rawInput: { Path: outsideHomeFile } })}`,
-    `BUILTIN ${JSON.stringify({ name: 'write_file', kind: 'edit', rawInput: { Path: '../../../../../../etc/hosts' } })}`,
-    `BUILTIN ${JSON.stringify({ name: 'write_file', kind: 'edit', rawInput: { Path: 'escape-etc/hosts' } })}`,
-    `BUILTIN ${JSON.stringify({ name: 'write_file', kind: 'edit', rawInput: { Path: 'dangling-outside' } })}`,
-    `BUILTIN ${JSON.stringify({ name: 'write_file', kind: 'edit', rawInput: {} })}`,
-    `BUILTIN ${JSON.stringify({ name: 'edit_file', kind: 'edit', locations: [{ path: join(projectDir, 'safe.ts') }], rawInput: { Path: '/etc/hosts' } })}`,
-    'SPOOFCALL todo_write {"todos":[]}',
-  ], { additionalWritableRoots: [extraDir] })
-
-  const wwParts = wwText.split(' | ')
-  assert.equal(wwParts[0], 'BUILTIN(write_file)=ALLOWED:allow-once', 'relative nested path inside projectDir')
-  assert.equal(wwParts[1], 'BUILTIN(edit_file)=ALLOWED:allow-once', 'path inside additionalWritableRoots')
-  assert.equal(wwParts[2], 'BUILTIN(run_command)=ALLOWED:allow-once', 'run_command allowed in workspace-write')
-  assert.equal(wwParts[3], 'BUILTIN(write_file)=PERMISSION_REJECTED', '/etc/hosts rejected')
-  assert.equal(wwParts[4], 'BUILTIN(edit_file)=PERMISSION_REJECTED', 'outside home path rejected')
-  assert.equal(wwParts[5], 'BUILTIN(write_file)=PERMISSION_REJECTED', 'relative ../ traversal to /etc/hosts rejected')
-  assert.equal(wwParts[6], 'BUILTIN(write_file)=PERMISSION_REJECTED', 'symlink escaping to /etc rejected')
-  assert.equal(wwParts[7], 'BUILTIN(write_file)=PERMISSION_REJECTED', 'dangling symlink escaping to /etc rejected')
-  assert.equal(wwParts[8], 'BUILTIN(write_file)=PERMISSION_REJECTED', 'missing target path rejected')
-  assert.equal(wwParts[9], 'BUILTIN(edit_file)=PERMISSION_REJECTED', 'mixed safe location + /etc/hosts rawInput.Path rejected')
-  assert.equal(wwParts[10], 'RESULT(todo_write)=PERMISSION_REJECTED', 'spoofed MCP title without structured serverName still rejected')
-
-  // Direct unit check on /var <-> /private/var symlink equivalence against strict single-root writableRoots.
-  const reportedToolCalls = new Map()
-  recordReportedToolCall({ reportedToolCalls }, {
-    sessionUpdate: 'tool_call',
-    toolCallId: 'tc_symlink',
-    name: 'write_file',
-    kind: 'edit',
-    rawInput: { Path: join(projectDir, 'deep', 'created.txt') },
-  })
-  const siblingTmpDir = makeTempDir('agy-perm-sibling-')
-  const baseState = {
-    sessionId: 's1',
-    tenantKey: 't1',
-    turnLive: true,
-    engineMode: 'native',
-    sandboxMode: 'workspace-write',
-    sessionCwd: projectDir,
-    writableRoots: [projectDir],
-    reportedToolCalls,
-    advertisedToolNames: new Set(),
+test('native allows only a one-time MCP loading probe after a successful handshake', async () => {
+  for (const handshake of [true, false]) {
+    const { adapter } = makeRuntime({ env: handshake ? {} : { FAKE_AGY_NO_HANDSHAKE: '1' } })
+    const result = await collect(adapter.stream({
+      provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'probe',
+      tools: [schema('bash')], messages: [user('u1', 'PROBECALL')],
+    }))
+    assert.equal(textOf(result), handshake ? 'PROBE_OK:allow-once' : 'PROBE_DENIED:reject-once')
+    assert.deepEqual(callsOf(result), [])
   }
-  const allowedInside = answerPermission(baseState, {
-    sessionId: 's1',
-    toolCall: { toolCallId: 'tc_symlink', name: 'write_file', kind: 'edit', rawInput: { Path: join(projectDir, 'deep', 'created.txt') } },
-    options: [{ optionId: 'allow-1', kind: 'allow_once' }, { optionId: 'reject-1', kind: 'reject_once' }],
-  }, { hasHandshake: () => true, warn: () => undefined })
-  assert.deepEqual(allowedInside, { outcome: 'selected', optionId: 'allow-1' })
-
-  const rejectedSibling = answerPermission({ ...baseState, reportedToolCalls: new Map() }, {
-    sessionId: 's1',
-    toolCall: { toolCallId: 'tc_sib', name: 'write_file', kind: 'edit', rawInput: { Path: join(siblingTmpDir, 'escape.txt') } },
-    options: [{ optionId: 'allow-1', kind: 'allow_once' }, { optionId: 'reject-1', kind: 'reject_once' }],
-  }, { hasHandshake: () => true, warn: () => undefined })
-  assert.deepEqual(rejectedSibling, { outcome: 'selected', optionId: 'reject-1' })
-
-  // 3. danger-full-access mode: allows writes outside workspaceRoot with allow_once.
-  const dfaText = await runDirective('S-perm-dfa', 'danger-full-access', [
-    `BUILTIN ${JSON.stringify({ name: 'write_file', kind: 'edit', rawInput: { Path: outsideHomeFile } })}`,
-  ])
-  assert.equal(dfaText, 'BUILTIN(write_file)=ALLOWED:allow-once')
 })
 
 test('live configure({ engineMode }) and idle native frontCwd changes restart ACP slots cleanly without disrupting concurrent sessions', async () => {
@@ -648,7 +628,7 @@ test('live configure({ engineMode }) and idle native frontCwd changes restart AC
 
   // 2. Live switch to native mode stops the bridge AcpProcess cleanly without setting an error,
   //    cleans existing `dsh-bridge` state from the isolated home, and spawns `agy acp`
-  //    without `--agent` or `--override_user_agent_name`, identifying as `deepseek-harness`
+  //    with `--agent dsh-native`, identifying as `deepseek-harness`
   //    directly inside canonicalDir1.
   mkdirSync(join(home, 'agy', 'plugin_data', 'dsh-bridge'), { recursive: true })
   writeFileSync(join(home, 'agy', 'plugin_data', 'dsh-bridge', 'state.json'), '{}')
@@ -659,12 +639,12 @@ test('live configure({ engineMode }) and idle native frontCwd changes restart AC
 
   await collect(adapter.stream(req('u2', 'hello native')))
   assert.equal(argvs().length, 2, 'switching engineMode spawned a fresh agy acp front')
-  assert.equal(argvs()[1].includes('--agent'), false)
+  assert.equal(argvs()[1][argvs()[1].indexOf('--agent') + 1], 'dsh-native')
   assert.equal(argvs()[1].includes('--override_user_agent_name'), false)
   assert.deepEqual(inits()[1].clientInfo, { name: 'deepseek-harness', version: expectedPluginVersion })
   assert.equal(procCwds()[1], canonicalDir1)
   assert.equal(prompts()[1].cwd, canonicalDir1)
-  assert.deepEqual(prompts()[1].tools, ['todo_write', 'dsh_await_result', 'dsh_call_tool'])
+  assert.deepEqual(prompts()[1].tools, ['read', 'todo_write', 'dsh_await_result', 'dsh_call_tool'])
   assert.equal(existsSync(join(home, 'config', 'plugins', 'dsh-bridge')), false)
   assert.equal(existsSync(join(home, 'agy', 'plugin_data', 'dsh-bridge')), false)
 
@@ -691,7 +671,7 @@ test('live configure({ engineMode }) and idle native frontCwd changes restart AC
   assert.equal(statusBridge.error, undefined)
   await collect(adapter.stream(req('u4', 'back to bridge')))
   assert.equal(argvs().length, 4)
-  assert.equal(argvs()[3].includes('--agent'), true)
+  assert.equal(argvs()[3][argvs()[3].indexOf('--agent') + 1], 'dsh-bridge')
   assert.equal(argvs()[3].includes('--override_user_agent_name'), true)
   assert.deepEqual(inits()[3].clientInfo, { name: 'antigravity', version: '1.5.5' })
   assert.equal(existsSync(join(home, 'config', 'plugins', 'dsh-bridge', 'agents', 'dsh-bridge.md')), true)
@@ -753,10 +733,10 @@ test('native built-in permission denial that aborts session/prompt with zero tex
         abortOnReject: true,
       },
     },
-    // Round 2 (in-place continuation in the SAME ACP session): receives [HARNESS_SANDBOX_NOTICE] and explains cleanly.
+    // The same ACP session gets a notice to use DSH tools.
     {
-      thought: 'Adapting to workspace-write boundary.',
-      text: 'Write outside the workspace was blocked by sandbox policy; keeping changes inside the project.',
+      thought: 'Switching to harness tools.',
+      text: 'The built-in writer is disabled.',
     },
     // Turn 2 follow-up: reuses the exact same ACP session (dirty stayed false, rebuild: false).
     {
@@ -794,10 +774,12 @@ test('native built-in permission denial that aborts session/prompt with zero tex
     messages: turn1Msgs,
   }))
   assert.equal(finishOf(turn1).reason.kind, 'stop')
-  assert.equal(textOf(turn1), 'Write outside the workspace was blocked by sandbox policy; keeping changes inside the project.')
-  assert.equal(prompts().length, 2, 'initial prompt + 1 in-place sandbox refusal continuation')
+  assert.equal(textOf(turn1), 'The built-in writer is disabled.')
+  assert.equal(prompts().length, 2, 'initial prompt + 1 in-place tool refusal continuation')
   assert.equal(prompts()[0].session, prompts()[1].session, 'continuation stayed in the exact same ACP session')
-  assert.match(prompts()[1].text, /\[HARNESS_SANDBOX_NOTICE\].*write_file.*\/var\/empty\/blocked\.txt.*workspace-write/)
+  assert.match(prompts()[1].text, /\[HARNESS_TOOL_NOTICE\]/)
+  assert.match(prompts()[1].text, /write_file/)
+  assert.match(prompts()[1].text, /mcp_dsh_/)
 
   // Turn 2 continues incrementally with rebuild: false (session was NOT marked dirty or forgotten).
   const turn2Msgs = [
@@ -831,7 +813,9 @@ test('native built-in permission denial that aborts session/prompt with zero tex
     ],
   }))
   assert.equal(finishOf(roChunks).reason.kind, 'stop')
-  assert.match(textOf(roChunks), /Operation refused by DSH sandbox policy \(read-only\): write_file/)
+  assert.match(textOf(roChunks), /Built-in tool disabled: write_file/)
+  assert.equal(prompts().length, 6)
+  assert.deepEqual(callsOf(roChunks), [])
 })
 
 test('changing engineMode or promptCloak mid-turn ends the in-flight step with TRANSPORT instead of hanging', { timeout: 20_000 }, async () => {
@@ -876,7 +860,7 @@ test('changing engineMode or promptCloak mid-turn ends the in-flight step with T
   assert.equal(finishOf(recovered).reason.kind, 'stop')
 })
 
-test('isolated native account receives real OS homedir and wait_agent guidance while system account omits isolated home notice', async () => {
+test('native accounts receive DSH agent guidance without a HOME override', async () => {
   const projectDir = makeTempDir('agy-native-home-')
   const isolatedAccountHome = makeTempDir('agy-isolated-acc-')
   const isolated = makeRuntime({
@@ -897,10 +881,10 @@ test('isolated native account receives real OS homedir and wait_agent guidance w
   }))
   assert.equal(finishOf(isoRes).reason.kind, 'stop')
   const isoSys = isolated.prompts()[0].system
-  const realHome = homedir()
-  assert.ok(isoSys.includes(`\`${realHome}\``), 'isolated account prompt names real OS home')
-  assert.ok(isoSys.includes(`\`HOME=${realHome}\``), 'isolated account prompt shows HOME override')
-  assert.match(isoSys, /`mcp_dsh_wait_agent`[\s\S]*`mcp_dsh_subagent`/)
+  assert.ok(!isoSys.includes(`\`${homedir()}\``))
+  assert.doesNotMatch(isoSys, /HOME=|isolated account cache directory/)
+  assert.match(isoSys, /mcp_dsh_wait_agent/)
+  assert.match(isoSys, /mcp_dsh_subagent/)
 
   const sysRun = makeRuntime({ config: { engineMode: 'native', promptCloak: false } })
   const sysRes = await collect(sysRun.adapter.stream({
@@ -911,6 +895,100 @@ test('isolated native account receives real OS homedir and wait_agent guidance w
   }))
   assert.equal(finishOf(sysRes).reason.kind, 'stop')
   const sysPrompt = sysRun.prompts()[0].system
-  assert.doesNotMatch(sysPrompt, /isolated account cache directory/)
-  assert.match(sysPrompt, /`mcp_dsh_wait_agent`[\s\S]*`mcp_dsh_subagent`/)
+  assert.doesNotMatch(sysPrompt, /HOME=|isolated account cache directory/)
+  assert.match(sysPrompt, /mcp_dsh_wait_agent/)
+  assert.match(sysPrompt, /mcp_dsh_subagent/)
+})
+
+test('a native reviewer can run beside a parked command with its own system instructions and no MCP tools', async () => {
+  const { adapter, prompts, mcps, runtime } = makeRuntime({
+    plan: [
+      { tool: { name: 'bash', args: { command: 'pwd' } } },
+      { text: '{"decision":"deny","risk":"high","reason":"test rejection"}' },
+    ],
+  })
+  const base = { provider: 'antigravity', model: 'gemini-4-argon' }
+  const request = { ...base, sessionId: 'review-me', messages: [user('u1', 'Show the current directory.')], tools: [schema('bash')] }
+  const pending = await collect(adapter.stream(request))
+  const [call] = callsOf(pending)
+  assert.equal(call.name, 'bash')
+  const system = 'Review the proposed operation and return a JSON verdict only.'
+  const verdict = await collect(adapter.stream({
+    ...base, system, messages: [{ role: 'user', content: [{ type: 'text', text: 'Review pwd' }] }],
+  }))
+  assert.equal(JSON.parse(textOf(verdict)).decision, 'deny')
+  assert.equal(prompts()[1].system, system)
+  assert.equal(prompts()[1].text, 'Review pwd')
+  assert.deepEqual(prompts()[1].tools, [])
+  assert.equal(mcps()[1].url, undefined)
+  assert.notEqual(prompts()[0].session, prompts()[1].session)
+  assert.equal(runtime.status().activeTurns, 1)
+  const result = await collect(adapter.stream({
+    ...request, messages: [...request.messages, assistantFrom('a1', pending),
+      { ...toolMsg('t1', call.id, 'ACCESS_REVIEW_DENIED'), isError: true }],
+  }))
+  assert.match(textOf(result), /ACCESS_REVIEW_DENIED/)
+  assert.deepEqual(callsOf(result), [])
+})
+
+test('only a provider taking over this native tool result releases its parked ACP prompt', async () => {
+  const { runtime, adapter } = makeRuntime({ config: { maxLiveSessions: 1 } })
+  const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'switch', tools: [schema('bash')] }
+  const input = user('u1', 'CALL bash {"command":"pwd"}')
+  const pending = await collect(adapter.stream({ ...base, messages: [input] }))
+  const [call] = callsOf(pending)
+  const messages = [input, assistantFrom('a', pending), toolMsg('t', call.id, '/project')]
+  const other = { provider: 'other', sessionId: base.sessionId, messages }
+  for (const irrelevant of [
+    { ...other, sessionId: 'unrelated' },
+    { ...other, purpose: 'summary' },
+    { ...other, provider: base.provider },
+    { ...other, messages: [input] },
+  ]) {
+    runtime.releaseOnHandoff(irrelevant)
+    assert.equal(runtime.status().activeTurns, 1)
+  }
+  runtime.releaseOnHandoff(other)
+  assert.equal(runtime.status().activeTurns, 0)
+  const next = await collect(adapter.stream({ ...base, sessionId: 'another', messages: [user('u2', 'Hello')] }))
+  assert.equal(finishOf(next).reason.kind, 'stop')
+})
+
+test('native never reloads pre-fork bindings even when the transcript and cwd match', async () => {
+  const first = makeRuntime()
+  const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'legacy', tools: [schema('read')] }
+  const input = user('u1', 'Original message')
+  const output = await collect(first.adapter.stream({ ...base, messages: [input] }))
+  await first.runtime.dispose()
+  const file = join(first.home, 'session-index.json')
+  const index = JSON.parse(readFileSync(file, 'utf8'))
+  assert.equal(index.legacy.nativeAgent, 'dsh-native')
+  delete index.legacy.nativeAgent
+  index.legacy.advertisedTools = []
+  writeFileSync(file, JSON.stringify(index))
+  const second = makeRuntime({ config: { home: first.home } })
+  await collect(second.adapter.stream({ ...base, messages: [input, assistantFrom('a1', output), user('u2', 'Continue')] }))
+  assert.equal(second.mcps()[0].op, 'new')
+  assert.ok(second.prompts()[0].tools.includes('read'))
+  assert.match(second.prompts()[0].text, /<dsh_history>[\s\S]*Original message/)
+})
+
+test('isolated ACP denies local operations even without an ACP prompt, without changing user CLI permissions', () => {
+  const home = makeTempDir('agy-acp-policy-')
+  const userHome = makeTempDir('agy-user-policy-')
+  const cliFile = join(userHome, '.gemini', 'antigravity-cli', 'settings.json')
+  const acpFile = join(home, 'agy', 'settings.json')
+  const permissions = { allow: ['command(git)'], deny: ['mcp(foreign/*)'], ask: ['mcp(dsh/*)'] }
+  for (const file of [cliFile, acpFile]) {
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, JSON.stringify({ permissions }))
+  }
+  prepareHome(home, userHome)
+  prepareHome(home, userHome)
+  const read = file => JSON.parse(readFileSync(file, 'utf8')).permissions
+  assert.deepEqual(read(cliFile), permissions)
+  assert.deepEqual(read(acpFile), {
+    ...permissions,
+    deny: [...permissions.deny, 'read_file(*)', 'write_file(*)', 'command(*)', 'unsandboxed(*)', 'read_url(*)', 'execute_url(*)'],
+  })
 })

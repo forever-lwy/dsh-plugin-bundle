@@ -15,7 +15,7 @@ import { LlmError, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { AcpPromptResult, AcpSessionUpdate } from './acp-process.ts'
 import type { BridgeTool, BridgeToolResult } from './mcp-bridge.ts'
-import { AGENT_TOOL_PREFIX, CALL_TOOL_NAME, type NativeSandboxMode } from './history.ts'
+import { AGENT_TOOL_PREFIX, CALL_TOOL_NAME } from './history.ts'
 import { labeled } from './labels.ts'
 import type { StepUsageBatch, StepUsageSample } from './usage-db.ts'
 import { AsyncQueue, deferred, type Deferred } from './util.ts'
@@ -259,7 +259,6 @@ export interface ParkedCall {
 export interface NativePermissionDenial {
   readonly tool: string
   readonly reason: string
-  readonly sandboxMode: NativeSandboxMode
 }
 
 /** One MCP tool permission refusal observed during an ACP turn. */
@@ -621,7 +620,7 @@ export interface PumpHost {
   holdZeroThoughtText?: boolean
   /** Send one continuation prompt in the same session; resolves with its result. */
   continuePrompt(): Promise<AcpPromptResult>
-  /** Send one in-place sandbox-policy refusal notice in the same session when `agy` aborts a turn after denying a built-in tool. */
+  /** Send one in-place tool routing notice in the same session when `agy` aborts a turn after denying a built-in tool. */
   continueAfterPermissionDenial?(denials: readonly NativePermissionDenial[]): Promise<AcpPromptResult>
   /** Request cancellation of the running turn. */
   cancel(): void
@@ -826,7 +825,7 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
         yield * flushHeldText()
         if (stop === 'end_turn' && !turn.produced && turn.lastNativeDenial !== undefined) {
           const d = turn.lastNativeDenial
-          const fallback = `Operation refused by DSH sandbox policy (${d.sandboxMode}): ${d.tool} (${d.reason}).`
+          const fallback = `Built-in tool disabled: ${d.tool}. ${d.reason}`
           turn.produced = true
           emittedVisibleText = true
           yield * append('text', fallback)

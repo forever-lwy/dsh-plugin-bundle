@@ -3,5 +3,5 @@
 # are edited live from the Plugins settings page.
 - insert:
     - id: llm-antigravity-acp
-      name: dsh-llm-antigravity-acp
+      name: "@forever-lwy/dsh-llm-antigravity-acp"
       inject: [llm, subprocess]

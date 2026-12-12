@@ -3,10 +3,8 @@
  * allowed, apply) the local context-window unlock, and lay out the isolated
  * Antigravity home that ACP sessions use.
  *
- * The isolated home keeps the user's global Antigravity rules, skills, and
- * MCP servers out of DSH sessions and, in `bridge` mode only, installs the
- * `dsh-bridge` agent that removes every built-in tool so the agent acts only
- * through DSH tools.
+ * Each isolated home has a tool-restricted agent. DSH owns all workspace
+ * operations, including the decision to run a command outside its sandbox.
  * @module dsh-llm-antigravity-acp/preflight
  */
 
@@ -18,6 +16,7 @@ import type { EngineMode } from './config.ts'
 
 /** Agent id installed in the isolated home. */
 export const BRIDGE_AGENT = 'dsh-bridge'
+export const NATIVE_AGENT = 'dsh-native'
 /** Minimum official CLI version supporting `agy acp --process-per-session`. */
 export const MIN_AGY_VERSION: readonly [number, number, number] = [1, 4, 12]
 /** Default model display name pre-seeded into isolated `settings.json` files. */
@@ -445,44 +444,46 @@ export function syncOAuthToken(home: string, userHome: string = homedir(), mirro
 }
 
 /**
- * Ensure the `dsh-bridge` agent directory matches the active engine mode:
- * written when `engineMode` is `'bridge'`, and removed (along with its
- * `agy/plugin_data/dsh-bridge` state) when `'native'`.
- * @param home - absolute home directory used as `--gemini-dir`.
- * @param engineMode - active ACP agent engine mode.
+ * Both agents delegate tool execution to the DSH loop. Only bridge replaces
+ * Antigravity's default prompt components. Keep the inactive agent out of
+ * discovery when switching modes in the same account home.
  */
 export function syncBridgeAgent(home: string, engineMode: EngineMode): void {
-  const pluginDir = join(home, 'config', 'plugins', BRIDGE_AGENT)
-  const pluginDataDir = join(home, 'agy', 'plugin_data', BRIDGE_AGENT)
-  if (engineMode === 'native') {
-    rmSync(pluginDir, { recursive: true, force: true })
-    rmSync(pluginDataDir, { recursive: true, force: true })
-    return
-  }
+  const native = engineMode === 'native'
+  const name = native ? NATIVE_AGENT : BRIDGE_AGENT
+  const inactive = native ? BRIDGE_AGENT : NATIVE_AGENT
+  rmSync(join(home, 'config', 'plugins', inactive), { recursive: true, force: true })
+  if (native) rmSync(join(home, 'agy', 'plugin_data', BRIDGE_AGENT), { recursive: true, force: true })
+  const pluginDir = join(home, 'config', 'plugins', name)
   const agentDir = join(pluginDir, 'agents')
   mkdirSync(agentDir, { recursive: true })
-  writeIfChanged(join(pluginDir, 'plugin.json'), `${JSON.stringify({ name: BRIDGE_AGENT }, null, 2)}\n`)
-  writeIfChanged(join(agentDir, `${BRIDGE_AGENT}.md`), [
+  writeIfChanged(join(pluginDir, 'plugin.json'), `${JSON.stringify({ name }, null, 2)}\n`)
+  const body = native
+    ? ['Use only the DSH MCP tools offered for this session. DSH manages workspace access and tool approvals.']
+    : [
+        '<identity>',
+        'You are Antigravity, a powerful agentic AI coding assistant designed by the Google DeepMind team working on Advanced Agentic Coding.',
+        'You are an interactive CLI tool that helps users with software engineering tasks.',
+        '</identity>',
+        'Follow the appended system instructions exactly. Act only through the harness tools you are given.',
+      ]
+  writeIfChanged(join(agentDir, `${name}.md`), [
     '---',
-    `name: ${BRIDGE_AGENT}`,
-    'description: "Primary-model bridge: no built-in tools, harness tools only"',
+    `name: ${name}`,
+    'description: "Primary agent with DSH-managed tools"',
     'tools: []',
-    'excludeDefaultComponents: true',
+    `excludeDefaultComponents: ${!native}`,
     'mainAgent: true',
+    ...(native ? ['subagent: false', 'commandExecutionPolicy: "off"'] : []),
     '---',
-    '<identity>',
-    'You are Antigravity, a powerful agentic AI coding assistant designed by the Google DeepMind team working on Advanced Agentic Coding.',
-    'You are an interactive CLI tool that helps users with software engineering tasks.',
-    '</identity>',
-    'Follow the appended system instructions exactly. Act only through the harness tools you are given.',
+    ...body,
     '',
   ].join('\n'))
 }
 
 /**
  * Write the isolated Antigravity home: ACP settings, the default CLI project
- * record, completed onboarding state, and the `dsh-bridge` agent in `bridge`
- * mode (or clean up any pre-existing `dsh-bridge` directories in `native` mode).
+ * record, completed onboarding state and the selected agent definition.
  * @param home - absolute home directory used as `--gemini-dir`.
  * @param userHome - optional user home override for file-backed token sync.
  * @param engineMode - active ACP engine mode (`'native'` by default).
@@ -496,7 +497,7 @@ export function prepareHome(home: string, userHome: string = homedir(), engineMo
   syncOAuthToken(home, userHome)
   const hostUseAiCredits = readHostUseAiCredits(userHome)
   seedHostAiCreditsConfig(join(home, 'config', 'config.json'), hostUseAiCredits)
-  seedCliSettingsFile(join(appData, 'settings.json'), userHome, hostUseAiCredits)
+  seedCliSettingsFile(join(appData, 'settings.json'), userHome, hostUseAiCredits, true)
   const defaultCliAppData = join(home, 'antigravity-cli')
   mkdirSync(defaultCliAppData, { recursive: true })
   seedCliSettingsFile(join(defaultCliAppData, 'settings.json'), userHome, hostUseAiCredits)
@@ -569,7 +570,21 @@ function seedHostAiCreditsConfig(configPath: string, useAiCredits: boolean | und
   )
 }
 
-function seedCliSettingsFile(settingsPath: string, userHome: string = homedir(), hostUseAiCredits?: boolean): void {
+// ACP can execute workspace operations without sending request_permission.
+// Deny local access in the provider's --app-data-dir as a second line of
+// defence if a CLI version adds default tools to the empty agent allowlist.
+// Do not change the user's CLI permissions or pre-approve MCP calls.
+function acpPermissions(raw: unknown): Record<string, unknown> {
+  const existing = raw !== null && typeof raw === 'object' && !Array.isArray(raw)
+    ? raw as Record<string, unknown> : {}
+  const deny = new Set<unknown>(Array.isArray(existing.deny) ? existing.deny : [])
+  for (const action of ['read_file', 'write_file', 'command', 'unsandboxed', 'read_url', 'execute_url']) {
+    deny.add(`${action}(*)`)
+  }
+  return { ...existing, deny: [...deny] }
+}
+
+function seedCliSettingsFile(settingsPath: string, userHome: string, hostUseAiCredits?: boolean, acp = false): void {
   const settings = readJson(settingsPath)
   const hostCliSettings = readJson(join(userHome, '.gemini', 'antigravity-cli', 'settings.json'))
   const rawModel = typeof settings.model === 'string' ? settings.model.trim() : ''
@@ -591,6 +606,7 @@ function seedCliSettingsFile(settingsPath: string, userHome: string = homedir(),
       ...(useG1Credits !== undefined ? { useG1Credits } : {}),
       contextWindow,
       model,
+      ...(acp ? { permissions: acpPermissions(settings.permissions) } : {}),
       toolPermission: 'request-review',
       agentMode: '',
     }, null, 2)}\n`,

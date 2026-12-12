@@ -14,7 +14,7 @@ import type { QuotaSnapshot } from './quota.ts'
 import type { AntigravityRuntime, LiveOverrides, RuntimeStatus } from './runtime.ts'
 
 /** Package name used for Typert descriptor identities. */
-export const PACKAGE_NAME = 'dsh-llm-antigravity-acp'
+export const PACKAGE_NAME = '@forever-lwy/dsh-llm-antigravity-acp'
 /** Cordis service key and wire namespace. */
 export const SERVICE_NAME = 'antigravityAcp'
 

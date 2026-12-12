@@ -17,7 +17,7 @@ import type { AcpConfigOption, AcpPermissionOutcome, AcpPermissionRequest, AcpPr
 import { nearestEffort } from './catalog.ts'
 import { EFFORTS, type Effort, type EngineMode } from './config.ts'
 import type { AcpTurn } from './conversation.ts'
-import { bridgeSystemPrompt, MCP_SERVER_NAME, nativeBridgeSystemPrompt, type AcpPromptBlock, type NativeSandboxMode } from './history.ts'
+import { bridgeSystemPrompt, MCP_SERVER_NAME, nativeBridgeSystemPrompt, type AcpPromptBlock } from './history.ts'
 import { labeled } from './labels.ts'
 import type { BridgeTool } from './mcp-bridge.ts'
 import type { RouteHealth } from './route-health.ts'
@@ -47,10 +47,6 @@ export interface Conversation {
   promptCloak: boolean | undefined
   /** Working directory this ACP session was bound to on `session/new` or `session/load`. */
   sessionCwd: string | undefined
-  /** File sandbox mode extracted from `runtime-context` for native built-in tool checks. */
-  sandboxMode: NativeSandboxMode | undefined
-  /** Writable roots allowed under `workspace-write` for native built-in edit tools. */
-  writableRoots: readonly string[]
   configOptions: AcpConfigOption[]
   systemHash: string | undefined
   advertisedTools: BridgeTool[]
@@ -131,9 +127,6 @@ export function permissionState(conv: Conversation): PermissionGateState {
     tenantKey: conv.tenantKey,
     turnLive: conv.turn !== undefined && !conv.turn.finished,
     engineMode: conv.engineMode ?? 'bridge',
-    sandboxMode: conv.sandboxMode,
-    sessionCwd: conv.sessionCwd,
-    writableRoots: conv.writableRoots,
     reportedToolCalls: conv.reportedToolCalls,
     advertisedToolNames: conv.advertisedToolNames,
   }
@@ -249,8 +242,6 @@ export interface BridgeMountPort {
   system: string
   /** Rendered tool contracts appended to the agent system prompt. */
   toolContracts: string
-  /** Real OS user home directory when the account runs under an isolated `$HOME`, omitted for the system account. */
-  userHome?: string
   registerTenant(tenantKey: string, conv: Conversation): void
   observeConfigOptions(options: AcpConfigOption[]): void
   permission(request: AcpPermissionRequest): AcpPermissionOutcome | undefined
@@ -267,7 +258,12 @@ export interface BridgeMountPort {
  * @returns the MCP endpoints, the system prompt suffix, and the session listener.
  */
 export function mountBridge(conv: Conversation, port: BridgeMountPort): BridgeMount {
-  const attachMcp = conv.advertisedTools.length > 0 || conv.purpose === MAIN_PURPOSE
+  const mode = port.engineMode ?? conv.engineMode ?? 'bridge'
+  // A one-shot model reviewer must not get a bridge back to the tools it
+  // is judging. Named main sessions need it for dynamic tool additions.
+  const toolFree = mode === 'native' && conv.advertisedTools.length === 0
+    && (conv.dshSessionId === undefined || conv.purpose !== MAIN_PURPOSE)
+  const attachMcp = !toolFree && (conv.advertisedTools.length > 0 || conv.purpose === MAIN_PURPOSE)
   const tenantKey = attachMcp ? randomBytes(16).toString('hex') : undefined
   const tenantSecret = tenantKey !== undefined ? randomBytes(24).toString('hex') : undefined
   const mcpServers: McpServerEntry[] = tenantKey !== undefined && tenantSecret !== undefined
@@ -289,10 +285,10 @@ export function mountBridge(conv: Conversation, port: BridgeMountPort): BridgeMo
     },
     onPermission: request => port.permission(request),
   }
-  const mode = port.engineMode ?? conv.engineMode ?? 'bridge'
+  if (toolFree) return { mcpServers, systemAppend: port.system, listener }
   const cloak = port.promptCloak ?? conv.promptCloak ?? false
   const systemAppend = mode === 'native'
-    ? nativeBridgeSystemPrompt(port.system, port.toolContracts, conv.sessionCwd, cloak, port.userHome)
+    ? nativeBridgeSystemPrompt(port.system, port.toolContracts, conv.sessionCwd, cloak)
     : bridgeSystemPrompt(port.system, port.toolContracts, cloak)
   return { mcpServers, systemAppend, listener }
 }

@@ -16,6 +16,7 @@ import {
   readAccountOAuthCredential,
 } from '../lib/cloudcode.js'
 import { PassThrough } from 'node:stream'
+import { markAgentLoopRequest } from '@deepseek-ai/dsh-llm'
 import { groupForModel, parseUsage } from '../lib/quota.js'
 import { AcpProcess } from '../lib/acp-process.js'
 import { apply as applyAntigravity } from '../lib/index.js'
@@ -506,8 +507,13 @@ test('AcpProcess.stop() awaits child exit and apply() withdraws adapter and remo
 
   const order = []
   const disposers = []
+  let streamHook
   const ctx = {
     fiber: {},
+    on(event, listener) {
+      assert.equal(event, 'llm/stream')
+      streamHook = listener
+    },
     logger: { info() {}, warn() {} },
     emit() {},
     get(key) {
@@ -560,6 +566,9 @@ test('AcpProcess.stop() awaits child exit and apply() withdraws adapter and remo
     accounts: [],
     configVersion: 2,
   })
+  const request = markAgentLoopRequest(Object.freeze({ provider: 'other', sessionId: 'unrelated', messages: [] }))
+  const upstream = []
+  assert.equal(streamHook(request, () => upstream), upstream)
   for (const d of disposers.reverse()) {
     await d()
   }

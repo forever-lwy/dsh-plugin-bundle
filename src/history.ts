@@ -77,15 +77,9 @@ export interface SplitRequest {
   messages: readonly RequestMessage[]
 }
 
-/** File sandbox modes reported by DSH `sandbox:policy` runtime-context snapshots. */
-export type NativeSandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access'
-
-/** Workspace directory, sandbox policy, and team identity extracted from `runtime-context`. */
+/** Context for agy's prompt and cwd only. DSH enforces permissions at execution. */
 export interface NativeSessionContext {
   cwd?: string
-  sandboxMode?: NativeSandboxMode
-  workspaceRoot?: string
-  additionalWritableRoots?: string[]
   teamIdentity?: string
 }
 
@@ -212,40 +206,6 @@ function parseWorkingDirectory(text: string): string | undefined {
   return bare?.[1] !== undefined && bare[1].trim().length > 0 ? bare[1].trim() : undefined
 }
 
-function parseSandboxPolicy(text: string): Pick<NativeSessionContext, 'sandboxMode' | 'workspaceRoot' | 'additionalWritableRoots'> {
-  const modeMatch = /\bCurrent DSH file policy:\s*(read-only|workspace-write|danger-full-access)\b/.exec(text)
-  if (modeMatch?.[1] === undefined) return {}
-  const sandboxMode = modeMatch[1] as NativeSandboxMode
-  let workspaceRoot: string | undefined
-  const rootMatch = /\bunder the session workspace:\s*("(?:\\.|[^"\\])*")/.exec(text)
-  if (rootMatch?.[1] !== undefined) {
-    try {
-      const parsed: unknown = JSON.parse(rootMatch[1])
-      if (typeof parsed === 'string' && parsed.length > 0) workspaceRoot = parsed
-    } catch {
-      // Ignore malformed workspace string.
-    }
-  }
-  let additionalWritableRoots: string[] | undefined
-  const extraMatch = /\bAdditional writable directories:\s*(\[(?:\s*"(?:\\.|[^"\\])*"\s*,?)*\])/.exec(text)
-  if (extraMatch?.[1] !== undefined) {
-    try {
-      const parsed: unknown = JSON.parse(extraMatch[1])
-      if (Array.isArray(parsed)) {
-        const dirs = parsed.filter((item): item is string => typeof item === 'string' && item.length > 0)
-        if (dirs.length > 0) additionalWritableRoots = dirs
-      }
-    } catch {
-      // Ignore malformed writable directory list.
-    }
-  }
-  return {
-    sandboxMode,
-    ...(workspaceRoot !== undefined ? { workspaceRoot } : {}),
-    ...(additionalWritableRoots !== undefined ? { additionalWritableRoots } : {}),
-  }
-}
-
 function parseFallbackTeamIdentity(text: string): string | undefined {
   const paragraphs = stripSystemReminderEnvelope(text)
     .split(/\n\s*\n/)
@@ -259,6 +219,7 @@ function parseRuntimeContextMessage(message: RequestMessage): {
   cleared: boolean
   isSnapshot: boolean
   entry: NativeSessionContext
+  policyText?: string
 } {
   const rawText = stripSystemReminderEnvelope(textOf(message.content))
   if (/^Current runtime context:\s*none\b/i.test(rawText)) {
@@ -268,8 +229,8 @@ function parseRuntimeContextMessage(message: RequestMessage): {
   const sections = Array.isArray(source?.sections) ? source.sections as { name?: unknown; text?: unknown }[] : undefined
   const isSnapshot = source?.form === 'snapshot' || /This snapshot supersedes earlier runtime-context snapshots/i.test(rawText)
   let cwd: string | undefined
-  let policy: Pick<NativeSessionContext, 'sandboxMode' | 'workspaceRoot' | 'additionalWritableRoots'> = {}
   let teamIdentity: string | undefined
+  let policyText: string | undefined
 
   if (sections !== undefined) {
     for (const sec of sections) {
@@ -278,8 +239,9 @@ function parseRuntimeContextMessage(message: RequestMessage): {
       if (sec.name === 'working-directory:current') {
         cwd = parseWorkingDirectory(secText) ?? cwd
       } else if (sec.name === 'sandbox:policy') {
-        const parsed = parseSandboxPolicy(secText)
-        if (parsed.sandboxMode !== undefined) policy = parsed
+        // Relay DSH's own guidance, including escalation instructions.
+        // This is display text, never an authorization decision.
+        policyText = secText.trim()
       } else if (sec.name === 'team:identity') {
         const trimmed = secText.trim()
         if (trimmed.length > 0) teamIdentity = trimmed
@@ -287,22 +249,24 @@ function parseRuntimeContextMessage(message: RequestMessage): {
     }
   }
   cwd ??= parseWorkingDirectory(rawText)
-  if (policy.sandboxMode === undefined) policy = parseSandboxPolicy(rawText)
-  if (sections === undefined) teamIdentity ??= parseFallbackTeamIdentity(rawText)
+  if (sections === undefined) {
+    teamIdentity = parseFallbackTeamIdentity(rawText)
+    policyText = rawText.split('\n').find(line => line.startsWith('Current DSH file policy:'))
+  }
 
   return {
     cleared: false,
     isSnapshot,
+    ...(policyText ? { policyText } : {}),
     entry: {
       ...(cwd !== undefined ? { cwd } : {}),
-      ...policy,
       ...(teamIdentity !== undefined ? { teamIdentity } : {}),
     },
   }
 }
 
 /**
- * Extract the effective working directory, sandbox policy, and optional team
+ * Extract the effective working directory and optional team
  * identity from DSH `runtime-context` messages (latest snapshot wins).
  * @param messages - request messages.
  * @returns the extracted session context facts.
@@ -320,12 +284,7 @@ export function extractNativeSessionContext(messages: readonly RequestMessage[])
       state = { ...parsed.entry }
       continue
     }
-    const merged: NativeSessionContext = { ...state, ...parsed.entry }
-    if (parsed.entry.sandboxMode !== undefined && parsed.entry.sandboxMode !== 'workspace-write') {
-      delete merged.workspaceRoot
-      delete merged.additionalWritableRoots
-    }
-    state = merged
+    state = { ...state, ...parsed.entry }
   }
   return state
 }
@@ -333,14 +292,16 @@ export function extractNativeSessionContext(messages: readonly RequestMessage[])
 /**
  * Prepare a DSH request for `engineMode: 'native'`: drop DSH's internal
  * agent-loop system prompt and `runtime-context` snapshots (keeping only
- * `team:identity` when present), lift initial `AGENTS.md` instructions into
- * `rulesText`, and extract the workspace `cwd` and sandbox policy.
+ * `sandbox:policy` and `team:identity` when present), lift initial `AGENTS.md` instructions into
+ * `rulesText`, and extract the workspace `cwd`.
  * @param options - the model request.
  * @returns the extracted workspace rules, filtered messages, and session context.
  */
 export function prepareNativeRequest(options: GenerateOptions): PreparedNativeRequest {
   const sessionContext = extractNativeSessionContext(options.messages)
-  const rules: string[] = []
+  // Auxiliary callers such as dsh-auto-review pass a one-shot system prompt
+  // and request-only user input. Their instructions are the task itself.
+  const rules: string[] = options.system && options.sessionId === undefined ? [options.system] : []
   const remaining: RequestMessage[] = []
   let sawAssistant = false
   for (const message of options.messages) {
@@ -348,10 +309,9 @@ export function prepareNativeRequest(options: GenerateOptions): PreparedNativeRe
     if (message.role === 'assistant') sawAssistant = true
     if (collectLeadingInstructionRule(message, sawAssistant, rules)) continue
     if (message.role === 'user' && messageSourceKind(message) === 'runtime-context') {
-      const { entry } = parseRuntimeContextMessage(message)
-      if (entry.teamIdentity !== undefined && entry.teamIdentity.length > 0) {
-        remaining.push({ ...message, content: [{ type: 'text', text: entry.teamIdentity }] })
-      }
+      const { entry, policyText, cleared } = parseRuntimeContextMessage(message)
+      const notice = cleared ? textOf(message.content) : [policyText, entry.teamIdentity].filter(Boolean).join('\n\n')
+      if (notice) remaining.push({ ...message, content: [{ type: 'text', text: notice }] })
       continue
     }
     remaining.push(message)
@@ -431,31 +391,15 @@ export function bridgeSystemPrompt(system: string, toolContracts?: string, cloak
   return cloak ? cloakProse(sanitizeSystemPrompt(joined)) : joined
 }
 
-/**
- * Concise MCP extension instructions appended to the native Antigravity agent's
- * system prompt in `engineMode: 'native'`, leaving Antigravity's own `<identity>`
- * and built-in workspace tool instructions intact.
- * @param rulesText - lifted workspace `AGENTS.md` instructions (`<user_rules>`), if any.
- * @param toolContracts - optional full specifications for compacted MCP tools.
- * @param cwd - primary working directory of this session, when bound.
- * @param cloak - whether to rewrite known host sentences and insert zero-width spaces into prose.
- * @param userHome - real OS user home directory when the account runs under an isolated `$HOME`.
- * @returns the appended system prompt text.
- */
-export function nativeBridgeSystemPrompt(rulesText: string, toolContracts?: string, cwd?: string, cloak = false, userHome?: string): string {
-  const workspaceLine = cwd !== undefined && cwd.trim().length > 0
-    ? `Built-in tools (\`read_file\`, \`edit_file\`, \`write_file\`, \`run_command\`) operate directly in this session's primary workspace directory (\`${cwd.trim()}\`); if multiple workspaces are listed, treat \`${cwd.trim()}\` as the active workspace for relative paths, file inspection, editing, and shell execution.`
-    : 'Built-in tools (`read_file`, `edit_file`, `write_file`, `run_command`) operate directly in the current workspace directory; use them for file inspection, editing, and shell execution.'
-  const homeTrimmed = userHome?.trim()
-  const homeLine = homeTrimmed !== undefined && homeTrimmed.length > 0
-    ? `Shell environment: \`$HOME\` and \`~\` in \`run_command\` point to an isolated account cache directory; for the user's real home directory (e.g. \`.dsh\`, \`.ssh\`, user configs, or scripts expecting the real home), use \`${homeTrimmed}\` directly or prefix commands with \`HOME=${homeTrimmed}\`.`
-    : undefined
+/** Append workspace rules without replacing the native system prompt. */
+export function nativeBridgeSystemPrompt(rulesText: string, toolContracts?: string, cwd?: string, cloak = false): string {
   const preamble = [
-    workspaceLine,
-    ...(homeLine !== undefined ? [homeLine] : []),
-    'Tool execution efficiency: read files with `read_file` (`StartLine`/`EndLine` on large files) rather than `run_command` (`cat`/`head`/`sed`/inline scripts); keep each read-only `run_command` as one simple command (or a single pipe like `cmd | head`) and issue independent commands in parallel instead of chaining `;`, `&&`, `||`, or heredocs; set `WaitMsBeforeAsync: 10000` for commands expected to finish within a few seconds to avoid background `manage_task` polling; on network or remote-mounted paths, prefer one targeted search or remote execution call over repeated local directory scans.',
-    `Additional tools mounted on the \`${MCP_SERVER_NAME}\` MCP server (\`${AGENT_TOOL_PREFIX}<name>\`, or \`${AGENT_TOOL_PREFIX}${CALL_TOOL_NAME}\` with \`{"name":"<name>","arguments":{...}}\` when absent from direct declarations) provide subagent delegation, skills, todo tracking, user questions, deliverables, and workspace plugins.`,
-    `MCP agent-waiting tools (such as \`${AGENT_TOOL_PREFIX}wait_agent\`) wait only for DSH subagents spawned via \`${AGENT_TOOL_PREFIX}subagent\`; do not call them to wait for built-in \`run_command\` background tasks—rely on task completion notifications or \`manage_task\` instead.`,
+    'Only use tools offered by DSH for this request. DSH enforces workspace permissions, approvals and sandboxing and records tool calls and results in the conversation.',
+    ...(cwd ? [`Current workspace: ${JSON.stringify(cwd)}. Use DSH tools for relative paths and working directory changes.`] : []),
+    'For file operations use `mcp_dsh_read`, `mcp_dsh_glob`, `mcp_dsh_grep`, `mcp_dsh_edit` or `mcp_dsh_write` when available. Page large reads using offset and limit (e.g. 160 lines).',
+    'Use `mcp_dsh_bash` for commands and DSH job tools for background jobs. Use `mcp_dsh_wait_agent` for agents spawned by `mcp_dsh_subagent`.',
+    `Use \`${AGENT_TOOL_PREFIX}${CALL_TOOL_NAME}\` with \`{"name":"<name>","arguments":{...}}\` for dynamically enabled DSH tools without a direct declaration.`,
+    'Follow the current DSH sandbox policy. If a tool explicitly offers escalation, use its permission and justification fields to request approval. Respect approval denials and never bypass them.',
     'When the first user message contains a `<dsh_history>` block, continue from the newest input after it without repeating completed actions.',
   ].join('\n')
   const parts = [preamble]
@@ -463,7 +407,7 @@ export function nativeBridgeSystemPrompt(rulesText: string, toolContracts?: stri
     parts.push(`<user_rules>\n${rulesText.trim()}\n</user_rules>`)
   }
   if (toolContracts !== undefined && toolContracts.trim().length > 0) {
-    parts.push(`<mcp_tool_contracts>\nFull specifications for MCP extension tools whose schemas were compacted for eager loading:\n\n${toolContracts.trim()}\n</mcp_tool_contracts>`)
+    parts.push(`<mcp_tool_contracts>\nFull specifications for DSH tools whose schemas were compacted for eager loading:\n\n${toolContracts.trim()}\n</mcp_tool_contracts>`)
   }
   const joined = parts.join('\n\n')
   return cloak ? cloakProse(sanitizeSystemPrompt(joined)) : joined

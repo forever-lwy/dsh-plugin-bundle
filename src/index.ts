@@ -11,6 +11,7 @@
 
 import { homedir } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
+import { isAgentLoopRequest } from '@deepseek-ai/dsh-llm'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { accountVisibleModels, cliEnv, pluginHome } from './accounts.ts'
 import { AntigravityAdapter } from './adapter.ts'
@@ -259,6 +260,12 @@ export function apply(ctx: Context, config: Config): void {
   let disposed = false
   let warmupTask: Promise<void> | undefined
 
+  // A provider switch can happen between an assistant/tool-call and the
+  // next model step, when this adapter would otherwise never be resumed.
+  ctx.on('llm/stream', (options, next) => {
+    if (isAgentLoopRequest(options)) runtime.releaseOnHandoff(options)
+    return next()
+  })
   registerRemote(ctx)
   ctx.effect(function* () {
     yield async () => {
