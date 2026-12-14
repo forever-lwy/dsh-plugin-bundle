@@ -28,7 +28,7 @@ flowchart LR
 | 客户端标识 | `native`（Antigravity 原生提示）下 ACP `clientInfo` 为 `{ name: "deepseek-harness", version: "<插件版本>" }`，不传 `--override_user_agent_name`，由 `agy` 使用自身默认 `User-Agent`；`bridge`（DSH 提示）下 `clientInfo` 使用 `antigravity` 与 `agy --version` 的 `major.minor.patch`（读不到时为 `1.5.5`），并传 `--override_user_agent_name antigravity` |
 | 隔离 | 独立 `--gemini-dir`（默认 `$DSH_HOME/storages/antigravity-acp`，启动时自动从旧 `$DSH_HOME/cache/antigravity-acp` 迁出有效账号目录与索引），预置 `settings.json` 默认 `"Gemini 4 Hydrogen (High)"` 与 `"512K"`（解锁后由 ACP 使用默认窗口，移除插件预填的 512K 限制），并从本机 `~/.gemini/config/config.json`（`userSettings.useAiCredits`）与 `~/.gemini/antigravity-cli/settings.json` 同步 Google One AI Credits 开关；预置 `config/projects/default-cli-project.json`（消除每步的 `project_store_get_file_missing`）与 `agy/cache`、`antigravity-cli/cache` 下已完成的 `onboarding.json`。根据模式加载 `dsh-native` 或 `dsh-bridge`，每个账号的登录状态和设置位于独立目录 |
 | 智能体模式 | 配置项 `engineMode` 控制系统提示和会话工作目录，见下文[智能体模式](#智能体模式) |
-| 工具 | DSH 工具经每会话独立的 MCP 端点暴露为 `mcp_dsh_<name>`，超出 eager 阈值的工具完整描述同步写入 `<mcp_tool_contracts>` 或 `<harness_tool_contracts>`；声明 `toolUpdate: in-history`，中途动态增删工具通过 `<harness_tool_update>` 与 `dsh_call_tool` 原地执行，让同一 ACP 会话的前缀保持稳定 |
+| 工具 | 每个会话有独立的 DSH MCP 端点。常用工具直接声明为 `mcp_dsh_<name>`，其余工具支持按需调用。压缩过的工具描述同步写入 `<mcp_tool_contracts>` 或 `<harness_tool_contracts>`。会话中途通过 `<harness_tool_update>` 通知工具变化，新增工具可通过 `dsh_call_tool` 调用 |
 | 长时工具 | agy 对单次 MCP 调用有 180 秒上限且 Gemini 隐式缓存存在空闲 TTL；默认超过 85 秒（`relayAfterMs`）的调用先返回“仍在运行”提示，模型调用 `dsh_await_result` 继续等待同一结果并刷新缓存活跃度，DSH 侧只看到一次工具调用 |
 | 历史 | 同一 DSH 会话持续复用同一 ACP 会话，并在 `session-index.json` 持久化绑定，空闲回收或 DSH 重启后经原生 `session/load` 恢复原 SQLite 会话与 `thoughtSignature`；在上下文压缩、切换提供商或历史改写时以 `<dsh_history>` 转录重建（解锁时预算 2.2MB，未解锁时 160KB） |
 | 系统提示 | 首次经 `_meta.antigravity.systemPrompt.append` 注入，同时将首轮 `AGENTS.md`（`agent-instructions`）提升至 `<user_rules>` 系统级槽位；`native` 默认保留沙箱说明和团队身份等会话信息，可另行追加 DSH 系统提示。`bridge` 和启用追加的 `native` 以 `<system_update>` 增量发送后续系统提示更新。`bridge` 模式的隔离 agent 带 Antigravity `<identity>` 头。`bridge`（DSH 提示）模式下默认开启「提示词混淆」（`promptCloak: true`，可在设置页关闭），在送出前改写已知特征英文句（`@` 路径说明、Harness 身份句、RFC 2119 首行、Web GUI 段落的 `The browser provides no implicit DOM…` 句），并在系统提示词与工具描述的 5 字母以上英文散文词中插入零宽空格；`native`（Antigravity 原生提示）模式下强制不做混淆、原样发送，并在设置页隐藏该开关；工具名、`mcp_dsh_` 前缀、参数名、代码片段和路径始终保持原样 |
@@ -45,17 +45,24 @@ flowchart LR
 | 提示词混淆 | 始终关闭 | 可配置 |
 | 文件、命令及其他工具 | 默认由 agy 执行，DSH 审批，可逐项排除原生工具 | DSH 审批和执行 |
 
+### DSH 工具加载与审批
+
+[agy 1.5.26](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.26) 起，ACP 客户端提供的 MCP 工具默认按需加载。从插件 0.9.4 起，Native 和 Bridge 都在新建和恢复会话时为搜索、网页读取、常用文件和命令工具及两个转接工具标记 `antigravity/alwaysLoad`，其余工具由 agy 按需加载。会话仍只获得 DSH 实际开放的工具。
+
+调用 `call_mcp_tool` 时，插件核对当前会话的 MCP 握手、调用 ID、工具名称和两次上报的参数。只有发往本会话 `dsh` 服务的有效请求才能获得单次转发许可。实际调用继续由 DSH 审批、执行和记录。界面显示实际工具的卡片，例如 `search`，是否弹窗取决于 DSH 的审批策略。若插件校验未通过且 agy 直接结束本轮，界面会提示 MCP 请求被拦截。
+
 ### Native 工具和提示词
 
-在「智能体模式」选择 Native，展开「排除原生工具」。**勾选表示排除**。默认不勾选任何一项，主会话优先使用列表中的 11 个原生工具。已保存的排除项继续生效。若要优先使用 DSH 多源搜索，勾选 `search_web`。需要同时用多源搜索插件读取网页时，再勾选 `read_url_content`。
+在「智能体模式」选择 Native，展开「排除原生工具」。**勾选表示排除**。默认不勾选任何一项，主会话优先使用列表中的 7 个原生工具。若要优先使用 DSH 多源搜索，勾选 `search_web`。
 
 | 设置 | 效果 |
 |---|---|
 | 追加 DSH 系统提示词 | 默认关闭。开启后原样追加 DSH 的系统提示和已启用插件提供的指引，并按顺序转发中途更新。两种状态都保留工作区规则和工具指引。 |
 | 勾选 `search_web` | 禁用 agy 内置搜索。会话提供多源搜索插件时，提示模型优先调用 `search`，支持识别改名后的工具。 |
-| 勾选 `read_url_content` | 禁用 agy 读取网页。优先用多源搜索的 `fetch` 读取原文。这一项可以和搜索分开设置。 |
 | 勾选 `read_file`、`write_file`、`edit_file`、`run_command` | 分别使用 DSH 的 `read`、`write`、`edit`、`bash`。只有 DSH 向当前会话提供的工具才可用。 |
 | 勾选没有对应工具的项目 | 直接从 agy 可用工具中移除，例如 `generate_image`。独立的 DSH 插件仍由 DSH 控制。 |
+
+agy 1.5.30 已废弃 `read_url_content`、`list_dir`、`find_by_name` 和 `grep_search`。从 0.9.4 起，Native 保留 DSH 提供的 `glob`、`grep`，读取网页优先使用多源搜索的 `fetch`。这四项的旧排除记录会被忽略，其他排除设置继续生效。更新后若原生工具列表变化，插件会在下一轮用 DSH 历史重建 ACP 会话。
 
 从 0.8.1 起，Native 模式通过 DSH 使用当前会话提供的 MCP 资源工具（`list_mcp_resources`、`list_mcp_resource_templates`、`read_mcp_resource`）。插件不再向 agy 的自定义 agent 声明 `list_resources` 和 `read_resource`，避免在创建执行器时报 `unknown component`。旧配置中针对这两项的排除记录会被忽略，无需手动清理。
 
@@ -75,9 +82,9 @@ Native 使用[自定义 agent 工具列表](https://antigravity.google/docs/suba
 
 | 原生操作 | 处理方式 |
 |---|---|
-| 工作区内目标明确的文件读写、编辑、列目录、按名称或内容查找 | 直接允许本次操作 |
+| 工作区内目标明确的文件读写、编辑 | 直接允许本次操作 |
 | 工作区外读取可确认风险较低的普通源码或文档 | 直接允许单文件读取 |
-| 工作区外写入、敏感读取、列目录、批量查找、所有命令和其他工具 | 交给 DSH 审批。选择「模型审批」时由自动审批插件先审查 |
+| 工作区外写入、敏感读取、所有命令和其他工具 | 交给 DSH 审批。选择「模型审批」时由自动审批插件先审查 |
 | 目标不明、链接、特殊文件或不认识的参数 | 交给 DSH 审批 |
 
 区外文件通过路径、文件类型和权限判断，不预读内容。通常只允许读取非隐藏路径下其他用户也可读的普通源码和文档。0.9.1 对已安装包的说明文件做了例外处理。位于 `$DSH_HOME/profiles/<配置名>/node_modules/<包名>/` 下的 README、LICENSE、CHANGELOG 和 NOTICE（含 `README.zh-CN.md` 等本地化文件）即使权限为 `0600` 也能单独读取。包目录须有常规 `package.json` 文件。链接、凭据、配置、会话和存储数据均不适用该例外。

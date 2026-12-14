@@ -135,6 +135,7 @@ export function permissionState(conv: Conversation): PermissionGateState {
     engineMode: conv.engineMode ?? 'bridge',
     reportedToolCalls: conv.reportedToolCalls,
     advertisedToolNames: conv.advertisedToolNames,
+    activeToolNames: conv.toolNames,
   }
 }
 

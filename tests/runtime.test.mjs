@@ -142,6 +142,48 @@ test('a tool call parks, ends the step, and resumes the same ACP turn with the D
   assert.equal(third.session, prompts()[0].session)
 })
 
+for (const engineMode of ['native', 'bridge']) {
+  test(`${engineMode}: agy 1.5.26+ runs direct and lazy tools once through DSH, including after session/load`, async () => {
+    const approvals = []
+    const { adapter, prompts, mcps } = makeRuntime({
+      config: { engineMode, maxLiveSessions: 1, nativeExcludedTools: ['search_web'] },
+      host: { approveNative: async (...args) => { approvals.push(args); return false } },
+    })
+    const names = ['search', 'fetch', 'grep', 'glob', ...Array.from({ length: 73 }, (_, i) => 'plugin_' + i)]
+    const tools = names.map(name => ({ name, description: 'x'.repeat(650), parameters: { type: 'object' } }))
+    const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'lazy', tools }
+    const messages = [sys]
+    const invoke = async (name, args, transport) => {
+      messages.push(user('u-' + name, `ACPCALL ${name} ${JSON.stringify(args)}`))
+      const step = await collect(adapter.stream({ ...base, messages }))
+      assert.deepEqual(callsOf(step).map(c => c.name), [name])
+      const [call] = callsOf(step)
+      assert.deepEqual(JSON.parse(call.arguments), args)
+      messages.push(assistantFrom('a-' + name, step), tool('t-' + name, call.id, 'ok'))
+      const done = await collect(adapter.stream({ ...base, messages }))
+      assert.equal(textOf(done), `RESULT(${transport})=ok`)
+      messages.push(assistantFrom('done-' + name, done))
+    }
+    await invoke('search', { queries: ['test'] }, 'mcp_dsh_search')
+    assert.deepEqual(prompts()[0].eager, ['search', 'fetch', 'grep', 'glob', 'dsh_await_result', 'dsh_call_tool'])
+    await collect(adapter.stream({ ...base, sessionId: 'evict', messages: [sys, user('other', 'another session')] }))
+    await invoke('plugin_72', { query: 'test' }, 'call_mcp_tool')
+    assert.equal(mcps().at(-1).op, 'load')
+    assert.equal(prompts().at(-1).session, prompts()[0].session)
+    assert.deepEqual(prompts().at(-1).eager, prompts()[0].eager)
+    assert.equal(prompts().length, 3)
+    assert.deepEqual(approvals, [])
+    // agy still lists the initial schemas even after DSH disables a tool.
+    // A stale wrapper ends the turn with a bridge error, not a hidden native retry.
+    messages.push(user('stale', 'ACPCALL plugin_72 {}'))
+    await assert.rejects(
+      collect(adapter.stream({ ...base, messages, tools: tools.slice(0, -1) })),
+      err => err.code === 'PERMISSION_DENIED' && /插件拦截了 MCP 请求.*call_mcp_tool/.test(err.message),
+    )
+    assert.equal(prompts().length, 4)
+  })
+}
+
 test('parallel tool calls arrive as one DSH step', async () => {
   const { adapter } = makeRuntime()
   const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'S3', tools: [bash, read] }
@@ -2019,6 +2061,7 @@ test('permission gate accepts agy >= 1.5.8 name-only MCP reports in bridge and n
     engineMode: 'bridge',
     reportedToolCalls,
     advertisedToolNames: new Set(['bash']),
+    activeToolNames: new Set(['bash']),
     ...overrides,
   })
 

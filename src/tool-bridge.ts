@@ -31,6 +31,8 @@ export interface ReportedToolCall {
   nativeReview?: symbol
   nativeApproved?: boolean
   postReceived?: boolean
+  /** One transport grant per reported call, including across status updates. */
+  lazyGranted?: boolean
   /** Set when later updates contradicted an already established field. */
   conflict?: boolean
 }
@@ -44,6 +46,24 @@ export interface PermissionGateState {
   engineMode?: EngineMode | undefined
   reportedToolCalls: ReadonlyMap<string, ReportedToolCall>
   advertisedToolNames: ReadonlySet<string>
+  activeToolNames: ReadonlySet<string>
+}
+
+const LAZY_MCP_CALL = 'call_mcp_tool'
+
+function offeredTool(state: PermissionGateState, name: string): boolean {
+  return name === AWAIT_TOOL_NAME || name === CALL_TOOL_NAME
+    || (state.advertisedToolNames.has(name) && state.activeToolNames.has(name))
+}
+
+// Only the exact agy wrapper carries a destination in its input. For every
+// other tool, user-supplied fields like ServerName are ordinary arguments.
+function lazyTarget(input: unknown): string | undefined {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return
+  const { ServerName, ToolName, Arguments } = input as Record<string, unknown>
+  if (ServerName !== MCP_SERVER_NAME || typeof ToolName !== 'string' || !ToolName) return
+  if (Arguments !== undefined && (!Arguments || typeof Arguments !== 'object' || Array.isArray(Arguments))) return
+  return ToolName
 }
 
 function nonEmpty(value: unknown): string | undefined {
@@ -201,6 +221,30 @@ export function answerPermission(
     if (!port.hasHandshake(tenantKey)) return rejectMcp('identity-less probe without a completed MCP handshake')
     return pick('allow_once') ?? { outcome: 'cancelled' }
   }
+  // agy 1.5.26+ routes lazy client tools through this built-in. Grant only
+  // transport to our authenticated MCP endpoint. The actual tools/call still
+  // goes through the live tool registry, DSH approvals and DSH tool history.
+  if (reported?.name === LAZY_MCP_CALL || claimed.name === LAZY_MCP_CALL) {
+    if (!reported || reported.name !== LAZY_MCP_CALL || claimed.name !== LAZY_MCP_CALL
+      || reported.conflict || claimed.conflict || reported.finished || reported.lazyGranted
+      || reported.serverName !== undefined || reported.toolName !== undefined
+      || claimed.serverName !== undefined || claimed.toolName !== undefined
+      || (reported.kind && request.toolCall?.kind && reported.kind !== request.toolCall.kind)) {
+      return rejectMcp('missing, stale or conflicting lazy MCP call')
+    }
+    if (!port.hasHandshake(tenantKey)) return rejectMcp('lazy MCP call without a completed handshake')
+    const target = lazyTarget(reported.rawInput)
+    if (!target || !isDeepStrictEqual(reported.rawInput, request.toolCall?.rawInput)) {
+      return rejectMcp('invalid or inconsistent lazy DSH MCP arguments')
+    }
+    if (!offeredTool(state, target)) {
+      return rejectMcp('lazy MCP tool is not offered to this session')
+    }
+    const allow = pick('allow_once')
+    if (!allow) return { outcome: 'cancelled' }
+    reported.lazyGranted = true
+    return allow
+  }
   if (state.engineMode === 'native') {
     if (reported?.serverName === undefined && claimed.serverName === undefined) {
       const name = reported?.name
@@ -211,7 +255,7 @@ export function answerPermission(
         port.onNativeBuiltinRejected?.({ tool: name ?? claimed.name ?? reported?.kind ?? 'unknown', reason, ...(review ? { review } : {}) })
         return reject(reason)
       }
-      if (!reported || !name || !/^[a-z][a-z0-9_]*$/.test(name) || name.startsWith('mcp_') || name === 'call_mcp_tool'
+      if (!reported || !name || !/^[a-z][a-z0-9_]*$/.test(name) || name.startsWith('mcp_')
         || reported.toolName !== undefined || claimed.toolName !== undefined || !port.nativeTools?.includes(name)) {
         return deny('Use the available DSH tools for this operation.')
       }
@@ -277,8 +321,7 @@ export function answerPermission(
   if (claimed.toolName !== undefined && claimed.toolName !== reported.toolName) return rejectMcp('tool name conflict')
   if (claimed.name !== undefined && reported.name !== undefined && claimed.name !== reported.name) return rejectMcp('tool name conflict')
   if (reported.serverName !== MCP_SERVER_NAME) return rejectMcp(`unknown MCP server ${reported.serverName ?? '(none)'}`)
-  const allowedTools = new Set([...state.advertisedToolNames, AWAIT_TOOL_NAME, CALL_TOOL_NAME])
-  if (reported.toolName === undefined || !allowedTools.has(reported.toolName)) {
+  if (reported.toolName === undefined || !offeredTool(state, reported.toolName)) {
     return rejectMcp(`tool is not offered to this session: ${reported.toolName ?? '(none)'}`)
   }
   return pick('allow_once') ?? { outcome: 'cancelled' }

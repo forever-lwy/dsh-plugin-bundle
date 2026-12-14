@@ -13,6 +13,7 @@ const FAILURE_LABELS: Readonly<Record<string, string>> = {
   TRANSPORT: '连接中断',
   SERVER: '服务端错误',
   REFUSAL: '请求被拒绝',
+  PERMISSION_DENIED: '插件拦截了 MCP 请求，尚未进入 DSH 审批',
   MAX_SESSIONS: '并发已满',
   UNKNOWN_MODEL: '模型不可用',
   INVALID_MODEL_CONFIG: '模型参数未生效',

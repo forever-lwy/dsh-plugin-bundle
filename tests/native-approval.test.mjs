@@ -20,7 +20,7 @@ const denied = { outcome: 'selected', optionId: 'deny' }
 function setup(report = call) {
   const state = {
     sessionId: 'acp', tenantKey: 'tenant', engineMode: 'native', turnLive: true,
-    reportedToolCalls: new Map(), advertisedToolNames: new Set(['search']),
+    reportedToolCalls: new Map(), advertisedToolNames: new Set(['search']), activeToolNames: new Set(['search']),
   }
   const approvals = []
   const port = {
@@ -94,6 +94,54 @@ test('bridge and normal DSH MCP calls never ask for native execution approval', 
   assert.deepEqual(decide({ ...request, toolCall }), allowed)
   assert.equal(approvals.length, 0)
 })
+
+const lazyInput = { ServerName: 'dsh', ToolName: 'search', Arguments: rawInput }
+const lazyCall = { toolCallId: call.toolCallId, name: 'call_mcp_tool', kind: 'execute', rawInput: lazyInput }
+
+for (const engineMode of ['native', 'bridge']) {
+  test(`${engineMode} grants one lazy DSH MCP transport request without native approval`, async () => {
+    const { state, port, update, decide, approvals } = setup(lazyCall)
+    state.engineMode = engineMode
+    port.hasHandshake = key => key === 'tenant'
+    const req = { ...request, toolCall: structuredClone(lazyCall) }
+    update({ status: 'pending' })
+    assert.deepEqual(await decide(req), allowed)
+    update({ status: 'in_progress' })
+    assert.deepEqual(await decide(req), denied, 'a status update cannot renew the grant')
+    assert.deepEqual(approvals, [])
+  })
+
+  test(`${engineMode} rejects unverified lazy MCP targets, stale calls and blanket grants`, async () => {
+    for (const [label, overrides] of [
+      ['unreported', { report: null }],
+      ['no handshake', { handshake: false }],
+      ['wrong session', { sessionId: 'other' }],
+      ['inactive turn', { turnLive: false }],
+      ['finished', { update: { status: 'completed' } }],
+      ['foreign server', { input: { ...lazyInput, ServerName: 'other' } }],
+      ['malformed arguments', { input: { ...lazyInput, Arguments: [] } }],
+      ['missing reported input', { report: { ...lazyCall, rawInput: undefined } }],
+      ['disabled after load', { disabled: true }],
+      ['unadvertised tool', { input: { ...lazyInput, ToolName: 'write' } }],
+      ['changed arguments', { claim: { rawInput: { ...lazyInput, Arguments: { query: 'different' } } } }],
+      ['spoofed title', { report: { ...lazyCall, name: undefined, title: 'call_mcp_tool' } }],
+      ['conflicting update', { update: { name: 'run_command' } }],
+      ['conflicting metadata', { claim: { _meta: { mcpToolName: 'write' } } }],
+      ['always only', { choices: [options[0]], expected: { outcome: 'cancelled' } }],
+    ]) {
+      const toolCall = { ...lazyCall, rawInput: overrides.input ?? lazyInput }
+      const { report = toolCall, sessionId = 'acp', choices = options, expected = denied } = overrides
+      const { state, port, update, decide, approvals } = setup(report)
+      state.engineMode = engineMode
+      state.turnLive = overrides.turnLive ?? true
+      if (overrides.disabled) state.activeToolNames.clear()
+      port.hasHandshake = () => overrides.handshake ?? true
+      if (overrides.update) update(overrides.update)
+      assert.deepEqual(await decide({ sessionId, toolCall: { ...toolCall, ...overrides.claim }, options: choices }), expected, label)
+      assert.deepEqual(approvals, [], label)
+    }
+  })
+}
 
 test('approval service receives the actual DSH agent, signal and argument details and must answer allowed-once', async () => {
   const agent = {}

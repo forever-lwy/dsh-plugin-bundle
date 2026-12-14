@@ -19,6 +19,7 @@ export interface BridgeTool {
   name: string
   description: string
   inputSchema: Record<string, unknown>
+  _meta?: { 'antigravity/alwaysLoad': true }
 }
 
 /** One MCP content item returned to the agent. */
