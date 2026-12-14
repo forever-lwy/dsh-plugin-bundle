@@ -31,7 +31,7 @@ flowchart LR
 | 工具 | 每个会话有独立的 DSH MCP 端点。常用工具直接声明为 `mcp_dsh_<name>`，其余工具支持按需调用。压缩过的工具描述同步写入 `<mcp_tool_contracts>` 或 `<harness_tool_contracts>`。会话中途通过 `<harness_tool_update>` 通知工具变化，新增工具可通过 `dsh_call_tool` 调用 |
 | 长时工具 | agy 对单次 MCP 调用有 180 秒上限且 Gemini 隐式缓存存在空闲 TTL；默认超过 85 秒（`relayAfterMs`）的调用先返回“仍在运行”提示，模型调用 `dsh_await_result` 继续等待同一结果并刷新缓存活跃度，DSH 侧只看到一次工具调用 |
 | 历史 | 同一 DSH 会话持续复用同一 ACP 会话，并在 `session-index.json` 持久化绑定，空闲回收或 DSH 重启后经原生 `session/load` 恢复原 SQLite 会话与 `thoughtSignature`；在上下文压缩、切换提供商或历史改写时以 `<dsh_history>` 转录重建（解锁时预算 2.2MB，未解锁时 160KB） |
-| 系统提示 | 首次经 `_meta.antigravity.systemPrompt.append` 注入，同时将首轮 `AGENTS.md`（`agent-instructions`）提升至 `<user_rules>` 系统级槽位；`native` 默认保留沙箱说明和团队身份等会话信息，可另行追加 DSH 系统提示。`bridge` 和启用追加的 `native` 以 `<system_update>` 增量发送后续系统提示更新。`bridge` 模式的隔离 agent 带 Antigravity `<identity>` 头。`bridge`（DSH 提示）模式下默认开启「提示词混淆」（`promptCloak: true`，可在设置页关闭），在送出前改写已知特征英文句（`@` 路径说明、Harness 身份句、RFC 2119 首行、Web GUI 段落的 `The browser provides no implicit DOM…` 句），并在系统提示词与工具描述的 5 字母以上英文散文词中插入零宽空格；`native`（Antigravity 原生提示）模式下强制不做混淆、原样发送，并在设置页隐藏该开关；工具名、`mcp_dsh_` 前缀、参数名、代码片段和路径始终保持原样 |
+| 系统提示 | `native` 保留工作区规则、沙箱说明和团队身份，DSH 系统提示词可以关闭或选择投递位置，见下文。`bridge` 在 ACP 系统层追加 DSH 提示词，后续更新通过 `<system_update>` 投递。`bridge` 默认开启「提示词混淆」（`promptCloak: true`，可在设置页关闭），会改写已知特征英文句并在英文散文词中插入零宽空格。`native` 保持原文，并在设置页隐藏该开关。工具名、`mcp_dsh_` 前缀、参数名、代码片段和路径始终保持原样 |
 
 > 背景：早期 Antigravity ACP 服务按 `clientInfo.name` 白名单下发第三方模型（[antigravity-cli#1318](https://github.com/google-antigravity/antigravity-cli/issues/1318)）；实测 `agy` 1.5.5 对 `antigravity`、`jetbrains.dsh` 与任意名称均下发 Claude 与 GPT-OSS。插件在 `native` 模式下以 `deepseek-harness` 标识握手并保留 `agy` 默认 `User-Agent`，在 `bridge` 模式下使用 `antigravity` 标识。模型与套餐矩阵见 [Choose a model](https://antigravity.google/docs/models/)。
 
@@ -63,7 +63,7 @@ flowchart LR
 
 | 设置 | 效果 |
 |---|---|
-| 追加 DSH 系统提示词 | 默认关闭。开启后原样追加 DSH 的系统提示和已启用插件提供的指引，并按顺序转发中途更新。两种状态都保留工作区规则和工具指引。 |
+| 追加 DSH 系统提示词 | 默认关闭。可选系统提示词、用户提示词或工具描述。主会话始终保留工作区规则和工具指引。 |
 | 勾选 `search_web` | 禁用 agy 内置搜索。会话提供多源搜索插件时，提示模型优先调用 `search`，支持识别改名后的工具。 |
 | 勾选 `read_file`、`write_file`、`edit_file`、`run_command` | 分别使用 DSH 的 `read`、`write`、`edit`、`bash`。只有 DSH 向当前会话提供的工具才可用。 |
 | 勾选没有对应工具的项目 | 直接从 agy 可用工具中移除，例如 `generate_image`。独立的 DSH 插件仍由 DSH 控制。 |
@@ -73,6 +73,21 @@ agy 1.5.30 已废弃 `read_url_content`、`list_dir`、`find_by_name` 和 `grep_
 从 0.8.1 起，Native 模式通过 DSH 使用当前会话提供的 MCP 资源工具（`list_mcp_resources`、`list_mcp_resource_templates`、`read_mcp_resource`）。插件不再向 agy 的自定义 agent 声明 `list_resources` 和 `read_resource`，避免在创建执行器时报 `unknown component`。旧配置中针对这两项的排除记录会被忽略，无需手动清理。
 
 多源搜索偏好独立于系统提示词开关。插件根据本次实际提供的工具生成指引，优先匹配多源搜索参数，缺少时可使用 DSH 的 `web_search` 和 `web_fetch`。工具停用后不再推荐。请在没有运行中任务时调整设置。修改提示词会重建 Native 会话，修改工具还会重建插件的 ACP 进程，下一轮从 DSH 记录恢复。
+
+### Native 提示词与时间线摘要
+
+从 0.9.6 起，在「设置 → Antigravity → 追加 DSH 系统提示词」选择位置。原有布尔配置继续有效。Native 主对话和复用其历史的时间线基础摘要（`timeline-report`）遵循相同选项。
+
+| 选项 | `nativeAppendSystem` | 行为 |
+|---|---|---|
+| 关闭 | `false` | 移除主任务的 DSH 系统提示和中途更新。基础摘要的工作区规则留在历史中，系统追加内容为空。 |
+| 系统提示词 | `true` | 沿用原开启方式，首段追加到 agy 系统提示，后续更新按原顺序发送。 |
+| 用户提示词 | `user` | 新建或重建 ACP 会话时，将标为宿主上下文的文本放在用户输入前。增量请求不重复发送首段。DSH 会话不会多出一条用户授权。 |
+| 工具描述 | `tool` | 通过独立的 MCP 说明条目提供原文，标记为常驻加载。条目不可执行。内容变化时重新建立会话以刷新描述。 |
+
+基础摘要使用独立 ACP 会话，保留报告要求和历史。工具描述模式仅提供说明条目，拒绝调用，也不开放 DSH 转发工具。高层汇总和格式修复使用自己的报告规范。审批、标题生成等独立请求仍保留各自的任务指令。辅助请求完成或中止时保留主会话恢复记录。
+
+三个投递位置的指令优先级、上下文占用及 agy 本地缓存方式可能不同。用户提示词进入 ACP 历史，工具描述可能进入 agy 工具缓存。不要把凭据写入提示词。选项不改变服务端配额、并发限制或重试策略。
 
 ### 工作区权限和自动审批
 
@@ -90,8 +105,13 @@ Native 使用[自定义 agent 工具列表](https://antigravity.google/docs/suba
 |---|---|
 | 工作区内目标明确的文件读写、编辑 | 直接允许本次操作 |
 | 工作区外读取可确认风险较低的普通源码或文档 | 直接允许单文件读取 |
-| 工作区外写入、敏感读取、所有命令和其他工具 | 交给 DSH 审批。选择「模型审批」时由自动审批插件先审查 |
+| 当前账号 `agy/mcp/dsh/` 中的 `instructions.md` 及当前会话可用的 `<工具名>.json` | 允许单文件读取，用于按需加载工具 |
+| 当前 ACP 会话 `brain/<id>/.system_generated/steps/<数字>/` 下的 `output.txt`、`media_<数字>.png` 等图片 | 允许读取已存在的普通文件，图片支持 PNG、JPEG、WebP、GIF |
+| 当前 ACP 会话 `brain/<id>/scratch/` 内的非隐藏普通文件 | 允许读取、写入和编辑，可新建文件。执行脚本仍走命令审批 |
+| 其他工作区外写入、敏感读取、所有命令和其他工具 | 交给 DSH 审批。选择「模型审批」时由自动审批插件先审查 |
 | 目标不明、链接、特殊文件或不认识的参数 | 交给 DSH 审批 |
+
+0.9.6 起，内部文件按运行时持有的账号应用目录、ACP 会话 ID 和当前工具清单判断，不采信模型声明的身份。其他会话、其他账号、输出目录写入、日志、账号配置、软硬链接和无法确认的目标继续走审批。免审仅限上述原生文件操作，不会把整个 `.dsh` 或系统临时目录加入工作区。
 
 区外文件通过路径、文件类型和权限判断，不预读内容。通常只允许读取非隐藏路径下其他用户也可读的普通源码和文档。0.9.1 对已安装包的说明文件做了例外处理。位于 `$DSH_HOME/profiles/<配置名>/node_modules/<包名>/` 下的 README、LICENSE、CHANGELOG 和 NOTICE（含 `README.zh-CN.md` 等本地化文件）即使权限为 `0600` 也能单独读取。包目录须有常规 `package.json` 文件。链接、凭据、配置、会话和存储数据均不适用该例外。
 

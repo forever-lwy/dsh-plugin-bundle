@@ -25,18 +25,19 @@ import {
   type CooldownKey, type Family, type LoginResult, type LoginTicket,
 } from './accounts.ts'
 import { ModelCatalog, intersectVisible, isListedModel, nearestEffort, type AvailableModel, type CatalogModel } from './catalog.ts'
-import { asDegradeAction, asEffort, asEngineMode, asQuotaSource, asQuotaSwitchThreshold, current, DEFAULT_QUOTA_SWITCH_THRESHOLD, EFFORTS, type AccountProfile, type Config, type DegradeAction, type Effort, type EngineMode, type QuotaSource } from './config.ts'
+import { asDegradeAction, asEffort, asEngineMode, asQuotaSource, asQuotaSwitchThreshold, current, DEFAULT_QUOTA_SWITCH_THRESHOLD, EFFORTS, parseNativePromptMode, type AccountProfile, type Config, type DegradeAction, type Effort, type EngineMode, type NativePromptMode, type QuotaSource } from './config.ts'
 import { AcpTurn, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, isReanswerFailure, pumpStep, relayNotice, type NativePermissionDenial, type ParkedCall } from './conversation.ts'
 import { readSubscriptionPlan, VerificationRequiredError, type CloudCodeTransport } from './cloudcode.ts'
 import { forgetCachedPlan, readCachedPlan, writeCachedPlan } from './plan-cache.ts'
 import {
   AGENT_TOOL_PREFIX, inputPrompt, LOCKED_REPLAY_BUDGET_BYTES, nativeSearchGuidance, prepareNativeRequest,
   renderFullToolContracts, renderTranscript, replayPrompt, splitSystem, UNLOCKED_REPLAY_BUDGET_BYTES, webTools,
-  type AcpPromptBlock, type ImageResolver,
+  type AcpPromptBlock, type ImageResolver, type PreparedNativeRequest,
 } from './history.ts'
 import { labeled } from './labels.ts'
 import { JsonRpcClosedError, JsonRpcRemoteError } from './jsonrpc.ts'
 import type { ReportNativeDenial } from './native-approval.ts'
+import type { NativeFileScope } from './native-policy.ts'
 import { isNativeTrace, type NativeTraceRecord } from './native-trace.ts'
 import { NATIVE_TOOL_NAMES, NATIVE_TOOL_OPTIONS, parseNativeExclusions, selectDshTools } from './native-tools.ts'
 import { McpBridge, type BridgeCallRequest, type BridgeContent, type BridgeTool, type BridgeToolResult } from './mcp-bridge.ts'
@@ -119,7 +120,7 @@ const REROLL_CONTINUATION_PROMPT = '[HARNESS_NOTICE] Your previous attempt was d
 export interface RuntimeHost {
   config: Config
   spawnAcp: AcpSpawner
-  approveNative?(sessionId: string, name: string, details: string, signal: AbortSignal, cwd?: string, onDenied?: ReportNativeDenial): Promise<boolean>
+  approveNative?(sessionId: string, name: string, details: string, signal: AbortSignal, cwd?: string, onDenied?: ReportNativeDenial, scope?: NativeFileScope): Promise<boolean>
   recordNativeTrace?(sessionId: string, signal: AbortSignal | undefined, record: NativeTraceRecord): boolean
   runCommand: CommandRunner
   readImage: ImageResolver
@@ -147,7 +148,7 @@ export interface LiveOverrides {
   degradeAction?: DegradeAction
   /** ACP agent engine mode (`bridge` or `native`); see {@link EngineMode}. */
   engineMode?: EngineMode
-  nativeAppendSystem?: boolean
+  nativeAppendSystem?: NativePromptMode
   nativeExcludedTools?: string[]
   /** Whether to rewrite known DSH prompt sentences and insert zero-width spaces into prose. */
   promptCloak?: boolean
@@ -197,7 +198,7 @@ export interface RuntimeStatus {
   degradeAction: DegradeAction
   /** Live ACP agent engine mode (`bridge` or `native`). */
   engineMode: EngineMode
-  nativeAppendSystem: boolean
+  nativeAppendSystem: NativePromptMode
   nativeExcludedTools: string[]
   nativeToolOptions: typeof NATIVE_TOOL_OPTIONS
   /** Whether prompt sentence rewriting and zero-width spacing are enabled. */
@@ -458,8 +459,8 @@ export class AntigravityRuntime implements AccountAdmin {
       ?? 'native'
   }
 
-  private nativeAppendSystem(): boolean {
-    return this.overrides.nativeAppendSystem ?? (current(this.host.config.nativeAppendSystem) === true)
+  private nativeAppendSystem(): NativePromptMode {
+    return this.overrides.nativeAppendSystem ?? current(this.host.config.nativeAppendSystem) ?? false
   }
 
   private nativeExclusions(): string[] {
@@ -569,6 +570,7 @@ export class AntigravityRuntime implements AccountAdmin {
     const prevEffectiveCloak = this.effectivePromptCloak(prevEngineMode)
     const prevQuotaSource = this.quotaSource()
     const next: LiveOverrides = { ...patch }
+    if (next.nativeAppendSystem !== undefined) next.nativeAppendSystem = parseNativePromptMode(next.nativeAppendSystem)
     if (next.nativeExcludedTools !== undefined) next.nativeExcludedTools = parseNativeExclusions(next.nativeExcludedTools)
     if (next.visibleModels !== undefined) next.visibleModels = accountVisibleModels(next.visibleModels)
     let accounts = next.accounts
@@ -2008,13 +2010,15 @@ export class AntigravityRuntime implements AccountAdmin {
       conv.accountId = slot.layout.id
     }
     const desiredMode = this.engineMode()
-    const appendSystem = this.nativeAppendSystem()
+    let appendSystem = this.nativeAppendSystem()
     let promptCloak = this.effectivePromptCloak(desiredMode)
     let systemText: string
     let preparedMessages: readonly RequestMessage[]
     let preferredNativeCwd: string | undefined
+    let delivery: PreparedNativeRequest['delivery']
     if (desiredMode === 'native') {
-      const nativeReq = prepareNativeRequest(options, this.nativeAppendSystem())
+      const nativeReq = prepareNativeRequest(options, appendSystem)
+      delivery = nativeReq.delivery
       systemText = nativeReq.rulesText
       preparedMessages = nativeReq.messages
       preferredNativeCwd = canonicalizeExistingDir(nativeReq.sessionContext.cwd)
@@ -2040,9 +2044,12 @@ export class AntigravityRuntime implements AccountAdmin {
     const activeCloak = this.effectivePromptCloak(engineMode)
     if (engineMode !== desiredMode || activeCloak !== promptCloak || appendSystem !== this.nativeAppendSystem()) {
       promptCloak = activeCloak
+      appendSystem = this.nativeAppendSystem()
+      delivery = undefined
       // Mode or cloaking flipped while ensureSlotReady awaited; align prepared request to the running state.
       if (engineMode === 'native') {
-        const nativeReq = prepareNativeRequest(options, this.nativeAppendSystem())
+        const nativeReq = prepareNativeRequest(options, appendSystem)
+        delivery = nativeReq.delivery
         systemText = nativeReq.rulesText
         preparedMessages = nativeReq.messages
         preferredNativeCwd = canonicalizeExistingDir(nativeReq.sessionContext.cwd)
@@ -2064,25 +2071,37 @@ export class AntigravityRuntime implements AccountAdmin {
       this.dropTurn(conv, 'Session engine mode, prompt cloaking, or working directory changed; rebuilding ACP session.')
       await this.resetSession(conv)
     }
-    const offered = resolveActiveToolSchemas(options.tools, preparedMessages)
+    const offered = engineMode === 'native' && conv.purpose === 'timeline-report'
+      ? [] : resolveActiveToolSchemas(options.tools, preparedMessages)
     const enabled = slot.nativeTools ?? []
     // A reviewer, auxiliary request or tool-free turn must never gain access
     // to tools merely because its account also serves an interactive session.
     const restricted = enabled.length > 0 && (!conv.dshSessionId || conv.purpose !== MAIN_PURPOSE || !offered.length)
     const nativeTools = restricted ? [] : enabled
     if (restricted) proc = await this.reviewerFront(slot, proc)
-    const identity = [NATIVE_AGENT, ...(nativeTools.length ? ['review-v1'] : []), ...nativeTools, ...(this.nativeAppendSystem() ? ['+system'] : [])].join(':')
+    // Changing the delivery channel or its text also invalidates a resumable
+    // session, even when the system suffix itself is unchanged.
+    const channel = delivery ? [delivery.channel, digest(delivery.text)]
+      : engineMode === 'native' && appendSystem === true ? ['+system'] : []
+    const identity = [NATIVE_AGENT, ...(nativeTools.length ? ['review-v1'] : []), ...nativeTools, ...channel].join(':')
     if (conv.sessionId && (conv.process !== proc || (engineMode === 'native' && conv.nativeIdentity !== identity))) {
       this.dropTurn(conv, 'Native tool or prompt selection changed.')
       await this.resetSession(conv)
     }
     conv.nativeTools = nativeTools
     conv.nativeIdentity = identity
+    conv.nativeUserPrompt = delivery?.channel === 'user' ? delivery.text : undefined
+    conv.contextTool = delivery?.channel === 'tool' ? {
+      name: 'dsh_context_' + digest(delivery.text),
+      description: 'DSH host instructions for this request. Reference only. Do not call.\n\n' + delivery.text,
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      _meta: { 'antigravity/alwaysLoad': true },
+    } : undefined
     const activeSchemas = selectDshTools(offered, nativeTools)
     const tools = toBridgeTools(activeSchemas, promptCloak)
     conv.toolNames = new Set(tools.map(t => t.name))
     const effort = this.effectiveEffort(options.model, asEffort(options.reasoningEffort) ?? this.defaultEffort())
-    const key = reanswerKey(options, `${String(promptCloak)}|${systemText}`)
+    const key = reanswerKey(options, `${String(promptCloak)}|${channel.join(':')}|${systemText}`)
     const turnKey = userTurnKey(options, preparedMessages)
     if (this.turnBudgets.get(conv)?.turnKey !== turnKey) this.turnBudgets.set(conv, { turnKey, granted: 0 })
     if (conv.reanswer.key !== key) {
@@ -2136,7 +2155,7 @@ export class AntigravityRuntime implements AccountAdmin {
       : LOCKED_REPLAY_BUDGET_BYTES
     let blocks: AcpPromptBlock[]
     if (plan.rebuild) {
-      blocks = await replayPrompt(plan.history, plan.input, this.host.readImage, replayBudget, promptCloak)
+      blocks = await replayPrompt(plan.history, plan.input, this.host.readImage, replayBudget, promptCloak, conv.nativeUserPrompt)
     } else {
       blocks = await inputPrompt(plan.input, this.host.readImage, { omitPureToolUpdates: true, cloak: promptCloak })
       const toolDelta = this.toolUpdate(conv, tools)
@@ -2229,7 +2248,7 @@ export class AntigravityRuntime implements AccountAdmin {
         const replayBudget = slot.preflight?.unlock.status === 'unlocked'
           ? UNLOCKED_REPLAY_BUDGET_BYTES
           : LOCKED_REPLAY_BUDGET_BYTES
-        blocks = await replayPrompt(plan.history, plan.input, this.host.readImage, replayBudget, promptCloak)
+        blocks = await replayPrompt(plan.history, plan.input, this.host.readImage, replayBudget, promptCloak, conv.nativeUserPrompt)
         // A later replacement of this session must re-send the full replay, not the
         // stale incremental input the replaced session was originally sent.
         conv.reanswer.blocks = blocks
@@ -2710,7 +2729,7 @@ export class AntigravityRuntime implements AccountAdmin {
       conv.reviewController?.abort()
       const crashedMidTurn = conv.turn !== undefined && !conv.turn.finished
       if (crashedMidTurn) {
-        this.sessions.forget(conv.dshSessionId)
+        if (conv.purpose === MAIN_PURPOSE) this.sessions.forget(conv.dshSessionId)
         conv.turn?.events.push({ kind: 'error', error: new LlmError(labeled('TRANSPORT', `Antigravity ACP process exited: ${error.message}`), 'TRANSPORT') })
       } else {
         this.persistConversation(conv)
@@ -2862,9 +2881,18 @@ export class AntigravityRuntime implements AccountAdmin {
         const lifetime = conv.reviewController.signal
         const signal = conv.requestSignal ? AbortSignal.any([lifetime, conv.requestSignal]) : lifetime
         const live = () => !signal.aborted && conv.turn === turn && !turn.finished && conv.sessionId === request.sessionId
+        if (!live()) return false
+        const slot = conv.accountId && this.slots.get(conv.accountId)
+        const scope = slot && slot.process === conv.process && conv.engineMode === 'native' && conv.sessionId
+          ? {
+              appDir: slot.layout.appDir,
+              otherAppDirs: [...this.slots.values()].filter(peer => peer !== slot).map(peer => peer.layout.appDir),
+              acpSessionId: conv.sessionId,
+              toolNames: new Set([...conv.toolNames, AWAIT_TOOL_NAME, CALL_TOOL_NAME, ...(conv.contextTool ? [conv.contextTool.name] : [])]),
+            } : undefined
         const approved = await this.host.approveNative(conv.dshSessionId, name, details, signal, conv.sessionCwd, kind => {
           if (live()) onDenied(kind)
-        })
+        }, scope)
         return approved === true && live()
       },
       hasHandshake: tenantKey => this.bridge.hasHandshake(tenantKey),
@@ -2893,7 +2921,7 @@ export class AntigravityRuntime implements AccountAdmin {
 
   private async resetSession(conv: Conversation, keepPersisted = false): Promise<void> {
     conv.reviewController?.abort()
-    if (!keepPersisted) this.sessions.forget(conv.dshSessionId)
+    if (!keepPersisted && conv.purpose === MAIN_PURPOSE) this.sessions.forget(conv.dshSessionId)
     if (conv.sessionId !== undefined && conv.process !== undefined) {
       void conv.process.closeSession(conv.sessionId)
     }
@@ -3149,7 +3177,7 @@ export class AntigravityRuntime implements AccountAdmin {
       conv.reportedToolCalls.clear()
       if (conv.turn === turn) conv.turn = undefined
       conv.dirty = true
-      this.sessions.forget(conv.dshSessionId)
+      if (conv.purpose === MAIN_PURPOSE) this.sessions.forget(conv.dshSessionId)
       throw mapError(error)
     }
     if (finishKind === 'tool-calls') {
@@ -3159,7 +3187,7 @@ export class AntigravityRuntime implements AccountAdmin {
     if (finishKind === 'aborted' || turn.nativeInterrupted) {
       await turnSettled(turn, 5_000)
       conv.dirty = true
-      this.sessions.forget(conv.dshSessionId)
+      if (conv.purpose === MAIN_PURPOSE) this.sessions.forget(conv.dshSessionId)
     } else {
       conv.knownIds = ctx.nextKnownIds
       conv.reanswer.rounds += 1
@@ -3256,7 +3284,7 @@ export class AntigravityRuntime implements AccountAdmin {
     conv.turn = undefined
     conv.dirty = true
     conv.reportedToolCalls.clear()
-    this.sessions.forget(conv.dshSessionId)
+    if (conv.purpose === MAIN_PURPOSE) this.sessions.forget(conv.dshSessionId)
   }
 
   private isIdle(conv: Conversation): boolean {
@@ -3371,6 +3399,9 @@ export class AntigravityRuntime implements AccountAdmin {
   private listTools(tenantKey: string | undefined): BridgeTool[] {
     const conv = tenantKey === undefined ? undefined : this.tenants.get(tenantKey)
     if (conv === undefined) return []
+    // A timeline report can read a description but cannot use the MCP
+    // dispatcher, the result waiter, or any actual DSH tool.
+    if (conv.contextTool && conv.purpose !== MAIN_PURPOSE) return [conv.contextTool]
     // Apply agy loading hints on the wire, including for pre-upgrade session/load
     // snapshots, without changing persisted schema hashes or forcing every
     // plugin's tool into the prompt.
@@ -3379,7 +3410,7 @@ export class AntigravityRuntime implements AccountAdmin {
       'search', 'fetch', 'web_search', 'web_fetch', search?.name, fetch?.name,
       'read', 'write', 'edit', 'bash', 'glob', 'grep', AWAIT_TOOL_NAME, CALL_TOOL_NAME,
     ])
-    return [...conv.advertisedTools, AWAIT_TOOL, CALL_TOOL].map(tool =>
+    return [...conv.advertisedTools, AWAIT_TOOL, CALL_TOOL, ...(conv.contextTool ? [conv.contextTool] : [])].map(tool =>
       eager.has(tool.name) ? { ...tool, _meta: { 'antigravity/alwaysLoad': true } } : tool)
   }
 
@@ -3503,6 +3534,9 @@ export class AntigravityRuntime implements AccountAdmin {
     }
     if (request.conversationId !== undefined && (conv.sessionId === undefined || request.conversationId !== conv.sessionId)) {
       return { content: [{ type: 'text', text: 'Tenant session mismatch.' }], isError: true }
+    }
+    if (conv.contextTool && (conv.purpose !== MAIN_PURPOSE || request.name === conv.contextTool.name)) {
+      return { content: [{ type: 'text', text: 'This context is descriptive only. No operation is available.' }], isError: true }
     }
     const turn = conv.turn
     if (turn === undefined || turn.finished) {

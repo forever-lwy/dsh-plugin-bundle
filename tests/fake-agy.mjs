@@ -220,6 +220,7 @@ async function loadTools(s) {
   await mcp(s.mcp, { jsonrpc: '2.0', id: ++rpcId, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fake', version: '0' } } })
   const { result } = await mcp(s.mcp, { jsonrpc: '2.0', id: ++rpcId, method: 'tools/list', params: {} })
   s.tools = result.tools.map(t => t.name)
+  s.context = result.tools.find(t => t.name.startsWith('dsh_context_'))?.description
   s.eager = result.tools.filter(t => t._meta?.['antigravity/alwaysLoad'] === true).map(t => t.name)
 }
 
@@ -660,7 +661,17 @@ rl.on('line', async (line) => {
     }
     if (method === 'session/prompt') {
       const text = params.prompt.filter(b => b.type === 'text').map(b => b.text).join('')
-      if (log) appendFileSync(log, `${JSON.stringify({ session: s.id, cwd: s.cwd, text, images: params.prompt.filter(b => b.type === 'image').length, tools: s.tools, eager: s.eager, model: s.model, level: s.level, system: s.system })}\n`)
+      if (log) appendFileSync(log, `${JSON.stringify({ session: s.id, cwd: s.cwd, text, images: params.prompt.filter(b => b.type === 'image').length, tools: s.tools, eager: s.eager, model: s.model, level: s.level, system: s.system, context: s.context })}\n`)
+      if (s.context && process.env.FAKE_AGY_PROBE_CONTEXT) {
+        const names = [s.tools.find(name => name.startsWith('dsh_context_'))]
+        if (s.tools.length === 1) names.push('dsh_call_tool', 'dsh_await_result', 'bash')
+        for (const name of names) {
+          const res = await mcp(s.mcp, { jsonrpc: '2.0', id: ++rpcId, method: 'tools/call', params: {
+            name, arguments: {}, _meta: { 'antigravity.google/conversation_id': s.id },
+          } })
+          if (!res.result?.isError || !res.result.content[0].text.includes('descriptive only')) throw Error('description executed')
+        }
+      }
       s.cancelled = false
       if (failMode === 'quota' && text.includes('QUOTA')) {
         return send({ jsonrpc: '2.0', id, error: { code: -32000, message: 'QUOTA: Claude and GPT models weekly limit reached' } })

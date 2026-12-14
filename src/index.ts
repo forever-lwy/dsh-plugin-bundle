@@ -21,7 +21,7 @@ import { Config, current, type AccountProfile } from './config.ts'
 import type { ImageResolver } from './history.ts'
 import { CONFIG_VERSION, migrateConfig, normalizeAccounts, storedEqual, type MigrationResult } from './migrate.ts'
 import { nativeApprovals, requestNativeApproval, type NativeRequest, type ReportNativeDenial } from './native-approval.ts'
-import { canAutoApproveNativeTool } from './native-policy.ts'
+import { canAutoApproveNativeTool, type NativeFileScope } from './native-policy.ts'
 import { nativeTraceMessage, type NativeTraceRecord } from './native-trace.ts'
 import { legacyDefaultHome, migrateLegacyHome, reapOrphanAntigravityProcesses, type CommandRunner } from './preflight.ts'
 import { AntigravityRemote, registerRemote } from './remote.ts'
@@ -167,7 +167,7 @@ export function nativeSessionRecorder(ctx: Context, provider: string) {
 /** Only unambiguous workspace operations can skip the regular DSH approval chain. */
 export async function approveNativeTool(
   ctx: Context, sessionId: string, toolName: string, details: string, signal: AbortSignal, cwd?: string,
-  onDenied?: ReportNativeDenial,
+  onDenied?: ReportNativeDenial, scope?: NativeFileScope,
 ): Promise<boolean> {
   if (!sessionId || !toolName || !details.trim() || signal.aborted) return false
   try {
@@ -184,7 +184,7 @@ export async function approveNativeTool(
     } | undefined
     const policy = agent.session && sandbox?.resolve({ session: agent.session })
     if (policy && (approval.overrideOf?.(agent.session) ?? approval.config?.policy) !== 'never'
-      && canAutoApproveNativeTool(policy, toolName, details, cwd)) {
+      && canAutoApproveNativeTool(policy, toolName, details, cwd, scope)) {
       return !signal.aborted && agents?.get(sessionId) === agent
     }
     const outcome = await requestNativeApproval(approval, agent, toolName, details, signal, policy, cwd, kind => {

@@ -728,6 +728,36 @@ test('session-index.json resumes native sessions in effectiveCwd via session/loa
   assert.match(prompts().at(-1).text, /<dsh_history>/)
 })
 
+test('live Native permissions bind temporary files to the ACP session and active DSH tools', async () => {
+  const cwd = realpathSync(makeTempDir('agy-work-'))
+  const asked = []
+  const agent = { session: {} }
+  const services = {
+    agents: { get: id => id === 'dsh-id' ? agent : undefined },
+    sandboxPolicy: { resolve: () => ({ mode: 'workspace-write', workspaceRoot: cwd }) },
+    approval: { async request(req) { asked.push(req.toolName); return 'rejected' } },
+  }
+  const ctx = { get: key => services[key] }
+  const { home, adapter, prompts } = makeRuntime({ host: { approveNative: (...args) => approveNativeTool(ctx, ...args) } })
+  const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'dsh-id', tools: [schema('skill')] }
+  const first = [runtimeCtxMsg('rc', { cwd }), user('a', 'start')]
+  const reply = await collect(adapter.stream({ ...base, messages: first }))
+  const appDir = join(realpathSync(home), 'agy')
+  const scratch = join(appDir, 'brain', prompts()[0].session, 'scratch')
+  const defs = join(appDir, 'mcp', 'dsh')
+  for (const dir of [scratch, defs]) mkdirSync(dir, { recursive: true })
+  for (const tool of ['skill', 'removed']) writeFileSync(join(defs, tool + '.json'), '{}', { mode: 0o600 })
+  const requests = [
+    ['read_file', join(defs, 'skill.json')], ['read_file', join(defs, 'removed.json')],
+    ['write_file', join(scratch, 'new.py')], ['write_file', join(appDir, 'brain', 'dsh-id', 'scratch', 'new.py')],
+  ].map(([name, Path]) => 'BUILTIN ' + JSON.stringify({ name, rawInput: { Path } })).join('\n')
+  const out = await collect(adapter.stream({ ...base, messages: [...first, assistantFrom('b', reply), user('c', requests)] }))
+  assert.equal(prompts().at(-1).session, prompts()[0].session)
+  assert.match(textOf(out), /BUILTIN\(read_file\)=ALLOWED.*BUILTIN\(read_file\)=PERMISSION_REJECTED/s)
+  assert.match(textOf(out), /BUILTIN\(write_file\)=ALLOWED.*BUILTIN\(write_file\)=PERMISSION_REJECTED/s)
+  assert.deepEqual(asked, ['read_file', 'write_file'])
+})
+
 test('a rejected Native call gets fixed rework guidance only on unanimous rework, without leaking review text', async () => {
   for (const hints of [['rework'], ['block'], ['rework', 'block'], ['rework', undefined]]) {
     const agent = { session: {} }
@@ -1045,6 +1075,86 @@ test('isolated ACP denies local operations even without an ACP prompt, without c
     ...permissions,
     deny: [...permissions.deny, 'read_file(*)', 'write_file(*)', 'command(*)', 'unsandboxed(*)', 'read_url(*)', 'execute_url(*)'],
   })
+})
+
+test('all four native prompt channels reach the ACP client and reports have no executable tools', async () => {
+  const { adapter, runtime, home, prompts, mcps } = makeRuntime({ env: { FAKE_AGY_PROBE_CONTEXT: '1' } })
+  const route = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'main-with-reports' }
+  const marker = 'host-header-' + '上下文'.repeat(3900) + '-end-header'
+  const sys = dshSysMsg()
+  sys.content[0].text = marker
+  const main = { ...route, tools: [schema('skill')] }
+  const initial = [sys, agentsMdMsg('rules', 'Project rules'), user('u1', 'start the task')]
+  const sessions = new Set()
+  for (const mode of [false, true, 'user', 'tool', false]) {
+    assert.equal(current(Config({ nativeAppendSystem: mode }).nativeAppendSystem), mode)
+    runtime.configure({ nativeAppendSystem: mode })
+    assert.equal(runtime.status().nativeAppendSystem, mode)
+    const first = await collect(adapter.stream({ ...main, messages: initial }))
+    const prompt = prompts().at(-1)
+    assert.ok(!sessions.has(prompt.session))
+    sessions.add(prompt.session)
+    const afterFirst = [...initial, assistantFrom('a1', first)]
+    await collect(adapter.stream({ ...route, purpose: 'timeline-report', tools: [schema('must_not_expose')], messages: [...afterFirst, user('report', 'Write a Timeline report.')] }))
+    const report = prompts().at(-1)
+    for (const request of [prompt, report]) {
+      assert.equal(request.system.includes(marker), mode === true)
+      assert.equal(request.text.includes(marker), mode === 'user')
+      assert.equal(!!request.context?.includes(marker), mode === 'tool')
+    }
+    assert.ok(report.text.includes('Write a Timeline report.'))
+    assert.ok(report.text.includes('start the task'))
+    assert.match(prompt.system, /Project rules/)
+    if (mode !== true) {
+      assert.equal(report.system, '')
+      assert.match(report.text, /Project rules/)
+    }
+    if (mode === 'tool') {
+      assert.equal(report.tools.length, 1)
+      assert.match(report.tools[0], /^dsh_context_/)
+      assert.deepEqual(report.eager, report.tools)
+    } else {
+      assert.deepEqual(report.tools, [])
+      assert.equal(mcps().at(-1).url, undefined)
+    }
+    const index = readFileSync(join(home, 'session-index.json'), 'utf8')
+    assert.ok(index.includes('main-with-reports'), 'finishing a timeline report must not forget the main binding')
+    assert.ok(!index.includes(marker))
+    await collect(adapter.stream({ ...main, messages: [...afterFirst, user('u2', 'continue the task')] }))
+    const next = prompts().at(-1)
+    assert.equal(next.session, prompt.session)
+    assert.ok(!next.text.includes(marker), 'no duplicate user prefix on an incremental turn')
+  }
+  assert.throws(() => runtime.configure({ nativeAppendSystem: 'bad' }), /nativeAppendSystem/)
+})
+
+test('a timeline report can evict the main session without losing its binding or duplicating user context', async () => {
+  for (const mode of ['user', 'tool']) {
+    const { adapter, prompts, mcps } = makeRuntime({ config: { nativeAppendSystem: mode, maxLiveSessions: 1 } })
+    const route = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'timeline-resume' }
+    const main = { ...route, tools: [schema('skill')] }
+    const messages = [dshSysMsg(), user('u1', 'First question')]
+    const answer = await collect(adapter.stream({ ...main, messages }))
+    const live = prompts()[0].session
+    messages.push(assistantFrom('a1', answer))
+    await collect(adapter.stream({ ...route, purpose: 'timeline-report', messages: [...messages, user('q', 'Summarize')] }))
+    messages.push(user('u2', 'Next question'))
+    const next = await collect(adapter.stream({ ...main, messages }))
+    assert.equal(mcps().at(-1).op, 'load')
+    assert.equal(prompts().at(-1).session, live)
+    assert.equal(prompts().at(-1).text, 'Next question')
+    assert.equal(prompts().at(-1).context, prompts()[0].context)
+    const changed = dshSysMsg()
+    changed.content[0].text = 'Revised host context'
+    messages[0] = changed
+    messages.push(assistantFrom('a2', next), user('u3', 'Another question'))
+    await collect(adapter.stream({ ...main, messages }))
+    const updated = prompts().at(-1)
+    assert.notEqual(updated.session, live)
+    assert.equal(mcps().at(-1).op, 'new')
+    assert.match(mode === 'user' ? updated.text : updated.context, /Revised host context/)
+    assert.doesNotMatch(JSON.stringify(updated), /powered by DeepSeek Harness/)
+  }
 })
 
 test('native exclusion settings replace overlapping tools, retain DSH search, and isolate auxiliary prompts', async () => {

@@ -59,6 +59,77 @@ test('only single ordinary external file reads are eligible', t => {
   }
 })
 
+test('lazy definitions, scratch and offloaded results are scoped to the live account and conversation', t => {
+  const { cwd, policy, outside, file } = fixture(t)
+  const appDir = join(outside, '.dsh', 'storages', 'account-one', 'agy')
+  const acpSessionId = '44444444-1111-2222-3333-444444444444'
+  const scope = { appDir, acpSessionId, toolNames: new Set(['skill', 'terminal_open', 'plugin_manager', 'mcp__example__list']) }
+  const dir = (...parts) => { const path = join(...parts); mkdirSync(path, { recursive: true }); return path }
+  const regular = (base, name) => { const path = join(base, name); writeFileSync(path, 'fixture', { mode: 0o600 }); return path }
+  const mcp = dir(appDir, 'mcp', 'dsh')
+  const brain = join(appDir, 'brain', acpSessionId)
+  const scratch = dir(brain, 'scratch')
+  const step = dir(brain, '.system_generated', 'steps', '26')
+  const check = (name, Path, live = scope, mode = policy.mode, locations = [{ path: Path }]) =>
+    canAutoApproveNativeTool({ ...policy, mode }, name, JSON.stringify({ rawInput: { Path }, locations }), cwd, live)
+  const read = (...args) => check('read_file', ...args)
+  const script = regular(scratch, 'build_slide21.py')
+  const output = regular(step, 'output.txt')
+  const image = regular(step, 'media_1.png')
+  const skill = regular(mcp, 'skill.json')
+  const peer = dir(cwd, 'other-profile', 'agy')
+  scope.otherAppDirs = [peer]
+  const peerTool = regular(dir(peer, 'mcp', 'dsh'), 'skill.json')
+  const peerScript = regular(dir(peer, 'brain', acpSessionId, 'scratch'), 'build_slide21.py')
+  assert.equal(read(peerTool), false)
+  assert.equal(read(peerScript), false)
+  assert.equal(check('write_file', peerScript), false)
+  for (const path of [output, image, skill, regular(mcp, 'instructions.md'), regular(mcp, 'terminal_open.json'),
+    regular(mcp, 'plugin_manager.json'), regular(mcp, 'mcp__example__list.json')]) {
+    assert.ok(read(path), path)
+    for (const op of ['write_file', 'edit_file', 'list_dir', 'run_command']) assert.equal(check(op, path), false, path)
+  }
+  for (const path of [script, output, skill]) {
+    for (const mode of ['read-only', 'danger-full-access']) assert.equal(read(path, scope, mode), false)
+    assert.equal(read(path, scope, policy.mode, [{ path }, { path: file }]), false)
+    assert.equal(read(path, { ...scope, appDir: join(outside, 'account-two', 'agy') }), false)
+    assert.equal(read(path, { ...scope, acpSessionId: '../invalid' }), false)
+    assert.equal(canAutoApproveNativeTool(policy, 'read_file', JSON.stringify({ rawInput: { Path: path } }), cwd), false)
+  }
+  assert.ok(read(script))
+  assert.ok(check('write_file', script))
+  assert.ok(check('edit_file', script))
+  assert.ok(check('write_file', join(scratch, 'temp', '中间结果.json')))
+  for (const path of [output, script]) assert.equal(read(path, { ...scope, acpSessionId: 'other' }), false)
+  for (const path of [scratch, join(scratch, '.env'), join(scratch, '.git', 'config'),
+    regular(dir(appDir, 'brain', 'other', 'scratch'), 'x.py'), regular(dir(brain, 'scratch2'), 'x.py'),
+    regular(dir(brain, '.system_generated', 'logs'), 'transcript.jsonl'), regular(step, 'notes.txt'),
+    regular(step, 'media_0.png.bak'), regular(dir(brain, '.system_generated', 'steps', 'not-a-step'), 'output.txt'),
+    regular(mcp, 'removed_tool.json'), regular(dir(appDir, 'mcp', 'other'), 'skill.json'), regular(appDir, 'settings.json'),
+    join(scratch, 'script' + sep + '..' + sep + '..' + sep + 'outside'), scratch + sep + '..' + sep + 'scratch' + sep + 'x']) {
+    assert.equal(read(path), false, path)
+    assert.equal(check('write_file', path), false, path)
+  }
+  scope.toolNames.delete('skill')
+  assert.equal(read(skill), false)
+  assert.equal(canAutoApproveNativeTool({ ...policy, workspaceRoot: outside }, 'read_file',
+    JSON.stringify({ rawInput: { Path: join(appDir, 'settings.json') } }), cwd, scope), false)
+  if (process.platform !== 'win32') {
+    const link = join(scratch, 'external.py')
+    symlinkSync(file, link)
+    symlinkSync(cwd, join(scratch, 'dir'))
+    const linkedSchema = join(mcp, 'plugin_link.json')
+    scope.toolNames.add('plugin_link')
+    symlinkSync(file, linkedSchema)
+    const hard = join(step, 'media_4.jpg')
+    linkSync(file, hard)
+    for (const path of [link, linkedSchema, hard, join(scratch, 'dir', 'new.py')]) {
+      assert.equal(read(path), false, path)
+      assert.equal(check('write_file', path), false, path)
+    }
+  }
+})
+
 test('commands, other policies, malformed or ambiguous targets go through DSH', t => {
   const { cwd, file, doc, check, policy } = fixture(t)
   const details = JSON.stringify({ rawInput: { Path: file } })
