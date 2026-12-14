@@ -627,11 +627,11 @@ function syncAcpPermissions(home: string, tools: readonly string[]): void {
   const existing = raw !== null && typeof raw === 'object' && !Array.isArray(raw)
     ? raw as Record<string, unknown> : {}
   const rules: Record<string, string[]> = {
-    read_file: ['read_file', 'list_dir', 'find_by_name', 'grep_search'],
+    read_file: ['read_file'],
     write_file: ['write_file', 'edit_file'],
     command: ['run_command'],
     unsandboxed: [],
-    read_url: ['read_url_content', 'search_web'],
+    read_url: ['search_web'],
     execute_url: [],
   }
   const marker = join(home, 'agy', '.dsh-permissions.json')

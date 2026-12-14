@@ -1066,7 +1066,7 @@ test('native exclusion settings replace overlapping tools, retain DSH search, an
   tools.find(t => t.name === 'fetch').parameters.properties = { urls: { type: 'array' } }
   const request = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'profile', tools }
   const send = text => collect(adapter.stream({ ...request, messages: [dshSysMsg(), user('u1', text)] }))
-  const retained = ['read_file', 'run_command', 'list_dir']
+  const retained = ['read_file', 'run_command']
   const exclusions = NATIVE_TOOL_NAMES.filter(name => !retained.includes(name))
   runtime.configure({ nativeAppendSystem: true, nativeExcludedTools: exclusions })
   const nativePath = join(home, 'config', 'plugins', 'dsh-native', 'agents')

@@ -31,7 +31,7 @@ import { readSubscriptionPlan, VerificationRequiredError, type CloudCodeTranspor
 import { forgetCachedPlan, readCachedPlan, writeCachedPlan } from './plan-cache.ts'
 import {
   AGENT_TOOL_PREFIX, inputPrompt, LOCKED_REPLAY_BUDGET_BYTES, nativeSearchGuidance, prepareNativeRequest,
-  renderFullToolContracts, renderTranscript, replayPrompt, splitSystem, UNLOCKED_REPLAY_BUDGET_BYTES,
+  renderFullToolContracts, renderTranscript, replayPrompt, splitSystem, UNLOCKED_REPLAY_BUDGET_BYTES, webTools,
   type AcpPromptBlock, type ImageResolver,
 } from './history.ts'
 import { labeled } from './labels.ts'
@@ -3371,7 +3371,16 @@ export class AntigravityRuntime implements AccountAdmin {
   private listTools(tenantKey: string | undefined): BridgeTool[] {
     const conv = tenantKey === undefined ? undefined : this.tenants.get(tenantKey)
     if (conv === undefined) return []
-    return [...conv.advertisedTools, AWAIT_TOOL, CALL_TOOL]
+    // Apply agy loading hints on the wire, including for pre-upgrade session/load
+    // snapshots, without changing persisted schema hashes or forcing every
+    // plugin's tool into the prompt.
+    const { search, fetch } = webTools(conv.advertisedTools)
+    const eager = new Set([
+      'search', 'fetch', 'web_search', 'web_fetch', search?.name, fetch?.name,
+      'read', 'write', 'edit', 'bash', 'glob', 'grep', AWAIT_TOOL_NAME, CALL_TOOL_NAME,
+    ])
+    return [...conv.advertisedTools, AWAIT_TOOL, CALL_TOOL].map(tool =>
+      eager.has(tool.name) ? { ...tool, _meta: { 'antigravity/alwaysLoad': true } } : tool)
   }
 
   /**

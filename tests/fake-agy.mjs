@@ -5,6 +5,7 @@
 // directives embedded in prompt text:
 //   CALL <tool> <json>      report the tool call, ask permission, call one MCP tool
 //   NAMEONLYCALL <tool> <json>  report `name: "mcp_dsh_<tool>"` without mcpServerName/mcpToolName (agy >= 1.5.8)
+//   ACPCALL <tool> <json>  choose a direct or lazy call from tools/list (agy >= 1.5.26)
 //   GATEDCALL <spec> => <spec> ...  write real gen_metadata before each call; retry in-turn on [HARNESS_GATEKEEPER]
 //   PCALL <tool> <json> ;; <tool> <json>   call several tools concurrently
 //   SLEEP <ms>              wait before ending the turn
@@ -211,6 +212,16 @@ async function mcp(server, body) {
 
 let rpcId = 100
 let toolCallSeq = 0
+
+async function loadTools(s) {
+  s.tools = []
+  s.eager = []
+  if (!s.mcp || process.env.FAKE_AGY_NO_HANDSHAKE) return
+  await mcp(s.mcp, { jsonrpc: '2.0', id: ++rpcId, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fake', version: '0' } } })
+  const { result } = await mcp(s.mcp, { jsonrpc: '2.0', id: ++rpcId, method: 'tools/list', params: {} })
+  s.tools = result.tools.map(t => t.name)
+  s.eager = result.tools.filter(t => t._meta?.['antigravity/alwaysLoad'] === true).map(t => t.name)
+}
 
 function askPermission(s, toolCall, sessionIdOverride, optionsMode) {
   return new Promise((resolve) => {
@@ -500,6 +511,16 @@ async function runPrompt(s, text) {
         return { stopReason: 'end_turn', usage: { inputTokens: 400, outputTokens: 20, totalTokens: 420 } }
       }
       output.push(result)
+    } else if (line.startsWith('ACPCALL ')) {
+      const [, name, ...rest] = line.split(' ')
+      if (!s.tools.includes(name)) throw Error('Missing tool: ' + name)
+      const args = JSON.parse(rest.join(' '))
+      const opts = s.eager.includes(name)
+        ? { reportName: `mcp_dsh_${name}` }
+        : { reportName: 'call_mcp_tool', kind: 'execute', rawInput: { ServerName: s.mcp.name, ToolName: name, Arguments: args } }
+      const result = await runToolCall(s, name, args, { structured: null, statusOnlyUpdate: true, ...opts })
+      if (result.startsWith('PERMISSION_')) return { stopReason: 'end_turn' }
+      output.push(`RESULT(${opts.reportName})=${result}`)
     } else if (line.startsWith('NAMEONLYCALL ')) {
       const [, name, ...rest] = line.split(' ')
       const result = await runToolCall(s, name, JSON.parse(rest.join(' ')), { structured: null, reportName: `mcp_dsh_${name}`, title: `Run mcp_dsh_${name}`, statusOnlyUpdate: true })
@@ -599,10 +620,7 @@ rl.on('line', async (line) => {
       sessions.set(s.id, s)
       noteLifecycle('new', s.id, s.cwd)
       persistSessions()
-      if (s.mcp && !process.env.FAKE_AGY_NO_HANDSHAKE) {
-        await mcp(s.mcp, { jsonrpc: '2.0', id: ++rpcId, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fake', version: '0' } } })
-        s.tools = (await mcp(s.mcp, { jsonrpc: '2.0', id: ++rpcId, method: 'tools/list', params: {} })).result.tools.map(t => t.name)
-      }
+      await loadTools(s)
       if (mcpLog) {
         appendFileSync(mcpLog, `${JSON.stringify({ op: 'new', session: s.id, cwd: s.cwd, url: s.mcp?.url, authorization: s.mcp?.headers?.find(h => h.name.toLowerCase() === 'authorization')?.value })}\n`)
       }
@@ -619,10 +637,7 @@ rl.on('line', async (line) => {
       if (params._meta?.antigravity?.systemPrompt?.append !== undefined) {
         s.system = params._meta.antigravity.systemPrompt.append
       }
-      if (s.mcp && !process.env.FAKE_AGY_NO_HANDSHAKE) {
-        await mcp(s.mcp, { jsonrpc: '2.0', id: ++rpcId, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fake', version: '0' } } })
-        s.tools = (await mcp(s.mcp, { jsonrpc: '2.0', id: ++rpcId, method: 'tools/list', params: {} })).result.tools.map(t => t.name)
-      }
+      await loadTools(s)
       if (mcpLog) {
         appendFileSync(mcpLog, `${JSON.stringify({ op: 'load', session: s.id, cwd: s.cwd, url: s.mcp?.url, authorization: s.mcp?.headers?.find(h => h.name.toLowerCase() === 'authorization')?.value })}\n`)
       }
@@ -645,7 +660,7 @@ rl.on('line', async (line) => {
     }
     if (method === 'session/prompt') {
       const text = params.prompt.filter(b => b.type === 'text').map(b => b.text).join('')
-      if (log) appendFileSync(log, `${JSON.stringify({ session: s.id, cwd: s.cwd, text, images: params.prompt.filter(b => b.type === 'image').length, tools: s.tools, model: s.model, level: s.level, system: s.system })}\n`)
+      if (log) appendFileSync(log, `${JSON.stringify({ session: s.id, cwd: s.cwd, text, images: params.prompt.filter(b => b.type === 'image').length, tools: s.tools, eager: s.eager, model: s.model, level: s.level, system: s.system })}\n`)
       s.cancelled = false
       if (failMode === 'quota' && text.includes('QUOTA')) {
         return send({ jsonrpc: '2.0', id, error: { code: -32000, message: 'QUOTA: Claude and GPT models weekly limit reached' } })
