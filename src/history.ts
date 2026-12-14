@@ -382,6 +382,10 @@ export function renderFullToolContracts(tools: readonly ToolSchema[] | undefined
   return sections.join('\n\n')
 }
 
+// DSH projects file blocks to text before adapter dispatch. Keep this rule in
+// both stable session prompts so later uploads and replays need no text parsing.
+const UPLOAD_GUIDANCE = 'Uploaded attachments are read-only originals. Never overwrite, replace or `chmod` them. To edit one, read the source and save the result as a new file in an authorized writable workspace. If a tool edits in place, first create an independent writable file and copy only the bytes (e.g. `shutil.copyfileobj` into a new file opened with `xb`). Avoid links and copies that inherit read-only permissions, including `cp`, `shutil.copy` and `shutil.copy2`.'
+
 /**
  * The bridge instructions appended to the agent's system prompt.
  * @param system - the DSH system prompt.
@@ -394,6 +398,7 @@ export function bridgeSystemPrompt(system: string, toolContracts?: string, cloak
     'You are the primary model of this coding session. The host owns the conversation, the tools, and their permissions.',
     DSH_TOOL_GUIDANCE,
     'Use only these tools and pass arguments exactly as their schemas define.',
+    UPLOAD_GUIDANCE,
     'When the first user message contains a <dsh_history> block, it reproduces the earlier part of this conversation; continue from the newest input after it without repeating completed actions.',
     `Each MCP tool result is capped at about 9.5 KB, so one \`${AGENT_TOOL_PREFIX}read\` call never returns a file over about 180 lines whole: page through it with \`offset\` and \`limit\` (for example \`limit: 160\`) and follow the continuation notice at the end of a capped result.`,
   ].join('\n')
@@ -460,6 +465,7 @@ export function nativeBridgeSystemPrompt(
     'Follow the latest DSH system and tool updates. Never call a disabled tool.',
     ...(cwd ? [`Current workspace: ${JSON.stringify(cwd)}. Resolve relative paths from this directory and respect DSH workspace boundaries.`] : []),
     'DSH file tools include `mcp_dsh_read`, `mcp_dsh_glob`, `mcp_dsh_grep`, `mcp_dsh_edit` and `mcp_dsh_write` when available. Page large reads using offset and limit (e.g. 160 lines).',
+    UPLOAD_GUIDANCE,
     nativeTools.includes('run_command')
       ? 'Use `run_command` for shell commands. Native task ids are separate from DSH agent and job ids.'
       : 'For DSH commands use `mcp_dsh_bash` and DSH job tools for background jobs.',
