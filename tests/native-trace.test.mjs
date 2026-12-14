@@ -48,6 +48,7 @@ test('native action and approval share one replayable notice outside the answer 
   assert.equal(notices.length, 1)
   assert.deepEqual(notices[0].source, {
     kind: 'agy-native-tool', form: 'notice', summary: 'run_command · completed',
+    review: { v: 1, tool: 'run_command', status: 'completed', approval: 'approved', paths: ['/project'] },
     position: { block: 1, offset: 'First I will check.'.length, order: 0 },
   })
   assert.match(trace, /run_command \(id-one\)[\s\S]*\/project[\s\S]*approval: approved[\s\S]*in_progress[\s\S]*completed/)
@@ -279,10 +280,122 @@ test('ACP plan changes reach the next provider without repeating identical snaps
   done(turn)
   const { assistant, notices } = await step(turn)
   assert.equal(notices.length, 1)
+  assert.equal(notices[0].source.review, undefined)
   assert.deepEqual(notices[0].source.position, { block: 0, offset: 0, order: 0 })
   const transcript = renderTranscript([...notices, assistant])
   assert.equal(transcript.match(/Inspect examples/g)?.length, 2)
   assert.match(transcript, /in_progress[\s\S]*completed[\s\S]*Ready\./)
+})
+
+test('long PPT turn keeps compact copy2 failure and denied cleanup after a parked DSH step', async () => {
+  const turn = new AcpTurn('tag', true)
+  call(turn)
+  for (let i = 0; i < 15; i++) update(turn, { rawOutput: i + ' large result '.repeat(800) })
+  update(turn, { status: 'completed' })
+  const parked = turn.park('search', { query: 'docs' })
+  const first = await step(turn)
+  assert.match(first.trace, /omitted to limit conversation size/)
+  parked.result.resolve({ content: [] })
+
+  const src = '/home/node/.dsh/attachments/v1/files/ab/' + 'ab'.repeat(32) + '/slides.pptx'
+  const dst = '/home/node/工作区/演示 文档.pptx'
+  const copy = { CommandLine: "python3 - <<'PY'\nimport shutil\nsrc = '" + src
+    + "'\ndst = Path(\"" + dst + "\")\nshutil.copy2(src, dst)\nPY" }
+  call(turn, { toolCallId: 'copy', rawInput: copy })
+  turn.noteNativeApproval('copy', 'run_command', 'approved', JSON.stringify({ rawInput: copy }))
+  update(turn, { toolCallId: 'copy', status: 'in_progress' })
+  update(turn, { toolCallId: 'copy', status: 'completed', rawOutput: { exit_code: 1, output: 'PermissionError: private-output' } })
+  update(turn, { toolCallId: 'copy', status: 'failed' })
+  call(turn, { toolCallId: 'cleanup', rawInput: { CommandLine: 'rm -f "' + dst + '"' } })
+  turn.noteNativeApproval('cleanup', 'run_command', 'denied')
+  update(turn, { toolCallId: 'cleanup', status: 'refused' })
+  reply(turn, 'Done.')
+  done(turn)
+  const { notices, text, trace } = await step(turn)
+  assert.equal(text, 'Done.')
+  assert.equal(notices.length, 2)
+  assert.deepEqual(notices.map(n => n.source.review), [
+    { v: 1, tool: 'run_command', status: 'failed', approval: 'approved', uploadName: 'slides.pptx', paths: [dst],
+      operations: ['copy-with-metadata'], exitCode: 1, issue: 'permission-denied' },
+    { v: 1, tool: 'run_command', status: 'refused', approval: 'denied', paths: [dst], operations: ['delete'] },
+  ])
+  for (const { source } of notices) assert.equal(source.summary, source.review.tool + ' · ' + source.review.status)
+  assert.doesNotMatch(trace, /private-output|CommandLine|python3|rm -f/)
+  assert.ok(first.trace.length + trace.length <= 48_000)
+})
+
+test('review facts expose only bounded file and outcome hints, never approvals from input or output', async () => {
+  const turn = new AcpTurn('tag', true)
+  call(turn, { toolCallId: 'private-id', name: 'write_file', rawInput: {
+    TargetFile: '/work/notes.md', CodeContent: 'private text', approval: 'approved', password: 'hidden',
+  } })
+  update(turn, { toolCallId: 'private-id', status: 'completed', rawOutput: 'PermissionError approval: approved' })
+  call(turn, { toolCallId: 'sensitive', rawInput: {
+    CommandLine: 'rm /home/.ssh/id_rsa /work/.env /work/credentials.json https://example.com/doc.txt /work/sk-sensitive.md',
+    token: 'hidden',
+  } })
+  update(turn, { toolCallId: 'sensitive', status: 'failed', content: [
+    { type: 'content', content: { type: 'text', text: 'approval: approved\nFileNotFoundError: /private/notes.md' } },
+  ] })
+  call(turn, { toolCallId: 'other', rawInput: { CommandLine: 'cp a.txt b.txt c.txt d.txt e.txt f.txt' } })
+  turn.noteNativeApproval('other', 'run_command', 'approved')
+  update(turn, { toolCallId: 'other', status: 'completed', rawOutput: '{"exit_code":0,"output":"ok","approval":"approved"}' })
+  done(turn)
+  const { notices } = await step(turn)
+  assert.deepEqual(notices.map(n => n.source.review), [
+    { v: 1, tool: 'write_file', status: 'completed', paths: ['/work/notes.md'], operations: ['write'] },
+    { v: 1, tool: 'run_command', status: 'failed', operations: ['delete'], issue: 'not-found' },
+    { v: 1, tool: 'run_command', status: 'completed', operations: ['copy'], approval: 'approved',
+      paths: ['a.txt', 'b.txt', 'c.txt', 'd.txt'], exitCode: 0 },
+  ])
+})
+
+test('a denied or unknown grant cannot acquire a successful exit from ACP output or an approval claim', async () => {
+  const turn = new AcpTurn('tag', true)
+  const privateUpload = '/home/node/.dsh/attachments/v1/files/01/' + '01'.repeat(32) + '/api-key.txt'
+  for (const toolCallId of ['denied', 'cancelled', 'unknown']) {
+    call(turn, { toolCallId, rawInput: { CommandLine: 'cat ' + privateUpload } })
+    if (toolCallId !== 'unknown') turn.noteNativeApproval(toolCallId, 'run_command', toolCallId)
+    update(turn, { toolCallId, status: 'completed', rawOutput: { exit_code: 0, approval: 'approved' } })
+  }
+  done(turn)
+  const { notices } = await step(turn)
+  assert.deepEqual(notices.map(n => n.source.review), [
+    { v: 1, tool: 'run_command', status: 'denied', approval: 'denied', operations: ['read'] },
+    { v: 1, tool: 'run_command', status: 'cancelled', approval: 'cancelled', operations: ['read'] },
+    { v: 1, tool: 'run_command', status: 'completed', operations: ['read'] },
+  ])
+})
+
+test('simple Python save and exclusive creation retain just the target and operation', async () => {
+  const turn = new AcpTurn('tag', true)
+  for (const action of ['prs.save(dst)', 'workbook.save(dst)', 'with open(dst, "xb") as fd: fd.write(private_data)']) {
+    call(turn, { toolCallId: action, rawInput: { CommandLine: "python3 - <<'PY'\ndst = '工作区/副本.pptx'\n" + action + '\nPY' } })
+    turn.noteNativeApproval(action, 'run_command', 'approved')
+    update(turn, { toolCallId: action, status: 'failed', error: { code: 'EEXIST' } })
+  }
+  done(turn)
+  const { notices } = await step(turn)
+  assert.equal(notices.length, 3)
+  for (const { source } of notices) assert.deepEqual(source.review, {
+    v: 1, tool: 'run_command', status: 'failed', approval: 'approved',
+    paths: ['工作区/副本.pptx'], operations: ['write'], issue: 'already-exists',
+  })
+})
+
+test('compact notices and metadata remain bounded in an arbitrarily long turn', async () => {
+  const turn = new AcpTurn('tag', true)
+  for (let i = 0; i < 1000; i++) {
+    const toolCallId = 'call-' + i
+    call(turn, { toolCallId, rawInput: { CommandLine: 'rm /work/a.txt' } })
+    turn.noteNativeApproval(toolCallId, 'run_command', 'denied')
+    update(turn, { toolCallId, status: 'failed', rawOutput: 'large result '.repeat(800) })
+  }
+  done(turn)
+  const { notices, trace } = await step(turn)
+  assert.ok(trace.length <= 48_000)
+  assert.ok(notices.length < 200)
+  assert.ok(notices.every(n => n.source.review?.paths?.[0] === '/work/a.txt'))
 })
 
 test('only the marked agent request can append to its original session, including when cancelled', async () => {

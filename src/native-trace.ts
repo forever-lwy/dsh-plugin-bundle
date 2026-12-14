@@ -1,6 +1,7 @@
 /** Record native ACP activity as non-executable DSH context, separate from the answer. */
 import { boundContextSummary, createUserMessage, type RequestMessage } from '@deepseek-ai/dsh-llm'
 import type { AcpSessionUpdate } from './acp-process.ts'
+import { reviewSummary, type NativeReviewSummary } from './native-review.ts'
 
 export type NativeApproval = 'approved' | 'denied' | 'cancelled'
 
@@ -14,7 +15,10 @@ export interface NativeTracePosition {
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
-    'agy-native-tool': { kind: 'agy-native-tool'; form: 'notice'; summary: string; position?: NativeTracePosition }
+    'agy-native-tool': {
+      kind: 'agy-native-tool'; form: 'notice'; summary: string
+      position?: NativeTracePosition; review?: NativeReviewSummary
+    }
   }
 }
 
@@ -26,6 +30,7 @@ export interface NativeTraceRecord {
   header: string
   text: string
   position?: NativeTracePosition
+  review?: NativeReviewSummary
 }
 
 export function isNativeTrace(message: RequestMessage): boolean {
@@ -36,12 +41,17 @@ export function isNativeTrace(message: RequestMessage): boolean {
 export function nativeTraceMessage(record: NativeTraceRecord) {
   const summary = boundContextSummary([record.name, record.status].filter(Boolean).join(' · '))
   return createUserMessage({
-    source: { kind: 'agy-native-tool', form: 'notice', summary, ...(record.position && { position: record.position }) },
+    source: {
+      kind: 'agy-native-tool', form: 'notice', summary,
+      ...(record.position && { position: record.position }),
+      ...(record.review && { review: record.review }),
+    },
     content: [{ type: 'text', text: record.header + record.text }],
   })
 }
 
 const MAX_TURN = 48_000
+const COMPACT_RESERVE = 8_000
 const MAX_FIELD = 6_000
 const OMITTED = '[truncated]'
 const PRIVATE = '[redacted]'
@@ -106,6 +116,7 @@ interface Call {
   seen: Set<string>
   terminal: boolean
   status: string
+  review?: NativeReviewSummary
 }
 
 /** ACP may mirror the very same tool result in rawOutput and one nested text block. */
@@ -121,7 +132,8 @@ function unwrapText(item: unknown): unknown {
 /** One per turn, shared across its parked DSH steps. A null identity is permanently excluded. */
 export class NativeTrace {
   private readonly calls = new Map<string, Call | null>()
-  private budget = MAX_TURN
+  private budget = MAX_TURN - COMPACT_RESERVE
+  private reserve = COMPACT_RESERVE
   private lastPlan: string | undefined
   hasActivity = false
 
@@ -177,20 +189,45 @@ export class NativeTrace {
     }
     if (!call) {
       if (!name) return
-      call = { name, seen: new Set(), terminal: false, status: '' }
+      call = { name, seen: new Set(), terminal: false, status: 'pending' }
       this.calls.set(id, call)
     }
     const status = fields.status
-    if (status === 'completed' || status === 'failed' || status === 'cancelled' || status === 'refused') {
+    if (fields.approval === 'denied' || fields.approval === 'cancelled') {
+      call.status = fields.approval
+    } else if ((call.review?.approval === 'denied' || call.review?.approval === 'cancelled')
+      && (status === 'completed' || status === 'in_progress' || status === 'pending')) {
+      // ACP completion of a refused permission exchange is not a tool execution.
+      delete fields.status
+    } else if (status === 'completed' || status === 'failed' || status === 'cancelled' || status === 'refused') {
       call.terminal = true
       call.status = status
     } else if (call.terminal) delete fields.status // A late ACP start can follow the post-tool hook.
-    else if (fields.approval === 'denied' || fields.approval === 'cancelled') call.status = fields.approval
     else if (status === 'in_progress' || status === 'pending') call.status = status
     else if (fields.approval === 'approved') call.status = 'approved'
     // Decisions, including refusals, should never trigger automatic retries.
     if (fields.approval || status === 'in_progress' || call.terminal || fields.rawOutput != null) this.hasActivity = true
-    if (this.budget === 0) return
+    if (this.budget === 0 && this.reserve === 0) return
+    const review = reviewSummary(call.name, call.status, fields, call.review)
+    const changed = review && JSON.stringify(review) !== JSON.stringify(call.review)
+    if (review) call.review = review
+    if (this.budget === 0) {
+      // Preserve decisions and outcomes even after a large result has exhausted
+      // the detail budget. Each bounded snapshot costs at least one text line.
+      if (!changed || !review) return
+      const text = '[Native ' + call.name + ' · ' + (call.status || 'pending')
+        + (review.approval ? ', approval: ' + review.approval : '')
+        + (review.exitCode === undefined ? '' : ', exit: ' + review.exitCode)
+        + (review.issue ? ', ' + review.issue : '') + ']'
+      // Also bound accumulated metadata for a stream of long path lists.
+      const cost = Math.max(text.length + 1, Math.ceil(JSON.stringify(review).length / 4))
+      if (cost > this.reserve) {
+        this.reserve = 0
+        return
+      }
+      this.reserve -= cost
+      return { id, name: call.name, status: call.status, header: '', text, review }
+    }
 
     const lines: string[] = []
     for (const [key, value] of Object.entries(fields)) {
@@ -207,9 +244,11 @@ export class NativeTrace {
         call.seen.add(signature)
       }
     }
-    if (!lines.length && call.seen.size) return
+    if (!lines.length && call.seen.size && !changed) return
     call.seen.add('start')
-    return this.block(id, call.name, call.status, lines.join('\n'))
+    const record = this.block(id, call.name, call.status, lines.join('\n'))
+    if (review) record.review = review
+    return record
   }
 
   private block(id: string, name: string, status: string, body: string): NativeTraceRecord {

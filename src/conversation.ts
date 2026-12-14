@@ -768,6 +768,8 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
         if (previous) {
           previous.text += '\n' + record.text
           previous.status = record.status
+          // NativeTrace carries forward earlier fields in the latest snapshot.
+          if (record.review) previous.review = record.review
         } else {
           // Capture first appearance, not completion. Parallel calls can finish
           // out of order. A held prefix belongs to the next text block.

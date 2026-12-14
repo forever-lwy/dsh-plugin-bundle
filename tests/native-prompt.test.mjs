@@ -1,13 +1,63 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mountBridge } from '../lib/acp-session.js'
-import { inputPrompt, nativeSearchGuidance, prepareNativeRequest, renderTranscript } from '../lib/history.js'
+import { projectFilesToText } from '@deepseek-ai/dsh-llm'
+import { mountBridge, planPrompt } from '../lib/acp-session.js'
+import { inputPrompt, nativeSearchGuidance, prepareNativeRequest, renderTranscript, replayPrompt, splitSystem } from '../lib/history.js'
 import { resolveActiveToolSchemas, toBridgeTools } from '../lib/tool-bridge.js'
+import { digest } from '../lib/util.js'
 
 const message = (id, role, text, kind) => ({ id, role, content: [{ type: 'text', text }], source: { kind } })
 const system = (id, text) => message(id, 'system', text, 'system-prompt')
 const user = (id, text) => message(id, 'user', text, 'user')
 const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'chat' }
+
+test('both session prompts protect read-only attachments across initial, incremental and replayed DSH input', async () => {
+  const file = { name: '项目 演示.pptx', bytes: 42, attachmentId: `sha256:${'a'.repeat(64)}` }
+  const path = `/home/node/.dsh/attachments/v1/files/aa/${file.attachmentId.slice(7)}/${file.name}`
+  const upload = user('upload', '修改第三页')
+  upload.content.push({ type: 'file', attachment: file })
+  const [projected] = projectFilesToText([upload], () => path)
+  const handle = projected.content[1].text
+  assert.match(handle, /verbatim read-only copy/)
+  assert.ok(handle.includes(path))
+  const noImage = async () => assert.fail('a document is not an image')
+  for (const engineMode of ['native', 'bridge']) {
+    const prepare = messages => {
+      const request = { ...base, messages }
+      if (engineMode === 'bridge') return splitSystem(request, true)
+      const native = prepareNativeRequest(request)
+      return { system: native.rulesText, messages: native.messages }
+    }
+    const conv = { purpose: 'main', dshSessionId: base.sessionId, advertisedTools: [] }
+    const mount = system => mountBridge(conv, {
+      engineMode, system, promptCloak: engineMode === 'bridge', bridgeUrl: 'http://localhost', registerTenant() {},
+    }).systemAppend
+    const first = prepare([projected])
+    const instructions = mount(first.system)
+    const plain = instructions.replaceAll('\u200b', '')
+    assert.match(plain, /read-only originals.*Never overwrite, replace or `chmod`/)
+    assert.match(plain, /save the result as a new file.*independent writable file.*copy only the bytes/)
+    assert.match(plain, /`shutil\.copyfileobj`.*`xb`.*Avoid links.*`shutil\.copy2`/)
+    assert.ok(!plain.includes(path))
+    assert.equal((await replayPrompt([], first.messages, noImage))[1].text, handle)
+
+    const intro = user('intro', '我稍后上传文件')
+    const later = prepare([intro, projected])
+    const live = planPrompt({ ...conv, sessionId: 'live', knownIds: [intro.id], systemHash: digest(prepare([intro]).system) },
+      later.system, later.messages, base.provider)
+    assert.equal(live.rebuild, false)
+    assert.equal(mount(prepare([intro]).system), instructions)
+    assert.equal((await inputPrompt(live.input, noImage))[1].text, handle)
+
+    const replay = prepare([projected, message('a1', 'assistant', '已收到', 'model'), user('u2', '继续修改')])
+    const plan = planPrompt(conv, replay.system, replay.messages, base.provider)
+    assert.equal(plan.rebuild, true)
+    assert.equal(mount(replay.system), instructions)
+    const blocks = await replayPrompt(plan.history, plan.input, noImage)
+    assert.ok(blocks[0].text.includes(handle))
+    assert.equal(blocks.at(-1).text, '继续修改')
+  }
+})
 
 test('native system prompt opt-in preserves the initial ACP prefix and forwards updates in order', async () => {
   const messages = [
