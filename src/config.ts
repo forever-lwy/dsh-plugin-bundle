@@ -73,6 +73,14 @@ export const ENGINE_MODES = ['bridge', 'native'] as const
 /** One Antigravity ACP agent engine mode. */
 export type EngineMode = typeof ENGINE_MODES[number]
 
+/** Preserve the two existing YAML values. The two other channels are opt-in. */
+export type NativePromptMode = boolean | 'user' | 'tool'
+
+export function parseNativePromptMode(value: unknown): NativePromptMode {
+  if (typeof value === 'boolean' || value === 'user' || value === 'tool') return value
+  throw new TypeError('Invalid antigravity nativeAppendSystem')
+}
+
 /**
  * How plan quota and account metadata are queried:
  * - `cli`: run `agy -p /usage --output-format json` only, without reading or
@@ -151,8 +159,8 @@ export interface Config {
   fastDecodeWallTps: Volatile<FastDecodeCeilings>
   /** Agent engine mode (`bridge` or `native`); see {@link ENGINE_MODES}. */
   engineMode: Volatile<EngineMode>
-  /** Include DSH's full agent-loop instructions alongside the native system prompt. */
-  nativeAppendSystem: Volatile<boolean>
+  /** DSH instructions for Native and its base timeline reports. */
+  nativeAppendSystem: Volatile<NativePromptMode>
   /** Disabled built-ins. The effective allowlist is restricted to known CLI tools. */
   nativeExcludedTools: Volatile<string[]>
   /** Whether to rewrite known DSH prompt sentences and insert zero-width spaces into prose words in `bridge` mode (ignored in `native` mode). */
@@ -212,7 +220,7 @@ export const Config: z<Config> = z.object({
     argon: z.number().min(0).default(DEFAULT_FAST_DECODE_WALL_TPS.argon),
   }).default({})),
   engineMode: maybeVolatile(z.union(ENGINE_MODES).default('native')),
-  nativeAppendSystem: maybeVolatile(z.boolean().default(false)),
+  nativeAppendSystem: maybeVolatile(z.union([z.boolean(), z.const('user'), z.const('tool')]).default(false)),
   nativeExcludedTools: maybeVolatile(z.array(z.union(ACCEPTED_NATIVE_EXCLUSIONS)).default([])),
   promptCloak: maybeVolatile(z.boolean().default(true)),
   quotaSource: maybeVolatile(z.union(QUOTA_SOURCES).default('cli')),

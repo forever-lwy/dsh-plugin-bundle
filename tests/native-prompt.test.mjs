@@ -95,6 +95,41 @@ test('native system prompt opt-in preserves the initial ACP prefix and forwards 
   assert.equal(disabled.messages[0].content[0].text, 'Current DSH file policy: read-only.')
 })
 
+test('timeline reports follow Native prompt selection while standalone summaries and other tasks keep their own instructions', async () => {
+  const prefix = [system('s1', 'Host system'), message('rules', 'user', 'Local rules', 'agent-instructions'),
+    user('u1', 'Task'), message('a1', 'assistant', 'Done', 'model'), system('s2', 'Host revision')]
+  const question = { role: 'user', content: [{ type: 'text', text: 'Write a Timeline report.' }] }
+  const request = { ...base, system: 'Host prefix', purpose: 'timeline-report', messages: [...prefix, question] }
+  const snapshot = structuredClone(request)
+  for (const mode of [false, true, 'user', 'tool']) {
+    const prepared = prepareNativeRequest(request, mode)
+    const { rulesText, messages, delivery } = prepared
+    const replay = await replayPrompt([], messages, async () => undefined, undefined, false,
+      delivery?.channel === 'user' ? delivery.text : undefined)
+    const text = replay.map(b => b.text).join('')
+    if (mode === true) assert.match(rulesText, /Local rules/)
+    else {
+      assert.equal(rulesText, '')
+      assert.match(text, /Local rules/)
+    }
+    assert.ok(text.endsWith('Write a Timeline report.'))
+    assert.equal(rulesText.includes('Host system'), mode === true)
+    assert.equal(text.includes('Host system'), mode === 'user')
+    if (mode === false) assert.doesNotMatch(JSON.stringify(prepared), /Host (prefix|system|revision)/)
+    if (mode === 'tool') {
+      assert.equal(delivery.channel, 'tool')
+      assert.equal(delivery.text, 'Host prefix\n\nHost system\n\nHost revision')
+      assert.doesNotMatch(text, /Host/)
+    }
+    for (const purpose of ['timeline-report', 'review', 'title']) {
+      const standalone = prepareNativeRequest({ ...base, purpose, messages: [question], system: 'Standalone format' }, mode)
+      assert.equal(standalone.rulesText, 'Standalone format')
+      assert.equal(standalone.delivery, undefined)
+    }
+  }
+  assert.deepEqual(request, snapshot)
+})
+
 test('auxiliary instructions survive the native opt-out without attaching the conversation tool bridge', () => {
   const input = { role: 'user', content: [{ type: 'text', text: 'Review this command.' }] }
   const request = { system: 'Return a verdict.', messages: [system('s', 'Follow the review policy.'), input] }

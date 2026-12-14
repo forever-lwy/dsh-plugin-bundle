@@ -9,7 +9,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { InvocationDescriptor, TypertCodec } from '@deepseek-ai/dsh-typert-protocol'
 import { isDefaultSystemLabel, type AccountStatus, type LoginResult, type LoginTicket } from './accounts.ts'
-import { asDegradeAction, asEffort, asEngineMode, asQuotaSource, asQuotaSwitchThreshold, type AccountProfile } from './config.ts'
+import { asDegradeAction, asEffort, asEngineMode, asQuotaSource, asQuotaSwitchThreshold, parseNativePromptMode, type AccountProfile } from './config.ts'
 import { parseNativeExclusions } from './native-tools.ts'
 import type { QuotaSnapshot } from './quota.ts'
 import type { AntigravityRuntime, LiveOverrides, RuntimeStatus } from './runtime.ts'
@@ -243,10 +243,7 @@ export function parseConfigureRequest(value: unknown): LiveOverrides {
     if (mode === undefined) throw new TypeError('Invalid antigravity engineMode')
     out.engineMode = mode
   }
-  if (record.nativeAppendSystem !== undefined) {
-    if (typeof record.nativeAppendSystem !== 'boolean') throw new TypeError('Invalid antigravity nativeAppendSystem')
-    out.nativeAppendSystem = record.nativeAppendSystem
-  }
+  if (record.nativeAppendSystem !== undefined) out.nativeAppendSystem = parseNativePromptMode(record.nativeAppendSystem)
   if (record.nativeExcludedTools !== undefined) out.nativeExcludedTools = parseNativeExclusions(record.nativeExcludedTools)
   if (record.promptCloak !== undefined) {
     if (typeof record.promptCloak !== 'boolean') throw new TypeError('Invalid antigravity promptCloak')

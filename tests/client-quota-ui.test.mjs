@@ -1150,9 +1150,15 @@ test('native settings persist prompt append and edit individual or filtered excl
   const lastPatch = () => JSON.parse(JSON.stringify(patches.at(-1)))
 
   await click('追加 DSH 系统提示词关闭')
-  await click('开启')
+  await click('系统提示词')
   assert.deepEqual(lastPatch(), { nativeAppendSystem: true })
-  await click('追加 DSH 系统提示词开启')
+  await click('追加 DSH 系统提示词系统提示词')
+  await click('用户提示词')
+  assert.deepEqual(lastPatch(), { nativeAppendSystem: 'user' })
+  await click('追加 DSH 系统提示词用户提示词')
+  await click('工具描述')
+  assert.deepEqual(lastPatch(), { nativeAppendSystem: 'tool' })
+  await click('追加 DSH 系统提示词工具描述')
   await click('关闭')
   assert.deepEqual(lastPatch(), { nativeAppendSystem: false })
 

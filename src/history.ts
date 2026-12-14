@@ -9,6 +9,7 @@
  */
 
 import type { ContentBlock, GenerateOptions, RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
+import type { NativePromptMode } from './config.ts'
 import { isNativeTrace } from './native-trace.ts'
 import type { BridgeTool } from './mcp-bridge.ts'
 
@@ -91,6 +92,7 @@ export interface PreparedNativeRequest {
   rulesText: string
   messages: RequestMessage[]
   sessionContext: NativeSessionContext
+  delivery?: { channel: 'user' | 'tool'; text: string }
 }
 
 function messageSourceKind(message: RequestMessage): string | undefined {
@@ -293,35 +295,46 @@ export function extractNativeSessionContext(messages: readonly RequestMessage[])
 }
 
 /**
- * Keep the initial system prompt stable for ACP session reuse. Later system
- * messages remain in history so the incremental prompt and replay paths can
- * both deliver them as `<system_update>` at the original point in the turn.
- * Workspace instructions and policy snapshots are independent of this choice.
+ * System and user delivery keep subsequent updates at their original point.
+ * Tool descriptions are fixed at handshake, so include revisions in the
+ * description and let the runtime invalidate a session if the text changes.
  * @param options - the model request.
- * @param appendSystem - include the DSH agent loop's system prompt in native mode.
+ * @param appendSystem - select the destination of the DSH agent loop's system prompt.
  * @returns the extracted workspace rules, filtered messages, and session context.
  */
-export function prepareNativeRequest(options: GenerateOptions, appendSystem = false): PreparedNativeRequest {
+export function prepareNativeRequest(options: GenerateOptions, appendSystem: NativePromptMode = false): PreparedNativeRequest {
   const sessionContext = extractNativeSessionContext(options.messages)
-  // Reviewers, title generators and other one-shot callers put the task itself
-  // in the system slot, even when the main conversation opts out.
-  const includeSystem = appendSystem || options.sessionId === undefined || Boolean(options.purpose)
-  const rules: string[] = includeSystem && options.system ? [options.system] : []
+  // A base report replays the main request. Rollups and format repairs have
+  // a standalone task (one synthetic user input, no session prefix). Their
+  // system field is the report format, as distinct from the agent loop.
+  const purpose: string | undefined = options.purpose
+  const only = options.messages.length === 1 ? options.messages[0] : undefined
+  const timeline = purpose === 'timeline-report'
+  const standalone = timeline
+    ? only?.role === 'user' && !only.id && !only.source && !!options.system
+    : !!purpose || options.sessionId === undefined
+  const mode = standalone ? true : appendSystem
+  const rules: string[] = mode === true && options.system ? [options.system] : []
+  const delivered: string[] = typeof mode === 'string' && options.system ? [options.system] : []
   const remaining: RequestMessage[] = []
   let leading = true
   let sawAssistant = false
   for (const message of options.messages) {
     if (message.role === 'system') {
-      if (!includeSystem) continue
+      if (!mode) continue
       const text = textOf(message.content)
       if (!text) continue
-      if (leading) rules.push(text)
+      if (mode === 'tool' || (mode === 'user' && leading)) delivered.push(text)
+      else if (leading) rules.push(text)
       else remaining.push(message)
       continue
     }
     leading = false
     if (message.role === 'assistant') sawAssistant = true
-    if (collectLeadingInstructionRule(message, sawAssistant, rules)) continue
+    // A report is a copy of the conversation. Keep workspace rules in that
+    // copy when system delivery is off, rather than promoting them into a
+    // fresh system suffix. Interactive sessions still get elevated rules.
+    if ((!timeline || mode === true) && collectLeadingInstructionRule(message, sawAssistant, rules)) continue
     if (message.role === 'user' && messageSourceKind(message) === 'runtime-context') {
       const { entry, policyText, cleared } = parseRuntimeContextMessage(message)
       const notice = cleared ? textOf(message.content) : [policyText, entry.teamIdentity].filter(Boolean).join('\n\n')
@@ -334,6 +347,7 @@ export function prepareNativeRequest(options: GenerateOptions, appendSystem = fa
     rulesText: rules.join('\n\n'),
     messages: remaining,
     sessionContext,
+    ...(typeof mode === 'string' && delivered.length ? { delivery: { channel: mode, text: delivered.join('\n\n') } } : {}),
   }
 }
 
@@ -600,6 +614,7 @@ export async function promptBlocks(content: readonly ContentBlock[], resolveImag
  * @param resolveImage - image byte resolver.
  * @param maxHistoryBytes - combined history and input byte ceiling; defaults to {@link UNLOCKED_REPLAY_BUDGET_BYTES}.
  * @param cloak - whether to rewrite and cloak `<system_update>` blocks.
+ * @param userContext - optional host context sent once at the start of the rebuilt ACP user prompt.
  * @returns prompt blocks.
  */
 export async function replayPrompt(
@@ -608,15 +623,18 @@ export async function replayPrompt(
   resolveImage: ImageResolver,
   maxHistoryBytes?: number,
   cloak = false,
+  userContext?: string,
 ): Promise<AcpPromptBlock[]> {
   const inputBlocks: AcpPromptBlock[] = input.length > 0
     ? await inputPrompt(input, resolveImage, { cloak })
     : [{ type: 'text', text: EMPTY_INPUT_CONTINUATION }]
   const blocks: AcpPromptBlock[] = []
+  const prefix = userContext ? `<dsh_context source="host">\n${userContext}\n</dsh_context>\n\n` : ''
+  if (prefix) blocks.push({ type: 'text', text: prefix })
   if (history.length > 0) {
     const maxBytes = maxHistoryBytes ?? UNLOCKED_REPLAY_BUDGET_BYTES
     const inputBytes = inputBlocks.reduce((total, block) => total + (block.type === 'text' ? utf8Bytes(block.text) : 0), 0)
-    const overhead = utf8Bytes(HISTORY_OPEN) + utf8Bytes(HISTORY_CLOSE) + OMISSION_NOTICE_RESERVE_BYTES
+    const overhead = utf8Bytes(prefix) + utf8Bytes(HISTORY_OPEN) + utf8Bytes(HISTORY_CLOSE) + OMISSION_NOTICE_RESERVE_BYTES
     const { text, kept } = historyTranscript(history, Math.max(0, maxBytes - inputBytes - overhead), cloak)
     if (text.length > 0) blocks.push({ type: 'text', text })
     if (kept.length > 0) {

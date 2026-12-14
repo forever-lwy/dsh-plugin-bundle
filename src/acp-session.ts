@@ -34,6 +34,9 @@ export interface Conversation {
   /** The CLI allowlist of the front serving this request. */
   nativeTools?: readonly string[]
   nativeIdentity?: string
+  /** Recomputed per request. Neither the prompt nor its descriptor belongs in the session index. */
+  nativeUserPrompt?: string | undefined
+  contextTool?: BridgeTool | undefined
   reviewController?: AbortController
   requestSignal?: AbortSignal | undefined
   readonly dshSessionId: string | undefined
@@ -274,7 +277,7 @@ export function mountBridge(conv: Conversation, port: BridgeMountPort): BridgeMo
   // is judging. Named main sessions need it for dynamic tool additions.
   const toolFree = mode === 'native' && conv.advertisedTools.length === 0
     && (conv.dshSessionId === undefined || conv.purpose !== MAIN_PURPOSE)
-  const attachMcp = !toolFree && (conv.advertisedTools.length > 0 || conv.purpose === MAIN_PURPOSE)
+  const attachMcp = toolFree ? !!conv.contextTool : (conv.advertisedTools.length > 0 || conv.purpose === MAIN_PURPOSE)
   const tenantKey = attachMcp ? randomBytes(16).toString('hex') : undefined
   const tenantSecret = tenantKey !== undefined ? randomBytes(24).toString('hex') : undefined
   const mcpServers: McpServerEntry[] = tenantKey !== undefined && tenantSecret !== undefined
