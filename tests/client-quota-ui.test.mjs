@@ -255,7 +255,7 @@ const flush = async () => {
   await new Promise((resolve) => setTimeout(resolve, 0))
 }
 
-function loadClientPlugin({ language = 'zh-CN', remoteService, sessions, uiWorkspace, clipboard, onOpen } = {}) {
+function loadClientPlugin({ language = 'zh-CN', remoteService, sessions, uiWorkspace, clipboard, onOpen, sharedMenu = false } = {}) {
   const { React, mount } = createMiniReact()
   const listeners = new Map()
   const document = {
@@ -385,6 +385,9 @@ function loadClientPlugin({ language = 'zh-CN', remoteService, sessions, uiWorks
   const service = { ...defaultService, ...(remoteService || {}) }
 
   const slots = {
+    spec(name) {
+      return !sharedMenu && name === 'conversation.input.model.parameters' ? { kind: 'list' } : undefined
+    },
     inject(_slotName, registerFn) {
       return registerFn()
     },
@@ -1201,6 +1204,52 @@ test('native settings persist prompt append and edit individual or filtered excl
   assert.deepEqual(lastPatch(), { nativeExcludedTools: ['search_web', 'read_file', 'run_command', 'generate_image'] })
   await click('追加 DSH 系统提示词关闭')
   assert.equal(checks().length, 0, 'opening another setting closes the native tool picker')
+  view.unmount()
+})
+
+test('official ACP replaces the legacy switch and the DSH 0.3 menu shows the serving account limit', async () => {
+  const patches = []
+  const status = {
+    state: 'ready', version: '1.6.4', autoPatch: true, accounts: [],
+    unlock: { status: 'official', applied: false }, contextSource: 'official',
+    contextWindow: 786432, configuredContextWindow: 900000,
+    contextWindows: { 'gemini-4-argon': 450000, 'gemini-helium': 512000 },
+    contextLimits: { 'gemini-4-argon': 'account', 'gemini-helium': 'model' },
+  }
+  const { registered, mount, store } = loadClientPlugin({
+    sharedMenu: true,
+    remoteService: {
+      status: async () => status,
+      configure: async patch => {
+        patches.push(JSON.parse(JSON.stringify(patch)))
+        return { ...status, configuredContextWindow: patch.contextWindow, contextWindow: patch.contextWindow }
+      },
+    },
+  })
+  const settings = registered.get('settings.section')
+  const card = mount(settings.Component, settings.meta.inject())
+  await flush()
+  assert.match(textOf(card.tree), /官方 ACP/)
+  assert.match(textOf(card.tree), /上下文窗口900K（实际 786K）/)
+  assert.doesNotMatch(textOf(card.tree), /解锁上下文|未生效/)
+  card.unmount()
+  assert.ok(!registered.has('conversation.input.model.parameters'))
+  const slot = registered.get('conversation.input.model.options')
+  const view = mount(slot.Component, slot.meta.inject('current'))
+  await flush()
+  assert.match(textOf(view.tree), /上下文900K（实际 450K）受可用账号/)
+  store.setCurrent({ provider: 'antigravity', model: 'gemini-helium' })
+  await flush()
+  assert.match(textOf(view.tree), /上下文900K（实际 512K）已达到该模型/)
+  findOne(view.tree, n => n.props.role === 'menuitem').props.onClick()
+  await flush()
+  const choices = findAll(view.tree, n => n.props.role === 'menuitemradio')
+  assert.deepEqual(choices.map(textOf), ['自动', '786K', '750K', '512K', '256K', '900K'])
+  assert.equal(choices.at(-1).props['aria-checked'], true)
+  choices[2].props.onClick()
+  await flush()
+  assert.deepEqual(patches, [{ contextWindow: 750000 }])
+  assert.match(textOf(view.tree), /上下文750K（实际 512K）/)
   view.unmount()
 })
 

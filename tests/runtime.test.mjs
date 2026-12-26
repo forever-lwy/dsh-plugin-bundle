@@ -16,7 +16,8 @@ import { ModelCatalog } from '../lib/catalog.js'
 import { classifyAgentNotice, toTokenUsage } from '../lib/conversation.js'
 import { EMPTY_INPUT_CONTINUATION, LOCKED_REPLAY_BUDGET_BYTES, replayPrompt } from '../lib/history.js'
 import { McpBridge } from '../lib/mcp-bridge.js'
-import { assertSupportedAgyVersion, checkUnlock, prepareHome, reapOrphanAntigravityProcesses, resolveAgyBinary, resolvePythonArgv, syncOAuthToken } from '../lib/preflight.js'
+import { COMPACT_ENV, compactTokens, officialWindow } from '../lib/context-window.js'
+import { agyAtLeast, assertSupportedAgyVersion, prepareContextBinary, checkUnlock, prepareHome, reapOrphanAntigravityProcesses, resolveAgyBinary, resolvePythonArgv, syncOAuthToken } from '../lib/preflight.js'
 import { AntigravityRemote, INVOCATIONS } from '../lib/remote.js'
 import { answerPermission, recordReportedToolCall } from '../lib/tool-bridge.js'
 import {
@@ -45,7 +46,8 @@ function makeRuntime(extra = {}) {
   }
   const runtime = new AntigravityRuntime({
     config,
-    spawnAcp: (argv, cwd) => {
+    spawnAcp: (argv, cwd, env) => {
+      extra.onSpawnEnv?.(env)
       launches.push(argv[0])
       const child = spawn(process.execPath, [argv[0], ...argv.slice(1)], { cwd, env: { ...process.env, FAKE_AGY_LOG: log, FAKE_AGY_INIT: initLog, FAKE_AGY_MCP: mcpLog, ...extra.env }, stdio: ['pipe', 'pipe', 'pipe'] })
       let stderr = ''
@@ -114,7 +116,7 @@ test('resolveModel declares the context window, three efforts, and in-history sy
   assert.equal(info.reasoning.defaultEffort, 'medium')
   assert.equal(info.systemPromptUpdate, 'in-history')
   const listed = await adapter.listModels('antigravity')
-  assert.deepEqual(listed.map(m => m.id), ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'claude-opus-5-5', 'claude-sonnet-5-5'])
+  assert.deepEqual(listed.map(m => m.id), ['gemini-helium', 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'claude-opus-5-5', 'claude-sonnet-5-5'])
 })
 
 test('a tool call parks, ends the step, and resumes the same ACP turn with the DSH result', async () => {
@@ -585,6 +587,62 @@ test('locked replay drops the oldest history, closes the block, and keeps the la
   assert.ok(Buffer.byteLength(replay.text, 'utf8') <= LOCKED_REPLAY_BUDGET_BYTES + inputBytes)
 })
 
+test('cold replay preserves large message prefixes and reserves space for the latest user input', async () => {
+  assert.equal(LOCKED_REPLAY_BUDGET_BYTES, 140_000)
+  const hugeUser = user('u_big', `KEEP-PREFIX ${'😀中'.repeat(32_000)}`)
+  const blocks = await replayPrompt([user('u_old', 'older'), hugeUser], [user('u_now', 'short follow-up')], async () => undefined, LOCKED_REPLAY_BUDGET_BYTES)
+  const historyBlock = blocks[0]?.type === 'text' ? blocks[0].text : ''
+  assert.ok(historyBlock.includes('KEEP-PREFIX'), 'oversized newest user message keeps its leading prefix within budget')
+  assert.ok(historyBlock.includes('[message truncated to fit the context replay budget]'))
+  assert.ok(Buffer.byteLength(historyBlock, 'utf8') <= LOCKED_REPLAY_BUDGET_BYTES)
+
+  assert.ok(!historyBlock.includes('\uFFFD'))
+  assert.ok(blocks.at(-1).text.endsWith('short follow-up'))
+
+  // Oversized assistant message with short text + huge tool-call keeps both prose and truncated tool-call header/args.
+  const hugeToolArgs = JSON.stringify({ path: 'src/big.ts', content: `PAYLOAD-HEAD ${'b'.repeat(150_000)}` })
+  const mixedAssistant = assistant('a_mixed', [
+    { type: 'text', text: 'Writing large file now.' },
+    { type: 'tool-call', id: 'tc_big_1', name: 'write', arguments: hugeToolArgs },
+  ])
+  const mixedBlocks = await replayPrompt([user('u_prev', 'earlier'), mixedAssistant], [user('u_now2', 'continue')], async () => undefined, LOCKED_REPLAY_BUDGET_BYTES)
+  const mixedHist = mixedBlocks[0]?.type === 'text' ? mixedBlocks[0].text : ''
+  assert.ok(mixedHist.includes('Writing large file now.'), 'mixed assistant keeps leading prose')
+  assert.ok(mixedHist.includes('<tool_call id="tc_big_1" name="mcp_dsh_write">'), 'mixed assistant preserves tool-call identity')
+  assert.ok(mixedHist.includes('PAYLOAD-HEAD'), 'mixed assistant keeps tool-call arguments prefix')
+  assert.ok(mixedHist.includes('[tool call arguments truncated to fit the context replay budget]'))
+  assert.ok(Buffer.byteLength(mixedHist, 'utf8') <= LOCKED_REPLAY_BUDGET_BYTES)
+
+  // Oversized pure tool-call assistant message (no prose) must not wipe out history.
+  const pureToolAssistant = assistant('a_pure_tool', [
+    { type: 'tool-call', id: 'tc_big_2', name: 'write', arguments: hugeToolArgs },
+  ])
+  const pureBlocks = await replayPrompt([user('u_prev2', 'earlier'), pureToolAssistant], [user('u_now3', 'next')], async () => undefined, LOCKED_REPLAY_BUDGET_BYTES)
+  const pureHist = pureBlocks[0]?.type === 'text' ? pureBlocks[0].text : ''
+  assert.ok(pureHist.includes('<tool_call id="tc_big_2" name="mcp_dsh_write">'), 'pure tool-call assistant is truncated instead of dropped')
+  assert.ok(pureHist.includes('[tool call arguments truncated to fit the context replay budget]'))
+  assert.ok(Buffer.byteLength(pureHist, 'utf8') <= LOCKED_REPLAY_BUDGET_BYTES)
+
+  // Oversized system message with cloak=true stays within budget and preserves an uncloaked truncation marker.
+  const hugeSystem = { id: 'sys_big', role: 'system', content: [{ type: 'text', text: 'system prompt words '.repeat(9_000) }] }
+  const sysBlocks = await replayPrompt([user('u_prev3', 'earlier'), hugeSystem], [user('u_now4', 'go')], async () => undefined, LOCKED_REPLAY_BUDGET_BYTES, true)
+  const sysHist = sysBlocks[0]?.type === 'text' ? sysBlocks[0].text : ''
+  assert.ok(sysHist.includes('<system_update>\n'))
+  assert.ok(sysHist.includes('\n[message truncated to fit the context replay budget]\n</system_update>'), 'cloaked system truncation keeps clean marker')
+  assert.ok(Buffer.byteLength(sysHist, 'utf8') <= LOCKED_REPLAY_BUDGET_BYTES)
+
+  // This fork stores native tool activity as user-role notices. Even a
+  // truncated notice must remain tool output, never a new user instruction.
+  const trace = { ...hugeUser, source: { kind: 'agy-native-tool' } }
+  const reply = user('live', 'continue')
+  const limited = await replayPrompt([trace], [reply], async () => undefined, 4096)
+  assert.match(limited[0].text, /<tool_result source="antigravity">[\s\S]*\[tool result truncated[^\]]*\]\n<\/tool_result>/)
+  assert.doesNotMatch(limited[0].text, /<user>/)
+  assert.ok(Buffer.byteLength(limited.map(b => b.text).join('')) <= 4096)
+  const onlyInput = await replayPrompt([trace], [reply], async () => undefined, 8)
+  assert.equal(onlyInput.map(b => b.text).join(''), 'continue')
+})
+
 test('live configure updates context window, default effort, and long-decode continuations immediately', async () => {
   let notified = 0
   const { adapter, runtime } = makeRuntime({ host: { onModelsChanged: () => { notified++ } } })
@@ -621,7 +679,7 @@ test('acpClientVersion keeps the agy semver and falls back to 1.5.5', () => {
 test('every endpoint-advertised family including Sonnet and GPT-OSS appears in the picker and resolves cleanly', async () => {
   const { adapter } = makeRuntime()
   const listed = (await adapter.listModels('antigravity')).map(m => m.id)
-  assert.deepEqual(listed, ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'claude-opus-5-5', 'claude-sonnet-5-5'])
+  assert.deepEqual(listed, ['gemini-helium', 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'claude-opus-5-5', 'claude-sonnet-5-5'])
   const hydrogen = await adapter.resolveModel('antigravity', 'gemini-4-hydrogen')
   assert.deepEqual(hydrogen.reasoning.efforts.map(e => e.id), ['low', 'medium', 'high', 'xhigh'])
   assert.equal(hydrogen.context.contextWindow, 256_000)
@@ -1575,7 +1633,7 @@ function fakeUnlockCommands({ alreadyUnlocked = false, failAt } = {}) {
     const ok = stdout => ({ code: 0, stdout, stderr: '' })
     if (argv.includes('--version')) {
       const version = failAt === 'version' && argv[0] !== fake ? '1.5.29' : '1.5.28'
-      const result = ok(`fake-agy ${version}`)
+      const result = ok(`agy ${version}`)
       if (failAt === 'versionExit' && argv[0] !== fake) result.code = 1
       return result
     }
@@ -1819,6 +1877,132 @@ test('changing the unlock cannot interrupt ACP startup or a parked tool turn', a
   const result = await collect(adapter.stream({ ...base, messages }))
   assert.equal(textOf(result), 'RESULT(bash)=/workspace')
   assert.equal(prompts().length, 1)
+})
+
+test('official context starts at ACP 1.5.32 and validates decimal K/M and relative overrides', () => {
+  for (const v of ['1.5.31', '1.4.99']) assert.equal(agyAtLeast(v, [1, 5, 32]), false)
+  for (const v of ['unknown', 'not 1.6.0']) assert.equal(agyAtLeast(v, [1, 5, 32]), undefined)
+  for (const v of ['1.5.32', 'Antigravity CLI v1.5.33', 'agy 1.6.0', '1.10.0', '2.0.0']) assert.equal(agyAtLeast(v, [1, 5, 32]), true)
+  assert.equal(officialWindow(0), 512000)
+  assert.equal(officialWindow(900000), 786432)
+  assert.equal(officialWindow(0, '950K'), 786432)
+  assert.equal(officialWindow(0, '0.5M'), 500000)
+  assert.equal(officialWindow(750000, '350000'), 350000)
+  assert.equal(officialWindow(0, '40K'), 40000)
+  assert.equal(officialWindow(750000, '50%', 400000), 200000)
+  for (const v of ['1.2.3', '-1', '101%', '', '0', '1e6', 'foo']) assert.equal(compactTokens(v), undefined)
+})
+
+test('unknown agy versions cannot opt into official compaction or a legacy patch', async () => {
+  const calls = []
+  const result = await prepareContextBinary(fake, 'unknown', true, fake, async argv => { calls.push(argv) })
+  assert.equal(result.binary, fake)
+  assert.equal(result.unlock.status, 'unknown')
+  assert.deepEqual(calls, [])
+})
+
+test('replacing a legacy CLI updates the cached context on the first model lookup without a restart', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-transition-'))
+  const command = join(root, 'agy')
+  writeFileSync(command, 'legacy', { mode: 0o700 })
+  const versions = ['1.5.31', '1.6.4']
+  const { runtime, adapter } = makeRuntime({
+    config: { command, contextWindow: 512000 },
+    host: { runCommand: async argv => ({ code: 0, stdout: argv.includes('--version') ? versions.shift() : '{}', stderr: '' }) },
+  })
+  const lookup = async () => (await adapter.resolveModel('antigravity', 'gemini-4-carbon')).context.contextWindow
+  assert.equal(await lookup(), 256000)
+  writeFileSync(command, 'updated agy')
+  assert.deepEqual(await Promise.all([lookup(), lookup()]), [512000, 512000])
+  assert.equal(runtime.status().contextSource, 'official')
+  assert.equal(runtime.status().version, '1.6.4')
+  assert.equal(versions.length, 0)
+})
+
+test('Carbon on agy 1.5.32 uses the official window on the first request, including across live changes', async () => {
+  const launches = [], commands = []
+  const { adapter, runtime, prompts } = makeRuntime({
+    config: { autoPatch: true, patchScript: fake },
+    env: { FAKE_AGY_EXTRA_MODELS: 'gemini-4-carbon,gemini-helium', FAKE_AGY_EFFORTS: 'low,medium,high,xhigh' },
+    onSpawnEnv: env => launches.push(env[COMPACT_ENV]),
+    host: { runCommand: async argv => {
+      commands.push(argv)
+      return { code: 0, stdout: argv.includes('--version') ? '1.5.32' : '{}', stderr: '' }
+    } },
+  })
+  const carbon = 'gemini-4-carbon'
+  const info = await adapter.resolveModel('antigravity', carbon)
+  assert.equal(info.context.contextWindow, 512000)
+  assert.equal(launches.length, 0)
+  assert.equal(runtime.status().contextSource, 'official')
+  assert.equal(runtime.status().contextWindows[carbon], 512000)
+  const request = { provider: 'antigravity', model: carbon, sessionId: 'window', messages: [sys, user('u', 'hello')] }
+  await collect(adapter.stream(request))
+  assert.deepEqual(launches, ['512000'])
+  const windows = runtime.configure({ contextWindow: 750000 }).contextWindows
+  assert.equal(windows[carbon], 750000)
+  assert.equal(windows['gemini-helium'], 512000)
+  assert.equal(runtime.status().contextLimits['gemini-helium'], 'model')
+  await collect(adapter.stream({ ...request, sessionId: 'helium', model: 'gemini-helium', reasoningEffort: 'xhigh' }))
+  assert.deepEqual(launches, ['512000', '750000'])
+  assert.equal(prompts().at(-1).model, 'gemini-helium')
+  assert.match(prompts().at(-1).level, /xhigh/)
+  assert.equal(runtime.configure({ contextWindow: 900000 }).contextWindows[carbon], 786432)
+  assert.equal(runtime.status().configuredContextWindow, 900000)
+  assert.equal(runtime.contextWindowFor('gpt-oss-120b-medium'), 131072)
+  assert.ok(!commands.some(argv => argv.includes('--dry-run') || argv.includes('--in-place')))
+  assert.equal(commands.filter(argv => argv.includes('--version')).length, 1)
+})
+
+test('changing a window while a tool is parked never drops its result or inflates the live window', async () => {
+  const launches = []
+  let notifications = 0
+  const { runtime, adapter, prompts } = makeRuntime({
+    host: {
+      runCommand: async argv => ({ code: 0, stdout: argv.includes('--version') ? '1.6.0' : '{}', stderr: '' }),
+      onModelsChanged: () => notifications++,
+    },
+    onSpawnEnv: env => launches.push(env[COMPACT_ENV]),
+  })
+  const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'context-parked', tools: [bash] }
+  const messages = [sys, user('u1', 'CALL bash {"command":"ls"}')]
+  const start = await collect(adapter.stream({ ...base, messages }))
+  const [call] = callsOf(start)
+  assert.equal(runtime.configure({ contextWindow: 750000 }).contextWindows[base.model], 512000)
+  assert.equal(runtime.status().contextLimits[base.model], 'busy')
+  runtime.configure({ accounts: [runtimeAccount('default', { system: true, env: { [COMPACT_ENV]: '700K' } })] })
+  const beforeResult = notifications
+  messages.push(assistantFrom('a1', start), tool('t1', call.id, 'done'))
+  const resumed = await collect(adapter.stream({ ...base, messages }))
+  assert.equal(textOf(resumed), 'RESULT(bash)=done')
+  assert.ok(notifications > beforeResult)
+  assert.equal(runtime.status().contextWindows[base.model], 700000)
+  assert.deepEqual(launches, ['512000'])
+  messages.push(assistantFrom('a2', resumed), user('u2', 'continue'))
+  const next = await collect(adapter.stream({ ...base, messages }))
+  assert.equal(finishOf(next).reason.kind, 'stop')
+  assert.deepEqual(launches, ['512000', '700000'])
+  assert.equal(prompts().at(-1).session, prompts()[0].session, 'session/load resumes the same conversation after the threshold changes')
+  assert.doesNotMatch(prompts().at(-1).text, /<dsh_history>/)
+})
+
+test('model inventory, account cap and precise environment override can all narrow 1.6.0', async () => {
+  const launches = []
+  const { runtime, adapter } = makeRuntime({
+    config: { accounts: [runtimeAccount('default', { system: true, contextWindow: 400000, env: { [COMPACT_ENV]: '350K' } })] },
+    host: { runCommand: async argv => ({ code: 0, stdout: argv.includes('--version') ? '1.6.0' : '{}', stderr: '' }) },
+    onSpawnEnv: env => launches.push(env[COMPACT_ENV]),
+  })
+  const model = 'gemini-helium'
+  assert.equal((await adapter.resolveModel('antigravity', model)).context.contextWindow, 350000)
+  await runtime.ensureReady()
+  assert.deepEqual(launches, ['350000'])
+  assert.equal(runtime.status().contextWindows[model], 350000)
+  assert.equal(runtime.status().contextLimits[model], 'account')
+  runtime.configure({ contextWindow: 750000 })
+  runtime.catalog.mergeAccountInventories([[{ id: model, name: 'Gemini Helium' }]], {}, { [model]: 250000 })
+  assert.equal(runtime.status().contextWindows[model], 250000)
+  assert.equal((await adapter.resolveModel('antigravity', model)).context.contextWindow, 250000)
 })
 
 test('Windows preflight locates agy.exe in LOCALAPPDATA and PATH while skipping IDE shims and WindowsApps stubs', async () => {

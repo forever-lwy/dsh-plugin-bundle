@@ -22,6 +22,8 @@ export interface AccountSlot {
   preflight: PreflightResult | undefined
   preflightPromise: Promise<PreflightResult> | undefined
   process: AcpProcess | undefined
+  /** Official ACP threshold fixed at launch. Shared with this account's native reviewer. */
+  compactLimit: number | undefined
   starting: Promise<AcpProcess> | undefined
   /** Engine mode the running ACP front was started with, or undefined while idle. */
   engineMode: EngineMode | undefined
@@ -69,6 +71,7 @@ export function newSlot(layout: AccountLayout): AccountSlot {
     preflight: undefined,
     preflightPromise: undefined,
     process: undefined,
+    compactLimit: undefined,
     starting: undefined,
     engineMode: undefined,
     frontCwd: undefined,

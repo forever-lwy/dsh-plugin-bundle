@@ -60,7 +60,8 @@ export class AntigravityAdapter extends LlmAdapter {
   }
 
   override async resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
-    if (this.runtime.autoPatch?.()) await this.runtime.ensureContextUnlock()
+    // DSH snapshots this value before stream(), including when warmup is off.
+    await this.runtime.ensureContextUnlock()
     const entry = this.runtime.catalog.find(model)
     const efforts = this.runtime.catalog.effortsFor(model)
     const defaultEffort = efforts.length > 0 ? nearestEffort(this.runtime.defaultEffort(), efforts) : undefined

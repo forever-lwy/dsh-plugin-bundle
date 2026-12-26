@@ -62,6 +62,7 @@ export function intersectVisible(provider: readonly string[], account: readonly 
 
 /** Families shown before the first ACP session reports the account's catalog. */
 export const FALLBACK_MODELS: readonly CatalogModel[] = [
+  { id: 'gemini-helium', name: 'Gemini Helium' },
   { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
   { id: 'gemini-4-neon', name: 'Gemini 4 Neon' },
   { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
@@ -71,6 +72,7 @@ export const FALLBACK_MODELS: readonly CatalogModel[] = [
 
 /** Per-family efforts assumed before an account reports its live catalog. */
 const FALLBACK_EFFORTS_BY_MODEL: Readonly<Record<string, readonly Effort[]>> = {
+  'gemini-helium': ['low', 'medium', 'high', 'xhigh'],
   'gemini-4-hydrogen': ['low', 'medium', 'high', 'xhigh'],
   'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
   'gemini-4-carbon': ['low', 'medium', 'high'],
