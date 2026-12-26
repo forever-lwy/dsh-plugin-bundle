@@ -34,7 +34,7 @@ function makeTempDir(prefix) {
   return dir
 }
 
-function makeRuntime({ config: configExtra = {}, host = {}, plan, env: envExtra = {} } = {}) {
+function makeRuntime({ config: configExtra = {}, host = {}, plan, env: envExtra = {}, onSpawnEnv } = {}) {
   const home = makeTempDir('agy-native-test-')
   const log = join(home, 'prompts.jsonl')
   const initLog = join(home, 'init.jsonl')
@@ -69,6 +69,7 @@ function makeRuntime({ config: configExtra = {}, host = {}, plan, env: envExtra 
   const runtime = new AntigravityRuntime({
     config,
     spawnAcp: (argv, cwd, env) => {
+      onSpawnEnv?.(env)
       const child = spawn(process.execPath, [argv[0], ...argv.slice(1)], {
         cwd,
         env: {
@@ -1155,6 +1156,23 @@ test('a timeline report can evict the main session without losing its binding or
     assert.match(mode === 'user' ? updated.text : updated.context, /Revised host context/)
     assert.doesNotMatch(JSON.stringify(updated), /powered by DeepSeek Harness/)
   }
+})
+
+test('agy 1.6.4 applies the same official threshold to native and tool-free reviewer processes', async () => {
+  const launches = []
+  const { adapter, runtime, home, argvs } = makeRuntime({
+    config: { contextWindow: 750000, autoPatch: true },
+    host: { runCommand: async argv => ({ code: 0, stdout: argv.includes('--version') ? '1.6.4' : '{}', stderr: '' }) },
+    onSpawnEnv: env => launches.push(env.AGY_CLI_AUTO_COMPACT_OVERRIDE),
+  })
+  const route = { provider: 'antigravity', model: 'gemini-4-argon' }
+  await collect(adapter.stream({ ...route, sessionId: 'main', messages: [user('u', 'hello')] }))
+  await collect(adapter.stream({ ...route, system: 'Review this tool.', messages: [user('r', 'check')] }))
+  assert.equal(runtime.status().unlock.status, 'official')
+  assert.deepEqual(argvs().map(argv => argv[argv.indexOf('--agent') + 1]), ['dsh-native', 'dsh-native-review'])
+  assert.deepEqual(launches, ['750000', '750000'])
+  assert.equal(JSON.parse(readFileSync(join(home, 'agy', 'settings.json'), 'utf8')).contextWindow, '')
+  assert.equal(JSON.parse(readFileSync(join(home, 'antigravity-cli', 'settings.json'), 'utf8')).contextWindow, '512K')
 })
 
 test('native exclusion settings replace overlapping tools, retain DSH search, and isolate auxiliary prompts', async () => {

@@ -28,12 +28,9 @@ export const CALL_TOOL_NAME = 'dsh_call_tool'
  */
 export const UNLOCKED_REPLAY_BUDGET_BYTES = 2_200_000
 
-/**
- * Byte budget under an unpatched `agy`, kept below its `64,000 * 3 = 192,000`
- * byte single-`USER_INPUT` truncation limit so the agent never tail-truncates
- * a replay prompt.
- */
-export const LOCKED_REPLAY_BUDGET_BYTES = 160_000
+// Official compaction does not increase the single USER_INPUT limit. Leave
+// headroom below the ~148 KB boundary observed with agy 1.6.3.
+export const LOCKED_REPLAY_BUDGET_BYTES = 140_000
 
 const HISTORY_OPEN = '<dsh_history>\n'
 const HISTORY_CLOSE = '\n</dsh_history>\n\n'
@@ -505,42 +502,63 @@ export function nativeBridgeSystemPrompt(
  * Render a list of messages as transcript text.
  * @param messages - earlier conversation messages.
  * @param cloak - whether to rewrite and cloak `<system_update>` blocks.
+ * @param budget - optional UTF-8 budget for a single oversized history message.
  * @returns transcript lines.
  */
-export function renderTranscript(messages: readonly RequestMessage[], cloak = false): string {
+export function renderTranscript(messages: readonly RequestMessage[], cloak = false, budget = Infinity): string {
   const lines: string[] = []
+  // Use the same tags for full and truncated messages, especially native tool
+  // traces stored by DSH with role=user. Never truncate a tag or a UTF-8 sequence.
+  const add = (tag: string, body: string, attrs = '') => {
+    if (budget <= 0) return
+    const open = '<' + tag + attrs + '>\n'
+    const close = '\n</' + tag + '>'
+    if (Number.isFinite(budget)) {
+      budget -= utf8Bytes(open) + utf8Bytes(close) + (lines.length ? 2 : 0)
+      const size = utf8Bytes(body)
+      if (size > budget) {
+        const label = tag === 'tool_call' ? 'tool call arguments' : tag === 'tool_result' ? 'tool result' : 'message'
+        const marker = '\n[' + label + ' truncated to fit the context replay budget]'
+        const limit = budget - utf8Bytes(marker)
+        if (limit <= 0) {
+          budget = 0
+          return
+        }
+        body = headWithinBytes(body, limit) + marker
+      }
+      budget -= size
+    }
+    lines.push(open + body + close)
+  }
   for (const message of messages) {
     switch (message.role) {
       case 'user':
-        lines.push(isNativeTrace(message)
-          ? `<tool_result source="antigravity">\n${renderBlocks(message.content)}\n</tool_result>`
-          : `<user>\n${renderBlocks(message.content)}\n</user>`)
+        if (isNativeTrace(message)) add('tool_result', renderBlocks(message.content), ' source="antigravity"')
+        else add('user', renderBlocks(message.content))
         break
       case 'assistant': {
         const text = renderBlocks(message.content.filter(b => b.type !== 'tool-call' && b.type !== 'reasoning'))
-        if (text.length > 0) lines.push(`<assistant>\n${text}\n</assistant>`)
+        if (text.length > 0) add('assistant', text)
         for (const block of message.content) {
           if (block.type === 'tool-call') {
-            lines.push(`<tool_call id="${block.id}" name="${AGENT_TOOL_PREFIX}${block.name}">\n${block.arguments}\n</tool_call>`)
+            add('tool_call', block.arguments, ` id="${block.id}" name="${AGENT_TOOL_PREFIX}${block.name}"`)
           }
         }
         break
       }
       case 'tool':
-        lines.push(`<tool_result id="${message.toolCallId}"${message.isError === true ? ' error="true"' : ''}>\n${renderBlocks(message.content)}\n</tool_result>`)
+        add('tool_result', renderBlocks(message.content), ` id="${message.toolCallId}"${message.isError === true ? ' error="true"' : ''}`)
         break
       case 'developer': {
         const text = renderBlocks(message.content)
-        if (text.length > 0) lines.push(`<harness_notice>\n${text}\n</harness_notice>`)
+        if (text.length > 0) add('harness_notice', text)
         break
       }
       case 'system': {
         const body = renderBlocks(message.content)
-        lines.push(`<system_update>\n${cloak ? cloakProse(sanitizeSystemPrompt(body)) : body}\n</system_update>`)
+        add('system_update', cloak ? cloakProse(sanitizeSystemPrompt(body)) : body)
         break
       }
-      default:
-        break
     }
   }
   return lines.join('\n\n')
@@ -635,7 +653,9 @@ export async function replayPrompt(
     const maxBytes = maxHistoryBytes ?? UNLOCKED_REPLAY_BUDGET_BYTES
     const inputBytes = inputBlocks.reduce((total, block) => total + (block.type === 'text' ? utf8Bytes(block.text) : 0), 0)
     const overhead = utf8Bytes(prefix) + utf8Bytes(HISTORY_OPEN) + utf8Bytes(HISTORY_CLOSE) + OMISSION_NOTICE_RESERVE_BYTES
-    const { text, kept } = historyTranscript(history, Math.max(0, maxBytes - inputBytes - overhead), cloak)
+    const available = maxBytes - inputBytes - overhead
+    if (available <= 0) return [...blocks, ...inputBlocks]
+    const { text, kept } = historyTranscript(history, available, cloak)
     if (text.length > 0) blocks.push({ type: 'text', text })
     if (kept.length > 0) {
       const historyImages = await resolveHistoryImages(kept, input, resolveImage)
@@ -696,20 +716,13 @@ function historyTranscript(history: readonly RequestMessage[], budget: number, c
   for (let index = history.length - 1; index >= 0; index--) {
     const message = history[index] as RequestMessage
     const rendered = renderTranscript([message], cloak)
+    if (!rendered) continue
     const separator = parts.length === 0 ? 0 : 2
     const bytes = utf8Bytes(rendered)
     if (used + separator + bytes > budget) {
-      if (parts.length === 0 && message.role === 'tool' && budget > 1024) {
-        const truncated = truncatedToolTranscript(message, budget, cloak)
-        if (truncated !== undefined) {
-          parts.unshift(truncated)
-          dropped = index
-        } else {
-          dropped = index + 1
-        }
-      } else {
-        dropped = index + 1
-      }
+      const prefix = !parts.length && budget > 1024 ? renderTranscript([message], cloak, budget) : ''
+      if (prefix) parts.unshift(prefix)
+      dropped = prefix ? index : index + 1
       break
     }
     parts.unshift(rendered)
@@ -719,19 +732,6 @@ function historyTranscript(history: readonly RequestMessage[], budget: number, c
   if (dropped > 0) parts.unshift(`[Earlier ${dropped} history messages omitted to fit the context replay budget]`)
   const text = parts.length === 0 ? '' : `${HISTORY_OPEN}${parts.join('\n\n')}${HISTORY_CLOSE}`
   return { text, kept }
-}
-
-function truncatedToolTranscript(message: Extract<RequestMessage, { role: 'tool' }>, budget: number, cloak = false): string | undefined {
-  const marker = '\n[tool result truncated to fit the context replay budget]'
-  let limit = budget - utf8Bytes(marker)
-  for (let attempt = 0; attempt < 8 && limit > 0; attempt++) {
-    const content: ContentBlock[] = [{ type: 'text', text: `${headWithinBytes(renderBlocks(message.content), limit)}${marker}` }]
-    const rendered = renderTranscript([{ ...message, content }], cloak)
-    const bytes = utf8Bytes(rendered)
-    if (bytes <= budget) return rendered
-    limit -= bytes - budget
-  }
-  return undefined
 }
 
 function utf8Bytes(text: string): number {

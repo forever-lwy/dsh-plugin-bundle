@@ -26,6 +26,7 @@ import {
 } from './accounts.ts'
 import { ModelCatalog, intersectVisible, isListedModel, nearestEffort, type AvailableModel, type CatalogModel } from './catalog.ts'
 import { asDegradeAction, asEffort, asEngineMode, asQuotaSource, asQuotaSwitchThreshold, current, DEFAULT_QUOTA_SWITCH_THRESHOLD, EFFORTS, parseNativePromptMode, type AccountProfile, type Config, type DegradeAction, type Effort, type EngineMode, type NativePromptMode, type QuotaSource } from './config.ts'
+import { COMPACT_ENV, fileStamp, officialWindow } from './context-window.ts'
 import { AcpTurn, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, isReanswerFailure, pumpStep, relayNotice, type NativePermissionDenial, type ParkedCall } from './conversation.ts'
 import { readSubscriptionPlan, VerificationRequiredError, type CloudCodeTransport } from './cloudcode.ts'
 import { forgetCachedPlan, readCachedPlan, writeCachedPlan } from './plan-cache.ts'
@@ -191,6 +192,9 @@ export interface RuntimeStatus {
   unlockSaveWarning?: string
   unlock?: PreflightResult['unlock']
   contextWindow: number
+  contextSource: PreflightResult['unlock']['status'] | 'pending'
+  contextWindows: Record<string, number>
+  contextLimits: Record<string, 'model' | 'account' | 'busy' | 'global'>
   configuredContextWindow: number
   defaultEffort: Effort
   longDecodeContinuations: number
@@ -281,6 +285,7 @@ export class AntigravityRuntime implements AccountAdmin {
   /** All accounts share one private executable and a single preparation pass. */
   private binaryPreflight: Promise<PreparedBinary> | undefined
   private preparedBinary: PreparedBinary | undefined
+  private binaryStamp = ''
   private unlockError: string | undefined
   private retiringBinary: Promise<void> | undefined
   /** One tool-free ACP front per native account, used only when built-ins were enabled. */
@@ -378,35 +383,53 @@ export class AntigravityRuntime implements AccountAdmin {
     return this.overrides.autoPatch ?? (current(this.host.config.autoPatch) === true)
   }
 
-  /** Only a verified copy may advertise a window above the stock limit. */
+  private accountWindow(layout: AccountLayout, capacity = UNLOCKED_CONTEXT_WINDOW): number {
+    const env = layout.env[COMPACT_ENV] ?? process.env[COMPACT_ENV]
+    const target = this.preparedBinary?.unlock.status === 'official'
+      ? officialWindow(this.configuredContextWindow(), env, capacity)
+      : this.contextWindow()
+    return Math.min(this.contextWindow(), target, layout.contextWindow || target, capacity)
+  }
+
+  /** Global policy before account, model and live-process constraints. */
   contextWindow(): number {
-    const ceiling = this.autoPatch() && this.preparedBinary?.unlock.status === 'unlocked'
-      ? UNLOCKED_CONTEXT_WINDOW : LOCKED_CONTEXT_WINDOW
     const configured = this.configuredContextWindow()
-    return configured > 0 ? Math.min(configured, ceiling) : ceiling
+    const source = this.preparedBinary?.unlock.status
+    if (source === 'official') return officialWindow(configured, process.env[COMPACT_ENV])
+    if (source === 'unlocked' && this.autoPatch()) return Math.min(configured || UNLOCKED_CONTEXT_WINDOW, UNLOCKED_CONTEXT_WINDOW)
+    return Math.min(configured || LOCKED_CONTEXT_WINDOW, LOCKED_CONTEXT_WINDOW)
   }
 
-  /**
-   * Declared context window of one family: a global default, narrowed by every
-   * account that can serve the model. An account may only shrink the window,
-   * never widen it beyond the global value. Claude 5.5 shares the 1M pool when
-   * the binary is unlocked; GPT-OSS 120B keeps its own 128K-class window.
-   * @param model - family id.
-   * @returns tokens.
-   */
+  /** Safe across failover: an eligible account or its advertised model can only narrow the window. */
   contextWindowFor(model: string): number {
-    const fallback = this.baseContextWindow(model)
-    const candidates = this.pool.list().filter(layout => layout.enabled && this.servesModel(layout.id, model))
-    if (candidates.length === 0) return fallback
-    const windows = candidates.map(layout => layout.contextWindow > 0 ? Math.min(layout.contextWindow, fallback) : fallback)
-    return Math.min(...windows)
+    return this.modelWindow(model).limit
   }
 
-  private baseContextWindow(model: string): number {
-    const discovered = this.catalog.maxTokensFor(model)
-    const ceiling = model.startsWith('gpt-oss')
-      ? Math.min(GPT_OSS_CONTEXT_WINDOW, this.contextWindow()) : this.contextWindow()
-    return discovered !== undefined && discovered > 0 ? Math.min(discovered, ceiling) : ceiling
+  private modelWindow(model: string): { limit: number; reason: RuntimeStatus['contextLimits'][string] } {
+    // Antigravity's documented Helium window differs from the Gemini API raw capacity.
+    const modelLimit = model.startsWith('gpt-oss') ? GPT_OSS_CONTEXT_WINDOW
+      : /^gemini-helium(?:-|$)/.test(model) ? 512_000 : UNLOCKED_CONTEXT_WINDOW
+    const capacity = Math.min(this.catalog.maxTokensFor(model) || UNLOCKED_CONTEXT_WINDOW, modelLimit)
+    const global = this.contextWindow()
+    let limit = Math.min(capacity, global)
+    let reason: RuntimeStatus['contextLimits'][string] = limit < global ? 'model' : 'global'
+    for (const slot of this.slots.values()) {
+      const { layout } = slot
+      if (!layout.enabled || !this.servesModel(layout.id, model) || slotDeniesModel(slot, model)) continue
+      const max = Math.min(capacity, slot.maxTokensByModel?.[model] || capacity)
+      const account = this.accountWindow(layout, max)
+      if (account < limit) {
+        limit = account
+        reason = max === limit ? 'model' : 'account'
+      }
+      // A change of env must wait for a parked tool/active turn on the same front.
+      const running = (slot.process || slot.starting) && slot.compactLimit
+      if (running && running < limit && (slot.starting || this.frontBusy(slot))) {
+        limit = running
+        reason = 'busy'
+      }
+    }
+    return { limit, reason }
   }
 
   /**
@@ -583,7 +606,9 @@ export class AntigravityRuntime implements AccountAdmin {
         layout.system ? declared[index]?.displayName : undefined,
       ))
     }
-    if (next.autoPatch !== undefined && next.autoPatch !== this.autoPatch()) this.resetContextBinary()
+    if (next.autoPatch !== undefined && next.autoPatch !== this.autoPatch() && this.preparedBinary?.unlock.status !== 'official') {
+      this.resetContextBinary()
+    }
     this.overrides = { ...this.overrides, ...next, ...accounts !== undefined ? { accounts } : {} }
     const nextEngineMode = this.engineMode()
     if (prevEngineMode !== nextEngineMode) this.applyEngineModeChange(nextEngineMode)
@@ -641,16 +666,18 @@ export class AntigravityRuntime implements AccountAdmin {
     }
   }
 
-  private stopSlotProcess(slot: AccountSlot, reason: string): Promise<void> {
+  private stopSlotProcess(slot: AccountSlot, reason: string, keepSessions = false): Promise<void> {
     const proc = slot.process
     for (const conv of this.conversations.values()) {
       if (conv.accountId === slot.layout.id || (proc !== undefined && conv.process === proc)) {
-        this.dropTurn(conv, reason)
-        void this.resetSession(conv)
+        if (keepSessions) this.persistConversation(conv)
+        else this.dropTurn(conv, reason)
+        void this.resetSession(conv, keepSessions)
       }
     }
     delete slot.launch
     slot.process = undefined
+    slot.compactLimit = undefined
     slot.starting = undefined
     slot.engineMode = undefined
     slot.frontCwd = undefined
@@ -682,7 +709,13 @@ export class AntigravityRuntime implements AccountAdmin {
         this.slots.set(layout.id, created)
         continue
       }
+      const previousEnv = slot.env
       if (rebaseSlot(slot, layout) && slot.process !== undefined) {
+        // Compaction-only changes are picked up on the next idle front. Preserve
+        // active tools, but keep immediate isolation for all other env changes.
+        const keys = new Set([...Object.keys(previousEnv), ...Object.keys(slot.env)])
+        if (this.preparedBinary?.unlock.status === 'official'
+          && [...keys].every(key => key === COMPACT_ENV || previousEnv[key] === slot.env[key])) continue
         this.stopSlotProcess(slot, 'Account environment changed; restarting ACP front.')
       }
     }
@@ -1024,6 +1057,7 @@ export class AntigravityRuntime implements AccountAdmin {
    */
   status(): RuntimeStatus {
     const preflight = this.primaryPreflight()
+    const windows = this.catalog.list().map(({ id }) => ({ id, ...this.modelWindow(id) }))
     const sessionHealth = this.collectSessionHealth()
     return {
       displayName: this.displayName(),
@@ -1031,7 +1065,7 @@ export class AntigravityRuntime implements AccountAdmin {
       state: this.overallState(),
       ...this.lastError !== undefined ? { error: this.lastError } : {},
       autoPatch: this.autoPatch(),
-      unlockChecking: !!this.retiringBinary || (this.autoPatch() && !!this.binaryPreflight),
+      unlockChecking: !!this.retiringBinary || !!this.binaryPreflight,
       ...preflight ? { home: preflight.home } : {},
       ...this.preparedBinary ? {
         binary: this.preparedBinary.binary,
@@ -1043,6 +1077,9 @@ export class AntigravityRuntime implements AccountAdmin {
         unlock: { status: 'unknown' as const, applied: false, detail: this.unlockError },
       } : {},
       contextWindow: this.contextWindow(),
+      contextSource: this.preparedBinary?.unlock.status ?? (this.unlockError ? 'unknown' : 'pending'),
+      contextWindows: Object.fromEntries(windows.map(({ id, limit }) => [id, limit])),
+      contextLimits: Object.fromEntries(windows.map(({ id, reason }) => [id, reason])),
       configuredContextWindow: this.configuredContextWindow(),
       defaultEffort: this.defaultEffort(),
       longDecodeContinuations: this.longDecodeContinuations(),
@@ -1368,8 +1405,26 @@ export class AntigravityRuntime implements AccountAdmin {
     return false
   }
 
-  private async ensureSlotReady(slot: AccountSlot, preferredCwd?: string): Promise<AcpProcess> {
+  private frontBusy(slot: AccountSlot, opening?: Conversation): boolean {
+    for (const conv of this.conversations.values()) {
+      if (conv.accountId !== slot.layout.id) continue
+      if ((conv.opening && conv !== opening) || conv.turn !== undefined) return true
+    }
+    return false
+  }
+
+  private windowChangePending(slot: AccountSlot): boolean {
+    return !!slot.process && slot.compactLimit !== undefined && slot.compactLimit !== this.accountWindow(slot.layout)
+  }
+
+  private async ensureSlotReady(slot: AccountSlot, preferredCwd?: string, opening?: Conversation): Promise<AcpProcess> {
+    if (this.preparedBinary || this.retiringBinary) await this.ensureContextUnlock(false, opening)
     if (this.disposed) throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT')
+    // A running front cannot change its environment. Preserve the bindings
+    // of idle sessions for session/load, including after a parked tool returns.
+    if (this.windowChangePending(slot) && !slot.starting && !this.frontBusy(slot, opening)) {
+      void this.stopSlotProcess(slot, 'ACP context window changed.', true)
+    }
     const activeMode = this.engineMode()
     if (slot.engineMode !== undefined && (slot.engineMode !== activeMode
       || slot.nativeTools?.join(',') !== this.nativeTools(activeMode).join(','))) {
@@ -1387,6 +1442,7 @@ export class AntigravityRuntime implements AccountAdmin {
     if (slot.process?.alive === true) return slot.process
     if (slot.starting) return slot.starting
     const launch = slot.launch = Symbol()
+    slot.compactLimit = undefined
     slot.starting = this.startSlot(slot, launch, preferredCwd).finally(() => {
       if (slot.launch === launch) slot.starting = undefined
     })
@@ -1404,7 +1460,7 @@ export class AntigravityRuntime implements AccountAdmin {
     // idle until the settings page adds an account.
     if (this.pool.list().length === 0) return
     // Cloud Code can supply the entire catalog without opening an ACP front.
-    if (this.autoPatch()) await this.ensureContextUnlock()
+    await this.ensureContextUnlock(true)
     if (this.disposed) return
     if (accountId !== undefined) {
       const target = this.slotFor(accountId)
@@ -2039,7 +2095,7 @@ export class AntigravityRuntime implements AccountAdmin {
       this.dropTurn(conv, 'Session engine mode, prompt cloaking, or working directory changed; rebuilding ACP session.')
       await this.resetSession(conv)
     }
-    let proc = await this.ensureSlotReady(slot, desiredMode === 'native' ? preferredNativeCwd : undefined)
+    let proc = await this.ensureSlotReady(slot, desiredMode === 'native' ? preferredNativeCwd : undefined, conv)
     const engineMode = slot.engineMode ?? desiredMode
     const activeCloak = this.effectivePromptCloak(engineMode)
     if (engineMode !== desiredMode || activeCloak !== promptCloak || appendSystem !== this.nativeAppendSystem()) {
@@ -2515,7 +2571,7 @@ export class AntigravityRuntime implements AccountAdmin {
         preflight.binary, 'acp', '--gemini-dir', preflight.home, '--app-data-dir', 'agy',
         '--agent', REVIEW_AGENT, '--process-per-session', '--disable-telemetry', '--log-file', preflight.logFile,
       ],
-      cwd: preflight.workspace, env: slot.env, spawn: this.host.spawnAcp,
+      cwd: preflight.workspace, env: this.acpEnv(slot), spawn: this.host.spawnAcp,
       clientName: NATIVE_ACP_CLIENT_NAME, clientVersion: this.fingerprints.pluginVersion(),
       log: message => this.host.log.warn(message),
     })
@@ -2531,6 +2587,11 @@ export class AntigravityRuntime implements AccountAdmin {
     })
     this.reviewers.set(parent, { process: proc, ready })
     return ready
+  }
+
+  /** Keep the official override local to ACP. Login and quota CLI calls use the original overlay. */
+  private acpEnv(slot: AccountSlot): NodeJS.ProcessEnv {
+    return slot.compactLimit === undefined ? slot.env : { ...slot.env, [COMPACT_ENV]: String(slot.compactLimit) }
   }
 
   private async startSlot(slot: AccountSlot, launch: symbol, preferredCwd?: string): Promise<AcpProcess> {
@@ -2570,11 +2631,13 @@ export class AntigravityRuntime implements AccountAdmin {
       const results = nativeTools.length ? this.bridge.nativeResults(event => {
         if (proc && slot.process === proc) this.receiveNativeResult(proc, event)
       }) : undefined
+      slot.compactLimit = preflight.unlock.status === 'official' ? this.accountWindow(slot.layout) : undefined
+      const env = this.acpEnv(slot)
       proc = new AcpProcess({
         argv,
         cwd: frontCwd,
         spawn: this.host.spawnAcp,
-        env: results ? { ...slot.env, ...results.env } : slot.env,
+        env: results ? { ...env, ...results.env } : env,
         clientName: engineMode === 'native' ? NATIVE_ACP_CLIENT_NAME : ACP_CLIENT_NAME,
         clientVersion: engineMode === 'native' ? this.fingerprints.pluginVersion() : acpClientVersion(preflight.version),
         log: message => this.host.log.warn(message),
@@ -2629,31 +2692,33 @@ export class AntigravityRuntime implements AccountAdmin {
     this.binaryPreflight = (async () => {
       const source = resolveAgyBinary(config.command)
       this.binary = source // Login and quota probes always use the installed program.
+      this.binaryStamp = fileStamp(source)
       const version = await readVersion(source, this.host.runCommand)
       assertSupportedAgyVersion(version, source)
       return prepareContextBinary(source, version, enabled, config.patchScript || defaultPatchScript(), this.host.runCommand)
     })().then(result => {
       this.preparedBinary = result
-      if (enabled) this.notifyModelsChanged()
+      if (enabled || result.unlock.status === 'official') this.notifyModelsChanged()
       return result
     }).catch(error => {
-      if (enabled) this.unlockError = error instanceof Error ? error.message : String(error)
+      this.unlockError = error instanceof Error ? error.message : String(error)
       throw error
     }).finally(() => { this.binaryPreflight = undefined })
     return this.binaryPreflight
   }
 
   /** Changing the executable invalidates all ACP fronts, including native review sessions. */
-  private resetContextBinary(): void {
+  private resetContextBinary(automatic = false, opening?: Conversation): void {
     if (this.disposed || this.retiringBinary || this.binaryPreflight || this.warmupInFlight
       || [...this.slots.values()].some(slot => slot.starting || slot.preflightPromise)
-      || [...this.conversations.values()].some(conv => !this.isIdle(conv))) {
+      || [...this.conversations.values()].some(conv => conv.turn !== undefined || (conv.opening && conv !== opening))) {
+      if (automatic) return
       throw new Error('Antigravity 正在运行任务或初始化，请等结束后再切换上下文解锁。')
     }
     const stops = [...this.reviewers.values()].map(reviewer => reviewer.process.stop())
     this.reviewers.clear()
     for (const slot of this.slots.values()) {
-      stops.push(this.stopSlotProcess(slot, 'Antigravity context unlock changed.'))
+      stops.push(this.stopSlotProcess(slot, 'Antigravity context unlock changed.', automatic))
       slot.preflight = undefined
     }
     const previous = this.preparedBinary
@@ -2669,9 +2734,15 @@ export class AntigravityRuntime implements AccountAdmin {
   }
 
   /** Resolve the window even when catalog warmup is disabled or has no ACP work. */
-  async ensureContextUnlock(): Promise<void> {
-    await this.retiringBinary
-    if (!this.disposed && this.autoPatch() && !this.preparedBinary) {
+  async ensureContextUnlock(retryFailed = false, opening?: Conversation): Promise<void> {
+    // agy can update itself in place while the plugin is loaded. Never retire
+    // a private copy while any account is still using it.
+    if (this.preparedBinary && this.binary && (fileStamp(this.binary) !== this.binaryStamp
+      || (retryFailed && this.preparedBinary.unlock.status === 'unknown'))) {
+      this.resetContextBinary(true, opening)
+    }
+    if (this.retiringBinary) await this.retiringBinary
+    if (!this.disposed && !this.preparedBinary && this.pool.list().some(layout => layout.enabled)) {
       await this.ensureBinaryPreflight().catch(() => undefined)
     }
   }
@@ -2688,12 +2759,13 @@ export class AntigravityRuntime implements AccountAdmin {
       const { binary, version, unlock } = await this.ensureBinaryPreflight()
       this.host.log.info(`antigravity-acp: [${slot.layout.id}] ${unlock.detail}`)
       const configuredWindow = this.configuredContextWindow()
-      if (configuredWindow > LOCKED_CONTEXT_WINDOW && unlock.status !== 'unlocked') {
+      const limit = this.accountWindow(slot.layout)
+      if (configuredWindow > limit) {
         this.host.log.warn(
-          `antigravity-acp: [${slot.layout.id}] contextWindow ${configuredWindow} capped at ${LOCKED_CONTEXT_WINDOW} while agy context unlock status is ${unlock.status} (${unlock.detail})`,
+          `antigravity-acp: [${slot.layout.id}] contextWindow ${configuredWindow} capped at ${limit} (${unlock.status})`,
         )
       }
-      await ensureLayout(slot.layout, this.host.runCommand, process.platform, engineMode, this.nativeTools(engineMode), unlock.status === 'unlocked')
+      await ensureLayout(slot.layout, this.host.runCommand, process.platform, engineMode, this.nativeTools(engineMode), unlock.status === 'unlocked' || unlock.status === 'official')
       const email = await readAccountEmail(slot.layout, this.host.runCommand).catch(() => undefined)
       slot.email = email
       const result: PreflightResult = {
@@ -3299,6 +3371,11 @@ export class AntigravityRuntime implements AccountAdmin {
       this.maybeRefreshPoolQuotas(servedAccountId)
     }
     const idle = this.isIdle(conv)
+    const slot = servedAccountId === undefined ? undefined : this.slots.get(servedAccountId)
+    if (idle && slot && this.windowChangePending(slot) && !this.frontBusy(slot)) {
+      // The last live tool/turn no longer constrains DSH's next model snapshot.
+      this.notifyModelsChanged()
+    }
     if (idle && (conv.purpose !== MAIN_PURPOSE || conv.key.startsWith('anon-'))) {
       await this.resetSession(conv)
       this.conversations.delete(conv.key)
@@ -3666,7 +3743,8 @@ export class AntigravityRuntime implements AccountAdmin {
     const slot = this.slotFor(accountId)
     const binary = this.binary ?? resolveAgyBinary(this.host.config.command)
     this.binary = binary
-    await ensureLayout(slot.layout, this.host.runCommand, process.platform, this.engineMode(), this.nativeTools(), this.preparedBinary?.unlock.status === 'unlocked')
+    const source = this.preparedBinary?.unlock.status
+    await ensureLayout(slot.layout, this.host.runCommand, process.platform, this.engineMode(), this.nativeTools(), source === 'unlocked' || source === 'official')
     if (this.disposed) throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT')
     const command = loginCommand(slot.layout, binary)
     this.logins.get(accountId)?.child.terminate()

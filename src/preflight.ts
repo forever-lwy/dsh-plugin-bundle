@@ -28,7 +28,7 @@ export const MIN_AGY_VERSION: readonly [number, number, number] = [1, 4, 12]
 export const DEFAULT_SEEDED_MODEL = 'Gemini 4 Hydrogen (High)'
 /** Default context-window label aligned with `~/.gemini/antigravity-cli/settings.json`. */
 export const DEFAULT_SEEDED_CONTEXT_WINDOW = '512K'
-/** Context window the official binary enforces without the unlock. */
+/** Conservative fallback when CLI support cannot be verified. */
 export const LOCKED_CONTEXT_WINDOW = 256_000
 /** Physical context window of the Gemini 4, Gemini 3.8, and Claude 5.5 families. */
 export const UNLOCKED_CONTEXT_WINDOW = 1_048_576
@@ -47,8 +47,8 @@ export type CommandRunner = (argv: readonly string[], timeoutMs: number, env?: N
 
 /** Result of the context-unlock check. */
 export interface UnlockState {
-  /** `unlocked`: all gates open; `locked`: gates closed; `unknown`: no script or the check failed. */
-  status: 'unlocked' | 'locked' | 'unknown'
+  /** Official compaction support does not lift the per-message limit. */
+  status: 'official' | 'unlocked' | 'locked' | 'unknown'
   /** Whether this preflight applied the unlock. */
   applied: boolean
   /** Human-readable summary. */
@@ -162,24 +162,22 @@ export function resolvePythonArgv(options: ResolveBinaryOptions = {}): string[] 
   return ['python']
 }
 
-/**
- * Reject outdated official `agy` binaries that predate ACP multi-session support.
- * Non-semver diagnostic strings (`unknown`, test doubles) pass through.
- * @param version - version string from `readVersion`.
- * @param binary - resolved executable path.
- */
-export function assertSupportedAgyVersion(version: string, binary: string): void {
-  const match = /^(?:antigravity(?:\s+cli)?\s+)?v?(\d+)\.(\d+)\.(\d+)\b/i.exec(version.trim())
-  if (match === null) return
+/** Only a recognized CLI version can select a version-dependent context policy. */
+export function agyAtLeast(version: string, minimum: readonly [number, number, number]): boolean | undefined {
+  const match = /^(?:(?:antigravity(?:\s+cli)?|agy)\s+)?v?(\d+)\.(\d+)\.(\d+)(?:\s|[+-]|$)/i.exec(version.trim())
+  if (!match) return undefined
   const major = Number(match[1])
   const minor = Number(match[2])
   const patch = Number(match[3])
-  const [minMajor, minMinor, minPatch] = MIN_AGY_VERSION
-  const supported = major > minMajor
+  const [minMajor, minMinor, minPatch] = minimum
+  return major > minMajor
     || (major === minMajor && (minor > minMinor || (minor === minMinor && patch >= minPatch)))
-  if (!supported) {
+}
+
+export function assertSupportedAgyVersion(version: string, binary: string): void {
+  if (agyAtLeast(version, MIN_AGY_VERSION) === false) {
     throw new Error(
-      `antigravity-acp: Antigravity CLI ${version.trim()} at ${binary} is too old (requires >= 1.5.0); run \`agy update\` to upgrade`,
+      `antigravity-acp: Antigravity CLI ${version.trim()} at ${binary} is too old (requires >= ${MIN_AGY_VERSION.join('.')}); run \`agy update\` to upgrade`,
     )
   }
 }
@@ -513,7 +511,7 @@ export function syncBridgeAgent(home: string, engineMode: EngineMode, nativeTool
  */
 export function prepareHome(
   home: string, userHome: string = homedir(), engineMode: EngineMode = 'native',
-  nativeTools: readonly string[] = NATIVE_TOOL_NAMES, contextUnlocked = false,
+  nativeTools: readonly string[] = NATIVE_TOOL_NAMES, managedWindow = false,
 ): string {
   const appData = join(home, 'agy')
   mkdirSync(join(appData, 'conversations'), { recursive: true })
@@ -521,7 +519,7 @@ export function prepareHome(
   syncOAuthToken(home, userHome)
   const hostUseAiCredits = readHostUseAiCredits(userHome)
   seedHostAiCreditsConfig(join(home, 'config', 'config.json'), hostUseAiCredits)
-  seedCliSettingsFile(join(appData, 'settings.json'), userHome, hostUseAiCredits, contextUnlocked)
+  seedCliSettingsFile(join(appData, 'settings.json'), userHome, hostUseAiCredits, managedWindow)
   syncBridgeAgent(home, engineMode, nativeTools)
   const defaultCliAppData = join(home, 'antigravity-cli')
   mkdirSync(defaultCliAppData, { recursive: true })
@@ -659,7 +657,7 @@ function syncAcpPermissions(home: string, tools: readonly string[]): void {
   writeIfChanged(marker, `${JSON.stringify(managed)}\n`)
 }
 
-function seedCliSettingsFile(settingsPath: string, userHome: string, hostUseAiCredits?: boolean, contextUnlocked = false): void {
+function seedCliSettingsFile(settingsPath: string, userHome: string, hostUseAiCredits?: boolean, managedWindow = false): void {
   const settings = readJson(settingsPath)
   const hostCliSettings = readJson(join(userHome, '.gemini', 'antigravity-cli', 'settings.json'))
   const rawModel = typeof settings.model === 'string' ? settings.model.trim() : ''
@@ -679,9 +677,8 @@ function seedCliSettingsFile(settingsPath: string, userHome: string, hostUseAiCr
     `${JSON.stringify({
       ...settings,
       ...(useG1Credits !== undefined ? { useG1Credits } : {}),
-      // The unlocked Store honors the legacy 512K seed. Use agy's Default
-      // for ACP so DSH can manage its own window above that preset.
-      contextWindow: contextUnlocked && contextWindow === DEFAULT_SEEDED_CONTEXT_WINDOW ? '' : contextWindow,
+      // Remove the legacy 512K seed when ACP manages its own threshold.
+      contextWindow: managedWindow && contextWindow === DEFAULT_SEEDED_CONTEXT_WINDOW ? '' : contextWindow,
       model,
       toolPermission: 'request-review',
       agentMode: '',
@@ -740,6 +737,11 @@ export async function prepareContextBinary(
   source: string, version: string, enabled: boolean, script: string, run: CommandRunner,
 ): Promise<PreparedBinary> {
   const original = (unlock: UnlockState): PreparedBinary => ({ binary: source, version, unlock })
+  // agy 1.5.32 fixed AGY_CLI_AUTO_COMPACT_OVERRIDE in ACP. Newer builds
+  // no longer ship some of the symbols used by the legacy script.
+  const official = agyAtLeast(version, [1, 5, 32])
+  if (official) return original({ status: 'official', applied: false, detail: 'Using official ACP auto-compaction' })
+  if (official === undefined) return original(unlockFailure('Unknown agy version. Using the standard context window.'))
   if (!enabled) return original({ status: 'locked', applied: false, detail: 'Context unlock is off' })
   if (!existsSync(script)) return original(unlockFailure('Unlock script not found at ' + script))
 

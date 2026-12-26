@@ -123,11 +123,11 @@ export interface Config {
    * advertises. Empty offers every advertised family.
    */
   visibleModels: string[]
-  /** Declared context window in tokens; 0 selects 1,048,576 for an unlocked binary and 256,000 otherwise. */
+  /** 0 selects the official ACP target (normally 512K), verified legacy 1M or fallback 256K. */
   contextWindow: Volatile<number>
   /** Effort applied when a request carries none. */
   defaultEffort: Volatile<Effort>
-  /** Use a verified, private context-unlocked copy of agy for ACP. */
+  /** Legacy CLI only. agy 1.5.32+ uses official ACP compaction regardless of this switch. */
   autoPatch: Volatile<boolean>
   /** Optional trusted script override. Empty uses the script bundled with the plugin. */
   patchScript: string
