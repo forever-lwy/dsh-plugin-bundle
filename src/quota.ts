@@ -246,7 +246,7 @@ export function parseUsage(stdout: string): QuotaGroup[] {
     const lower = name.toLowerCase()
     const kind: QuotaGroup['kind'] = lower.includes('argon')
       ? 'argon'
-      : (lower.includes('claude') || lower.includes('gpt') || lower.includes('3p') ? 'claude' : 'gemini')
+      : (/claude|gpt|oss|3p|third[-_\s]*party/.test(lower) ? 'claude' : 'gemini')
     return {
       kind,
       name,
@@ -302,7 +302,26 @@ export function quotaFamilyFor(model: string): QuotaFamily {
 
 /** Kind of one group, deriving it from the name when upstream omitted it. */
 export function groupKindOf(group: QuotaGroup): QuotaFamily {
-  return group.kind ?? (/argon/i.test(group.name) ? 'argon' : (/claude|gpt|3p/i.test(group.name) ? 'claude' : 'gemini'))
+  return group.kind ?? (/argon/i.test(group.name) ? 'argon' : (/claude|gpt|oss|3p|third[-_\s]*party/i.test(group.name) ? 'claude' : 'gemini'))
+}
+
+function modelExplicitlyDenied(snapshot: QuotaSnapshot, model: string): boolean {
+  const lower = model.toLowerCase()
+  if ((snapshot.disabledModels ?? []).some((entry) => {
+    const e = entry.toLowerCase()
+    return e === lower || lower.startsWith(`${e}-`) || (/argon/i.test(e) && /argon/i.test(lower))
+  })) {
+    return true
+  }
+  const entitled = snapshot.availableModels
+  if (Array.isArray(entitled) && entitled.length > 0) {
+    const listed = entitled.some((entry) => {
+      const e = entry.id.toLowerCase()
+      return e === lower || lower.startsWith(`${e}-`) || (/argon/i.test(e) && /argon/i.test(lower))
+    })
+    if (!listed) return true
+  }
+  return false
 }
 
 /**
@@ -338,6 +357,10 @@ export function resolveModelQuota(snapshot: QuotaSnapshot, model: string): Model
   const groups = Array.isArray(snapshot.groups) ? snapshot.groups : []
   const family = quotaFamilyFor(model)
   const pick = (kind: QuotaFamily): QuotaGroup | undefined => groups.find(group => groupKindOf(group) === kind)
+
+  if (modelExplicitlyDenied(snapshot, model)) {
+    return { model, family, entitled: false, reason: 'model-not-entitled' }
+  }
 
   if (family === 'argon') {
     const argon = pick('argon')

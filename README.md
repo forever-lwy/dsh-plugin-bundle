@@ -1,5 +1,9 @@
 # @forever-lwy/dsh-llm-antigravity-acp
 
+**版本 0.10.0 要求 DeepSeek Harness `>=0.4.0-rc.2`。** 使用旧版 DSH 时请保留已安装的插件版本。
+
+本版按上游 0.4.14 的 DSH 接口适配，移植远程服务查找、套餐和配额显示，以及异常 ACP 消息处理。沿用本分支的 Native 审批、登录流程和上下文窗口实现。
+
 把本机已登录的 Google Antigravity CLI（`agy`）作为 DeepSeek Harness 的一级模型 provider 接入。模型出现在输入框右下角的模型选择器里，与 DeepSeek、GLM 等直连 provider 同级使用；默认使用 agy 原生工具，DSH 接管工具审批、会话历史和模型交接。
 
 ## 使用前请先看

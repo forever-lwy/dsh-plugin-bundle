@@ -255,7 +255,7 @@ const flush = async () => {
   await new Promise((resolve) => setTimeout(resolve, 0))
 }
 
-function loadClientPlugin({ language = 'zh-CN', remoteService, sessions, uiWorkspace, clipboard, onOpen, sharedMenu = false } = {}) {
+function loadClientPlugin({ language = 'zh-CN', remoteService, remoteServiceKey = 'remote.antigravityAcp', remoteServices, sessions, uiWorkspace, clipboard, onOpen, sharedMenu = false } = {}) {
   const { React, mount } = createMiniReact()
   const listeners = new Map()
   const document = {
@@ -417,7 +417,8 @@ function loadClientPlugin({ language = 'zh-CN', remoteService, sessions, uiWorks
       fn()
     },
     get(key) {
-      if (key === 'remote.antigravityAcp') return service
+      if (remoteServices && Object.hasOwn(remoteServices, key)) return remoteServices[key]
+      if (key === remoteServiceKey) return service
       return undefined
     },
     inject(_deps, cb) {
@@ -2822,4 +2823,268 @@ test('QuotaPill surfaces an exhausted or critically low 5-hour bottleneck while 
   const redPct = findAll(shortRow, (n) => n.tag === 'span' && textOf(n) === '0%' && n.props?.style?.color === 'var(--dsw-alias-state-error-primary)')
   assert.equal(redPct.length, 1, 'exhausted secondary row percentage uses error color')
   view.unmount()
+})
+test('AccountsPanel and QuotaPill render dedicated Google Business / Teams / Enterprise badges and managed quota descriptions', async () => {
+  const accounts = [
+    {
+      id: 'acc-teams-premium',
+      label: '',
+      system: false,
+      enabled: true,
+      state: 'ready',
+      sessions: 1,
+      email: 'premium@company.example',
+      // Deliberately verify stale PRO tier is still corrected to TEAMS PREMIUM via subscriptionName.
+      subscriptionTier: 'PRO',
+      subscriptionName: 'Gemini Teams Premium',
+      availableModels: [
+        { id: 'gemini-4-neon', name: 'Gemini Neon', enabled: true },
+        { id: 'gemini-4-carbon', name: 'Gemini Carbon', enabled: true },
+      ],
+      disabledModels: ['claude-opus-5-5'],
+      visibleModels: [],
+    },
+    {
+      id: 'acc-teams-standard',
+      label: '',
+      system: false,
+      enabled: true,
+      state: 'idle',
+      sessions: 0,
+      email: 'standard@company.example',
+      subscriptionTier: 'ENTERPRISE',
+      subscriptionName: 'Gemini Teams Standard',
+      visibleModels: [],
+    },
+    {
+      id: 'acc-paygo',
+      label: '',
+      system: false,
+      enabled: true,
+      state: 'idle',
+      sessions: 0,
+      email: 'paygo@company.example',
+      subscriptionTier: 'ENTERPRISE',
+      subscriptionName: 'Workspace Pay-As-You-Go',
+      visibleModels: [],
+    },
+    {
+      id: 'acc-ge-plus',
+      label: '',
+      system: false,
+      enabled: true,
+      state: 'idle',
+      sessions: 0,
+      email: 'entplus@company.example',
+      subscriptionTier: 'ENTERPRISE',
+      subscriptionName: 'Gemini Enterprise Plus',
+      visibleModels: [],
+    },
+    {
+      id: 'acc-ultra-biz',
+      label: '',
+      system: false,
+      enabled: true,
+      state: 'idle',
+      sessions: 0,
+      email: 'ultrabiz@company.example',
+      subscriptionTier: 'ENTERPRISE',
+      subscriptionName: 'Google AI Ultra for Business',
+      visibleModels: [],
+    },
+    {
+      id: 'acc-ws',
+      label: '',
+      system: false,
+      enabled: true,
+      state: 'idle',
+      sessions: 0,
+      email: 'ws@company.example',
+      subscriptionTier: 'ENTERPRISE',
+      subscriptionName: 'Google Workspace Business Standard',
+      visibleModels: [],
+    },
+  ]
+
+  const teamsQuotaSnapshot = {
+    status: 'ok',
+    updatedAt: new Date(FIXED_NOW).toISOString(),
+    accountId: 'acc-teams-premium',
+    accountLabel: 'premium@company.example',
+    subscriptionTier: 'ENTERPRISE',
+    subscriptionName: 'Gemini Teams Premium',
+    model: 'gemini-4-neon',
+    availableModels: [
+      { id: 'gemini-4-neon', name: 'Gemini Neon' },
+      { id: 'gemini-4-carbon', name: 'Gemini Carbon' },
+    ],
+    disabledModels: ['claude-opus-5-5'],
+    groups: [
+      {
+        kind: 'gemini',
+        name: 'Gemini Models',
+        description: 'Your Gemini usage draws from your quota, with optional pay-as-you-go overages managed by your administrator. Contact your administrator for usage details.',
+        buckets: [],
+      },
+      {
+        kind: 'claude',
+        name: 'Third-Party Models',
+        description: 'Not included in base quota. Usage is billed pay-as-you-go. Contact your administrator for access.',
+        buckets: [],
+      },
+    ],
+  }
+
+  const { registered, mount, store } = loadClientPlugin({
+    language: 'zh-CN',
+    remoteService: {
+      status: async () => ({
+        state: 'ready',
+        version: '1.5.32',
+        contextWindow: 512_000,
+        configuredContextWindow: 0,
+        defaultEffort: 'high',
+        longDecodeContinuations: 3,
+        accounts,
+      }),
+      accounts: async () => accounts,
+      quota: async () => teamsQuotaSnapshot,
+    },
+  })
+
+  const settingsSlot = registered.get('settings.section')
+  const settingsView = mount(settingsSlot.Component, settingsSlot.meta.inject())
+  await flush()
+
+  const cards = findAll(settingsView.tree, (n) => n.props && 'data-agy-account' in n.props)
+  assert.equal(cards.length, 6)
+
+  const badgeSpec = (card) => {
+    const badge = findOne(card, (n) => n.props && 'data-agy-tier' in n.props)
+    return badge && { tier: badge.props['data-agy-tier'], plan: badge.props['data-agy-plan'], text: textOf(badge), title: badge.props.title }
+  }
+  assert.deepEqual(badgeSpec(cards[0]), { tier: 'ENTERPRISE', plan: 'teams-premium', text: 'TEAMS PREMIUM', title: 'Gemini Teams Premium' })
+  assert.deepEqual(badgeSpec(cards[1]), { tier: 'ENTERPRISE', plan: 'teams-standard', text: 'TEAMS STANDARD', title: 'Gemini Teams Standard' })
+  assert.deepEqual(badgeSpec(cards[2]), { tier: 'ENTERPRISE', plan: 'workspace-paygo', text: 'WORKSPACE PAYG', title: 'Workspace Pay-As-You-Go' })
+  assert.deepEqual(badgeSpec(cards[3]), { tier: 'ENTERPRISE', plan: 'enterprise-plus', text: 'ENTERPRISE PLUS', title: 'Gemini Enterprise Plus' })
+  assert.deepEqual(badgeSpec(cards[4]), { tier: 'ENTERPRISE', plan: 'ultra-business', text: 'ULTRA BUSINESS', title: 'Google AI Ultra for Business' })
+  assert.deepEqual(badgeSpec(cards[5]), { tier: 'ENTERPRISE', plan: 'workspace', text: 'WORKSPACE', title: 'Google Workspace Business Standard' })
+
+  // Expanding quota drawer on a bucketless Teams Premium account renders managed quota notes instead of blank rows.
+  const quotaBtn = findOne(cards[0], (n) => n.tag === 'button' && textOf(n) === '额度')
+  quotaBtn.props.onClick()
+  await flush()
+  const updatedCard = findAll(settingsView.tree, (n) => n.props && 'data-agy-account' in n.props)[0]
+  const drawerText = textOf(updatedCard)
+  assert.match(drawerText, /账号额度 · Gemini Teams Premium/)
+  assert.match(drawerText, /组织分配配额/)
+  assert.match(drawerText, /第三方模型额度/)
+  assert.match(drawerText, /需管理员开启按量付费/)
+  settingsView.unmount()
+
+  // QuotaPill on a Teams Premium account shows `Teams Premium` (never stuck on `周 …`) and opens a managed-quota card.
+  store.setCurrent({ provider: 'antigravity', model: 'gemini-4-neon' })
+  const pillSlot = registered.get('conversation.input.right')
+  const pillView = mount(pillSlot.Component, pillSlot.meta.inject('session-teams'))
+  await flush()
+
+  const trigger = findOne(pillView.tree, (n) => n.tag === 'button')
+  assert.equal(textOf(trigger), 'Teams Premium')
+  assert.equal(trigger.props['data-agy-quota-managed'], 'true')
+  assert.equal(trigger.props['data-agy-quota-entitled'], 'true')
+
+  trigger.props.onClick()
+  await flush()
+  const dialog = findOne(pillView.tree, (n) => n.props && n.props.role === 'dialog')
+  assert.ok(dialog)
+  const managedCard = findOne(dialog, (n) => n.props && n.props['data-agy-quota-managed'] === 'true')
+  assert.ok(managedCard)
+  assert.match(textOf(managedCard), /Gemini Teams Premium/)
+  assert.match(textOf(managedCard), /组织配额/)
+  assert.doesNotMatch(textOf(dialog), /读取中…/)
+  pillView.unmount()
+})
+
+
+test('client resolves both DSH 0.4 colon key (remote:antigravityAcp) and legacy dot key, preferring colon key', async () => {
+  // 1. DSH 0.4 colon-only key works for both call() and statusNow()
+  let colonStatusCalls = 0
+  const colonEnv = loadClientPlugin({
+    language: 'zh-CN',
+    remoteServiceKey: 'remote:antigravityAcp',
+    remoteService: {
+      status: async () => {
+        colonStatusCalls++
+        return {
+          state: 'ready',
+          version: '1.6.3',
+          contextWindow: 786_432,
+          configuredContextWindow: 0,
+          defaultEffort: 'high',
+          longDecodeContinuations: 3,
+          accounts: [],
+        }
+      },
+      quota: async () => ({ status: 'ok', updatedAt: new Date(FIXED_NOW).toISOString(), groups: [] }),
+    },
+  })
+  const colonSlot = colonEnv.registered.get('settings.section')
+  const colonProps = colonSlot.meta.inject()
+  const bootCalls = colonStatusCalls
+  const statusNowResult = await colonProps.client.statusNow()
+  assert.equal(statusNowResult.version, '1.6.3')
+  const statusCallResult = await colonProps.client.status()
+  assert.equal(statusCallResult.version, '1.6.3')
+  assert.equal(colonStatusCalls - bootCalls, 2)
+
+  // 2. When both colon and dot keys exist, colon key takes precedence
+  let preferred = ''
+  const dualEnv = loadClientPlugin({
+    language: 'zh-CN',
+    remoteServices: {
+      'remote:antigravityAcp': {
+        status: async () => {
+          preferred = 'colon'
+          return { state: 'ready', version: '1.6.3-colon', accounts: [] }
+        },
+      },
+      'remote.antigravityAcp': {
+        status: async () => {
+          preferred = 'dot'
+          return { state: 'ready', version: '1.6.3-dot', accounts: [] }
+        },
+      },
+    },
+  })
+  const dualProps = dualEnv.registered.get('settings.section').meta.inject()
+  const dualRes = await dualProps.client.statusNow()
+  assert.equal(preferred, 'colon')
+  assert.equal(dualRes.version, '1.6.3-colon')
+
+  // 3. When colon key holds an incomplete placeholder lacking the target method, fall back to dot key
+  let fallbackUsed = false
+  let quotaFallbackUsed = false
+  const partialEnv = loadClientPlugin({
+    language: 'zh-CN',
+    remoteServices: {
+      'remote:antigravityAcp': {},
+      'remote.antigravityAcp': {
+        status: async () => {
+          fallbackUsed = true
+          return { state: 'ready', version: '1.6.3-dot-fallback', accounts: [] }
+        },
+        quota: async () => {
+          quotaFallbackUsed = true
+          return { status: 'ok', updatedAt: new Date(FIXED_NOW).toISOString(), groups: [] }
+        },
+      },
+    },
+  })
+  const partialProps = partialEnv.registered.get('settings.section').meta.inject()
+  const partialRes = await partialProps.client.statusNow()
+  assert.equal(fallbackUsed, true)
+  assert.equal(partialRes.version, '1.6.3-dot-fallback')
+  const partialQuota = await partialProps.client.quota()
+  assert.equal(quotaFallbackUsed, true)
+  assert.equal(partialQuota.status, 'ok')
 })
