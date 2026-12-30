@@ -11,7 +11,7 @@
 
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import type { SubscriptionTier } from './cloudcode.ts'
+import { resolveKnownSubscriptionTier, type SubscriptionTier } from './cloudcode.ts'
 
 /** Plan remembered for one account. */
 export interface CachedPlan {
@@ -46,8 +46,11 @@ export function readCachedPlan(geminiDir: string): CachedPlan | undefined {
     const name = typeof raw.subscriptionName === 'string' && raw.subscriptionName.trim().length > 0
       ? raw.subscriptionName.trim()
       : undefined
+    // Reconcile older cached plans whose `subscriptionName` (e.g. `Gemini Teams Premium`)
+    // was misclassified under earlier tier rules.
+    const reconciledTier = name !== undefined ? resolveKnownSubscriptionTier(name) : undefined
     return {
-      subscriptionTier: tier as SubscriptionTier,
+      subscriptionTier: reconciledTier ?? (tier as SubscriptionTier),
       ...(name !== undefined ? { subscriptionName: name } : {}),
     }
   } catch {

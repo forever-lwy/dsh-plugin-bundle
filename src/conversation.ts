@@ -503,7 +503,8 @@ export class AcpTurn {
    * @param update - the agent notification.
    */
   onUpdate(update: AcpSessionUpdate): void {
-    const text = update.content?.type === 'text' ? update.content.text ?? '' : ''
+    const content = update.content
+    const text = content?.type === 'text' && typeof content.text === 'string' ? content.text : ''
     if (update.sessionUpdate === 'agent_message_chunk' && text.length > 0) {
       this.consumeMessage(text)
       return

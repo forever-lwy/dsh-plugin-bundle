@@ -105,3 +105,43 @@ test('Claude and Gemini never borrow each other’s windows', () => {
   assert.equal(gemini.entitled, false, 'a Claude-only payload must not answer a Gemini model')
   assert.equal(gemini.group, undefined)
 })
+
+test('Gemini Teams Premium reports Gemini entitled with managed group and denies unentitled Argon and paygo-disabled Claude', () => {
+  const teamsPremium = snapshot({
+    subscriptionTier: 'ENTERPRISE',
+    subscriptionName: 'Gemini Teams Premium',
+    availableModels: [
+      { id: 'gemini-4-neon', name: 'Gemini Neon' },
+      { id: 'gemini-4-carbon', name: 'Gemini Carbon' },
+      { id: 'gemini-helium', name: 'Gemini Helium' },
+      { id: 'gemini-4-hydrogen', name: 'Gemini Hydrogen' },
+    ],
+    disabledModels: ['claude-opus-5-5', 'claude-sonnet-5-5'],
+    groups: [
+      {
+        kind: 'gemini',
+        name: 'Gemini Models',
+        description: 'Your Gemini usage draws from your quota, with optional pay-as-you-go overages managed by your administrator.',
+        buckets: [],
+      },
+      {
+        kind: 'claude',
+        name: 'Third-Party Models',
+        description: 'Not included in base quota. Usage is billed pay-as-you-go. Contact your administrator for access.',
+        buckets: [],
+      },
+    ],
+  })
+
+  const neon = resolveModelQuota(teamsPremium, 'gemini-4-neon')
+  assert.equal(neon.entitled, true)
+  assert.equal(neon.group.kind, 'gemini')
+
+  const claude = resolveModelQuota(teamsPremium, 'claude-opus-5-5')
+  assert.equal(claude.entitled, false)
+  assert.equal(claude.reason, 'model-not-entitled')
+
+  const argon = resolveModelQuota(teamsPremium, 'gemini-4-argon')
+  assert.equal(argon.entitled, false)
+  assert.equal(argon.reason, 'model-not-entitled')
+})
